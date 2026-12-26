@@ -23,37 +23,37 @@ This plan builds the library described in [design.md](design.md), in milestones 
    - Builds: checks on every push (format, no warnings, tests, Dialyzer, Credo), ExDoc, the layout for fuzz tests and benchmarks.
    - Done when: the build is green on the skeleton.
 2. **Core machine**
-   - Builds: parsing with names as data; compiler and machine for numbers, text, variables, if, case, def, fn and tail calls; steps, pausing and continuing; errors with places from the first day.
-   - Done when: a paused loop continues exactly, one call gives the same as many small calls, and the fuzz tests for the interpreter and the compiler pass.
+   - Builds: parsing with names as data; compiler and machine for numbers, text, variables, `if`, `case`, `def`, `fn` and tail calls; steps, pausing and continuing; errors with places from the first day, and `Ampule.where`.
+   - Done when: a paused loop continues exactly, one call gives the same as many small calls, and the fuzz tests for the interpreter, the compiler and the error reports pass.
 3. **Values and the door**
-   - Builds: lists, tuples, maps, patterns, atoms in two forms, sealed values, the door, the counted walk, Ampule.eval.
+   - Builds: lists, tuples, maps, patterns, atoms in two forms, sealed values, the door, the counted walk.
    - Done when: the door agrees with a separately written checker on random terms, and no test adds an atom to the VM.
 4. **Dialects**
-   - Builds: use Ampule.Dialect, defcommand with types, context, vocabulary, features, the generated reference.
+   - Builds: `use Ampule.Dialect`, `defcommand` with types, `context`, `vocabulary`, features, the generated reference, `Ampule.eval`.
    - Done when: wrong arguments are refused before a command runs, and a command that raises gives a report with the part for the host developer.
 5. **Effects and snapshots**
-   - Builds: defeffect, requests, resume, quotas, the budget for the life of a run, grant, dump and load with the full check and the signature, stored programs.
-   - Done when: the document flow parks at a review, is stored, and finishes in another OS process; damaged snapshots are refused without an exception.
+   - Builds: `defeffect`, requests, `resume`, `drive`, quotas, the budget for the life of a run, `grant`, `dump` and `load` with the full check and the signature, stored programs.
+   - Done when: the document flow, with a map in place of the document, parks at a review, is stored, and finishes in another OS process; damaged snapshots are refused without an exception.
 6. **The rest of the language**
-   - Builds: guards, cond, with, functions with several clauses, the capture operator, ranges, the pin, raise.
+   - Builds: guards, `cond`, `with`, functions with several clauses, `&`, ranges, `raise`, the other small parts of Elixir in choice 1 of design 13, and the bit syntax as a feature that is off by default.
    - Done when: a long loop runs through every branching construct in constant memory.
 7. **The library**
    - Builds: the functions of design 5.10. Those that take a function are written in the script language; the others are priced and size-checked.
    - Done when: each agrees with the Elixir function of the same name on random ordinary values, and no call exceeds its time limit.
 8. **Structs**
-   - Builds: expose, with reading, matching, building, the host's check and handles.
+   - Builds: `expose`, with reading, matching, building, the host's check, handles, and `upgrade:` for stored structs.
    - Done when: the fuzz test for atoms and structs passes: the host is never handed a broken value.
 9. **Events and entries**
-   - Builds: defevent, handlers that take over, signal, entry blocks.
-   - Done when: the dialplan of design section 4 runs as a test, and the fuzz test for events passes.
+   - Builds: `defevent`, handlers that take over, `signal`, `entry` blocks.
+   - Done when: the dialplan of design section 4 runs as a test.
 10. **Script modules**
-    - Builds: the loader, import, calls by module name, programs pinned to their modules.
-    - Done when: an edited module gives a new program while a waiting run finishes on the old one.
+    - Builds: the loader, `import`, calls by module name, programs pinned to their modules.
+    - Done when: an edited module gives a new program while a waiting run finishes on the old one, and the fuzz test for events and script modules passes.
 11. **Regular expressions**
-    - Builds: the matcher that never goes back, the regex sigil, the Regex functions with size checks, the guarded form for commands.
+    - Builds: the matcher that never goes back, `~r`, the `Regex` functions with size checks, the guarded form for commands.
     - Done when: it agrees with the BEAM's engine on random patterns, and a long match can be paused and stored.
 12. **The runner**
-    - Builds: Ampule.Runner with a worker under a memory limit, the watchdog, the queue of events, savepoints, shared programs and telemetry; compiling in a process of its own.
+    - Builds: `Ampule.Runner` with a worker under a memory limit, the watchdog, the queue of events, savepoints, shared programs and telemetry; compiling in a process of its own.
     - Done when: memory bombs end as failed runs under a limit of the operating system, and the cost of 10,000 active runs is measured.
 13. **Guides and demo**
     - Builds: the guides of design 12.1 and the two Livebook notebooks of design 12.2, run by a test.

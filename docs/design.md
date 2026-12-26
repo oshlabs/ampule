@@ -45,7 +45,7 @@ Two more requirements carry the same weight as these four. A script author who m
 
 Ampule is deliberately not these things:
 
-- **It is not fast at computing.** A step takes 26 to 75 ns in the trial, which is roughly a hundred times slower than compiled Elixir. Heavy work belongs in the application's commands, and a script decides what happens when.
+- **It is not fast at computing.** A step takes 26 to 74 ns in the trial, which is roughly a hundred times slower than compiled Elixir. Heavy work belongs in the application's commands, and a script decides what happens when.
 - **It is not a general-purpose Elixir.** Scripts have no processes, no macros, no protocols and no `try`.
 - **It is not a defence against the dialect author.** Commands are ordinary Elixir code and are trusted.
 - **It is not isolation at the level of the operating system.** Scripts from hostile strangers should run on a separate node or in a container with limits of its own. Section 9 says exactly where the line is.
@@ -65,6 +65,8 @@ The design was shaped by two example domains, and the demo covers both: a teleph
 | Command | A function of the host that a script can call. It computes a result from its arguments and runs inside the interpreter. |
 | Effect | Something the host does for a script: input and output, anything that takes time, anything that changes the world. The script waits for the answer. |
 | Wait | The condition of a run that has asked for an effect and has no answer yet. |
+| Paused | Said of a run that has used up steps or a quota. It can go on, at once or after its budget is raised. |
+| Parked | Said of a run that waits for longer, with its state stored and no process holding it. |
 | Savepoint | A wait at which the run is stored. |
 | Snapshot | A run in stored form: a binary. |
 | Event | Something the host tells a waiting run, such as a hangup or a deadline. |
@@ -104,7 +106,7 @@ The names in this section are the proposed public interface. Section 11 lists it
 
 ```elixir
 defmodule MyPBX.Dialplan do
-  use Ampule.Dialect, enable: [:regex]
+  use Ampule.Dialect
 
   context caller: text, destination: text
 
@@ -195,7 +197,7 @@ snapshot = Ampule.dump(run)
 {:done, :ok, _run} = Ampule.resume(run, :ok)
 ```
 
-**Measured.** In the trial, a run parked three calls deep with three variables was stored as 399 bytes. Another run, parked on a review and stored as 141 bytes, was continued in another OS process.
+**Measured.** In the trial, a run that waits inside a function with three variables, one of them a `SIP.URI`, was stored as 399 bytes. Another run, parked on a review and stored as 141 bytes, was continued in another OS process.
 
 ### 4.5 An event
 
@@ -207,6 +209,8 @@ If the caller hangs up while the phone rings, the host tells the waiting run. Th
 ```
 
 ### 4.6 When something is wrong
+
+The scripts of the trial differ a little from the one above: they have a main flow, and `ring` takes its time limit as a plain number.
 
 A mistake in the script text is reported when the script is compiled. This is the output of the trial for a misspelt effect:
 
@@ -287,7 +291,7 @@ Host code is handed Elixir atoms for names in the vocabulary and `%Ampule.Symbol
 
 A dialect can switch script atoms off. Then an atom outside the vocabulary is a compile error.
 
-**Measured.** 20,000 scripts with 120,000 new names compiled and ran, and 0 atoms were added. One script made 300,000 different atoms from text while it ran, and 0 atoms were added. A map lookup by script atom took about 46 ns against 9 ns for an Elixir atom. In a loop that does little besides lookups that was 6 to 13% more time per step.
+**Measured.** 20,000 scripts with 120,000 new names compiled and ran, and 0 atoms were added. In a test, one running script called a function that turns a text into a script atom 300,000 times with different names, and 0 atoms were added. The first version offers no such function, although it would be harmless. A map lookup by script atom took about 46 ns against 9 ns for an Elixir atom. In a loop that does little besides lookups, that was 6 to 13% more time per step.
 
 The alternative of letting scripts create real atoms under a quota was rejected. Atoms are never freed and the table is shared by the whole node, so the names of one tenant would stay until the node restarts.
 
@@ -333,7 +337,7 @@ A field is read with `state.tries`, an entry of a map or keyword list with `opti
 
 Inside a text, `#{...}` accepts numbers, atoms and text. An exposed struct is accepted if the dialect names a function that turns it into text (section 6.6). Lists, tuples and maps are refused there, because turning them into text walks the whole value (section 9.4).
 
-**Not in the trial:** the pin, `===`, `--`, `in` and the access brackets. **(P1)**
+**Not in the trial:** the pin, `===` and `!==`, `--`, `in` and the access brackets. **(P1)**
 
 ### 5.6 Control flow
 
@@ -345,7 +349,7 @@ Guards can use the comparison, logic and arithmetic operators, `in` with a writt
 
 There is no `try`. Section 5.11 says how failures are handled.
 
-**Not in the trial:** `unless`, `cond`, `with` and guards.
+**Not in the trial:** `unless`, `cond`, `with` and guards. Of these, `unless` was not discussed. **(P1)**
 
 ### 5.7 Functions
 
@@ -374,7 +378,7 @@ names = Enum.map(candidates, & &1.name)
 
 **Measured.** 20 million steps of tail recursion ran in constant memory, and a paused loop was stored as 74 bytes after 5 million steps. Honest recursion 5,000 deep works. In one trial version, a loop written with `case` stopped at the depth limit because the branch left a frame behind. The compiler must therefore mark tail positions itself, and a test runs a long loop through every branching construct.
 
-**Not in the trial:** several clauses, guards and `&`.
+**Not in the trial:** several clauses, guards and `&`. Of these, `&` and `fn` with several clauses were not discussed. **(P1)**
 
 ### 5.8 The top level of a script
 
@@ -422,7 +426,7 @@ defmodule Routing do
   import Numbers
 
   def target(number) do
-    case national(number) do
+    case without_country(number) do
       "020" <> _rest -> "amsterdam"
       _ -> "elsewhere"
     end
@@ -432,7 +436,7 @@ end
 
 A script brings its functions in with `import Routing` and calls `target(number)`, or calls `Routing.target(number)` without importing.
 
-- **Everything is fetched when the script is compiled.** The host passes a loader, a function from a module name to its text, so storage stays the host's business. The result is one program with one hash.
+- **Everything is fetched when the script is compiled.** The host passes a loader to `Ampule.compile/3` with the option `loader:`. It is a function from a module name to `{:ok, text}` or `:error`, so storage stays the host's business. The result is one program with one hash.
 - **A waiting run is pinned to the module versions it was compiled with.** Editing a module affects only scripts compiled afterwards. The program lists what it was built from, so the host can find what to compile again.
 - **A module holds functions only.** It has no statements, so importing does nothing by itself.
 - **There is no `use`.** In Elixir it runs a macro of the other module, and scripts have no macros.
@@ -477,7 +481,7 @@ A script has no `try`, so nothing in a script can catch an error. Failures are h
 
 - **A failure that the script should handle is a value.** Commands and effects return `{:ok, value}` and `{:error, reason}`, or an atom such as `:no_answer`, and the script uses `case` or `with`. The types in the dialect say which values can come back (section 6.4).
 - **A script can give up with `raise "text"`.** The run ends with a script error that carries the text and the place.
-- **Any other error ends the run.** A pattern that does not match, arithmetic on text, a limit that is reached, a command that failed: the host receives an error with a report (section 10), and the script does not continue.
+- **Any other error ends the run.** A pattern that does not match, arithmetic on text, a cap that is reached, a command that failed: the host receives an error with a report (section 10), and the script does not continue.
 
 A run that ended with an error does not destroy what was stored before. The last snapshot is still valid, and section 8.4 describes how a host starts again from it.
 
@@ -546,7 +550,7 @@ A command is a function of the dialect module. It computes a result from its arg
 What Ampule does around the body:
 
 1. **Before the body runs,** each argument passes the door on its way out and is checked against its declared type. An argument that is refused is a script error at the place of the call, and the body does not run.
-2. **A parameter that can be a whole number must give its range.** `integer` without a range is refused when the dialect is compiled, with a message such as `repeat/2: give a range for times, for example 0..10_000`. A trusted but busy author can then not forget the one check that matters most.
+2. **A parameter that can be a whole number must give its range.** `integer` without a range is refused when the dialect is compiled, with a message such as `repeat/2: give a range for times, for example 0..10_000`. A trusted but busy author then cannot forget the one check that matters most. The rule covers the numbers that a signature shows. A whole number inside a value of type `any`, `map` or `[any]` has no range, and a command that uses such a number as a size has to check it itself.
 3. **After the body,** the result passes the door on its way in: only plain data and exposed structs get through, sizes and whole numbers are checked, and atoms are put into their form. Then the result is checked against the declared type.
 4. **A command that raises** ends the run with `the command failed inside the host application` at the line of the call. What was raised is kept for the host developer only (section 10.4).
 5. **A command that never returns** is stopped by the watchdog of the runner (section 8.8).
@@ -604,7 +608,9 @@ The types in a signature are Ampule's own small set. They look like Elixir's typ
 | `Module.t()` | a struct that the dialect exposes |
 | `a \| b` | a value that either type accepts |
 
-Every parameter must have a type. `any` has to be written out.
+A list written with keys, such as `[retry: 0..5]`, is always read as options and never as a list of pairs.
+
+Every parameter must have a type. `any` has to be written out, and the reference of the dialect marks every parameter that can carry a whole number without a range (section 6.2).
 
 The types do four jobs. They check arguments before a command or an effect gets them. They check what comes back. They are a source of the vocabulary (6.5). And they are printed in the reference for script authors (6.11). A later version can also use them to find mistakes when a script is compiled, such as a text written where a number is expected.
 
@@ -752,13 +758,15 @@ Ampule cannot see what host code does with a value. These points stay with the d
 
 `Ampule.compile/3` takes the text of a script, a dialect and options, and goes through these stages.
 
-1. **Limits first.** The text must be within the size limit (262,144 bytes in the trial) and must be valid UTF-8. For invalid text the error gives the line and column of the first wrong byte.
+1. **Limits first.** The text must be within the size limit (262,144 bytes in the trial, for a script and its modules together) and must be valid UTF-8. For invalid text the error gives the line and column of the first wrong byte.
 2. **Parsing, in a process of its own** with a memory limit and a time limit. Elixir's parser is the first thing that touches the untrusted text, and it needs far more memory than the text is long.
-3. **Script modules.** For every `import` and every call such as `Routing.target(x)`, the loader of the host is asked for the text, which goes through stages 1 and 2 as well. The number of modules is limited (16 in the trial).
+3. **Script modules.** For every `import` and every call such as `Routing.target(x)`, the loader of the host is asked for the text, which goes through stages 1 and 2 as well. The size limit counts the script and its modules together, and the number of modules is limited (16 in the trial).
 4. **Compiling.** One walk over the syntax tree resolves every name: a variable becomes a numbered slot, a function an entry in the function table, a call becomes a command, an effect or a library function of the dialect, an atom takes its form (section 5.3). The same walk checks the features of the dialect, the fields of structs, the events and the context names, compiles regular expressions, marks calls in tail position, and notes the place in the text of every node it makes.
 5. **The result** is a program: a table of numbered nodes with everything resolved.
 
 Every stage is bounded and none of them fails by raising. Whatever the text, the caller gets a program or a list of diagnostics.
+
+The options of `Ampule.compile/3` are `file:`, the name that diagnostics and reports show for the script; `loader:`, the function that gives the text of a script module (section 5.9); and `limits:`, the limits of compiling (section 9.7).
 
 **Measured.**
 
@@ -836,7 +844,7 @@ The interpreter is used through pure functions. They start no process, send no m
 | `Ampule.resume(run, answer, opts)` | waits | answers the request and runs on |
 | `Ampule.signal(run, event, value, opts)` | waits | delivers an event and runs on |
 | `Ampule.continue(run, opts)` | is paused | runs on |
-| `Ampule.grant(run, steps: n)` | is paused | adds to its budget |
+| `Ampule.grant(run, opts)` | is paused | adds to its budget: `steps: n`, or `quota: [notify: n]` for an effect |
 
 Each of the first four returns an outcome:
 
@@ -850,7 +858,7 @@ Each of the first four returns an outcome:
 
 - **`:done`**: the script ended. The value has passed the door.
 - **`:waiting`**: the script asked for an effect.
-- **`:paused`**: the run can go on and nothing is lost. `:slice` means that the steps given to this call with `steps: n` are used up, and the host calls `Ampule.continue/2` when it likes. `:budget` means that the steps for the whole life of the run are used up, and `{:quota, name}` that the run asked for an effect more often than its quota allows. In those two cases the host decides: it adds to the budget with `Ampule.grant/2` and continues, or it gives the run up.
+- **`:paused`**: the run can go on and nothing is lost. `:slice` means that the steps given to this call with `steps: n` are used up, and the host calls `Ampule.continue/2` when it likes. `:budget` means that the steps for the whole life of the run are used up, and `{:quota, name}` that the run asked for an effect more often than its quota allows. In those two cases the host decides: it adds steps or raises the quota with `Ampule.grant/2` and continues, or it gives the run up.
 - **`:error`**: the run ended with an error and cannot go on (section 10).
 
 **Budgets pause, caps fail.** A run that has used up steps or a quota still has its whole state, so a host can look at where it stands and let it go on. A run that reaches a cap on size or depth has asked for something that cannot be done, and ends with an error. **(P14)**
@@ -939,19 +947,19 @@ end
 
 ### 8.6 Snapshots
 
-`Ampule.dump/2` turns a run into a binary, and `Ampule.load/3` turns the binary and the program back into a run. **(P19)**
+`Ampule.dump/2` turns a run into a binary, and `Ampule.load/3` turns the binary and the program back into a run. **(P19)** In place of the program, `load/3` also takes a function from a hash to the program with that hash, for a host that keeps several versions.
 
 A snapshot holds the version of its format, the hash of the program, the state of the machine (node numbers, variables, continuation), the context, the counters (steps used, effects asked for, the next request number), the limits and the request that is open. It does not hold the program. The host keeps programs by their hash.
 
 **Why snapshots are small.** The code is referred to by number, so a snapshot holds only values and node numbers.
 
-**Measured.** 74 bytes for a paused loop, 141 bytes for a run parked on a review, 399 bytes for a run parked three calls deep with three variables.
+**Measured.** 74 bytes for a paused loop, 141 bytes for a run parked on a review, 399 bytes for a run that waits inside a function with three variables, one of them a struct.
 
 **The size is checked before a run is written out.** Writing a value out repeats everything that is shared inside it. The state is therefore measured in its written-out form, by the counted walk of section 9.4, and a run whose state is over the limit ends with an error instead of producing a huge snapshot.
 
 **Measured.** A value of 4,000 words in memory became 4.2 MB when written out. A tuple that holds itself twice, 22 levels deep, is 33 MB written out.
 
-**Loading is a border.** Unless a snapshot is signed, `Ampule.load/3` treats it as text from a stranger.
+**Loading is a border.** `Ampule.load/3` treats every snapshot as text from a stranger and checks it in full. A signature proves in addition that the host wrote it.
 
 - It is decoded with the `:safe` option. That alone is not enough: in the trial, `binary_to_term` with `:safe` still decoded a callable `&System.halt/0`.
 - So everything is checked: the format version, that the hash is the hash of the given program, that every node number exists and is of the right kind for its frame, that every value passes the door (which also puts atoms into their form and checks structs against their shape and the host's check), and that the counters are within the limits.
@@ -965,6 +973,8 @@ A snapshot holds the version of its format, the hash of the program, the state o
 | ETS table, counter, compiled `Regex` | `ArgumentError` on use |
 | Reference | still a reference, matches nothing |
 | `&String.upcase/1` | still callable |
+
+**Not in the trial:** the full check and the signature. The trial put the values of a stored state through the door when it was read back. It did not check node numbers and frames.
 
 ### 8.7 Upgrades
 
@@ -1162,7 +1172,7 @@ a == b
 
 - The script above used 594 steps, and its one comparison took 266 ms. Each further round doubles that. At 40 rounds it is over an hour.
 - The comparison cannot be interrupted. A kill that was sent after 20 ms had no effect until the comparison was done, and another process on the same scheduler thread stood still for 500 ms.
-- The same value as a map key took 235 ms. Returned to the owning process, 22 rounds made that process grow by 194 MB.
+- The same value as a map key took 235 ms. When a value of 22 rounds was returned to the owning process, that process grew by 194 MB.
 
 The rule that follows is the most important one for the implementation: **no operation of the BEAM whose cost depends on the size of a value is ever applied to a value of a script.** Such work is done by the interpreter itself, part by part, counted in steps and with a cap. That is the counted walk. Map keys and the values inside a text are limited to numbers, atoms and text for the same reason.
 
@@ -1218,7 +1228,7 @@ Still to settle and to build:
 - **Patterns in which a loop wraps something that can match nothing,** such as `(c*)*`. In 147 of 22,725 random cases of that kind, the trial matcher differed from the BEAM's engine, mostly in what a group captured. Such patterns are refused when the script is compiled. **(P22)**
 - **Modifiers** (`i`, `m`, `s`, `x`, `u`), **Unicode classes**, and **replace, scan and split,** which need the same size check as captures.
 
-**For commands,** Ampule ships a guarded way to call the BEAM's engine, because a dialect author will sometimes run a pattern of the host on text from a script: errors are always reported, the step limit is low (the patterns above then failed in under 1 ms), the depth is limited (the 953 MB case then failed within 2 ms and used no extra memory), the subject has a size limit, and `\C` is refused. Compiling a pattern costs 0.7 µs, so it needs no cache.
+**For commands,** Ampule ships a guarded way to call the BEAM's engine, because a dialect author will sometimes run a pattern of the host on text from a script. In it, errors are always reported, the step limit is low (the patterns above then failed in under 1 ms), the depth is limited (the 953 MB case then failed within 2 ms and used no extra memory), the subject has a size limit, and `\C` is refused. Compiling a pattern costs 0.7 µs, so it needs no cache.
 
 ### 9.6 Other resources of the VM
 
@@ -1231,7 +1241,7 @@ Still to settle and to build:
 | Logs, metrics, storage | Reached only through effects, which have quotas. |
 | The mailbox of the runner | The queue of events has a maximum length, and values are checked before they are sent (section 8.8). |
 
-Not examined yet: attacks through hash collisions in maps, and timers. The written threat model of the plan goes through the resources of the VM one by one.
+Not examined yet: attacks through hash collisions in maps, and the timers that a host keeps for waiting runs. The written threat model of the plan goes through the resources of the VM one by one.
 
 ### 9.7 The limits in one table
 
@@ -1251,7 +1261,7 @@ Each limit is a field of `%Ampule.Limits{}`. A dialect sets the limits for its r
 | Size of a whole number | script error | 1024 bits |
 | Parts walked by one comparison | script error | 300,000 |
 | Parts of a value that leaves, and of the state at a wait | script error | 100,000 |
-| Memory of the worker process | worker killed, run failed | 32 MB |
+| Memory of the worker process | worker killed, run failed | 8 MB and 32 MB |
 | Time without a report from the worker | worker killed, run failed | 2 s |
 | Events held for a run | the event is refused | not in the trial |
 
@@ -1263,7 +1273,7 @@ Each rule below was a hole in the trial until it was measured. None of them can 
 2. **The budget belongs to the run for its whole life.** The steps of one call are only scheduling. Quotas, the cap on depth, the cap on the state and the watchdog complete it (section 9.2).
 3. **A pattern from a script never reaches the BEAM's regular expression engine** (section 9.5).
 4. **The process memory limit is a backstop with known gaps** (section 9.3). Tests of memory always run with a limit of the operating system and with bounded sizes.
-5. **An exception inside the interpreter's process is a way to attack.** The reason of the exit and the stack trace hold values of the script, whole argument lists, and are copied in full to every process that is linked to the dying one or monitors it. The memory limit of the dying process does not apply to that copy. In the trial, a script of one line that made the interpreter raise while it held a tuple nested in itself 22 levels deep pushed the memory of the node up by 100 MB to 1 GB. So every operation checks what it is given and returns an error value, a last rescue turns anything else into an error of fixed size, and nothing prints, sends or formats an exception or a stack trace that came out of the interpreter.
+5. **An exception inside the interpreter's process is a way to attack.** The reason of the exit and the stack trace hold values of the script, whole argument lists, and are copied in full to every process that is linked to the dying one or monitors it. The memory limit of the dying process does not apply to that copy. In the trial, a script of one line that made the interpreter raise while it held a tuple nested in itself 22 levels deep pushed the memory of the node up by between 100 MB and 1 GB. So every operation checks what it is given and returns an error value, a last rescue turns anything else into an error of fixed size, and nothing prints, sends or formats an exception or a stack trace that came out of the interpreter.
 6. **Charge all work whose cost depends on the size of a value,** including the interpreter's own measuring. An operation of bounded size may overdraw, and the debt is paid by the next call.
 7. **Whole numbers have a size limit everywhere they can appear:** results of arithmetic, numbers written in a script, results of commands, answers of the host.
 8. **The parser is a border.** It can raise, it needs 250 to 500 times the size of the text in memory, and it makes atoms from a fixed set of its own. It runs guarded, in a process of its own, with a limit of its own (section 7.1).
@@ -1453,8 +1463,8 @@ Elixir stays ahead in the last three rows. Warnings and several errors are plann
 | `Ampule.Program` | A compiled script: `dump/1`, `load/2`, `entries/1` |
 | `Ampule.Run` | The state of a run |
 | `Ampule.Request` | What a script asks of the host |
-| `Ampule.Error`, `Ampule.Report` | An error of a run, and the report that describes a place in a run |
-| `Ampule.Diagnostic` | A finding of the compiler |
+| `Ampule.Error`, `Ampule.Report` | An error of a run, and the report that describes a place in a run: `Ampule.Report.format/2` |
+| `Ampule.Diagnostic` | A finding of the compiler: `format/1` |
 | `Ampule.Limits` | The limits of section 9.7 |
 | `Ampule.Symbol` | A script atom as host code sees it |
 | `Ampule.Runner` | The process that owns a run (section 8.8) |
@@ -1498,7 +1508,7 @@ end
 
 defmodule Ampule.Run do
   @type status :: :waiting | :paused | :done | :failed
-  @opaque state :: term
+  @opaque state :: tuple
 
   @type t :: %__MODULE__{
           program: Ampule.Program.t(),
@@ -1531,6 +1541,8 @@ defmodule Ampule.Error do
 end
 ```
 
+The structs `Ampule.Program`, `Ampule.Report`, `Ampule.Limits` and `Ampule.Dialect` are described in sections 7.2, 10.3, 9.7 and 6.11.
+
 `Ampule.Error` is an exception, so a host can raise it and `Exception.message/1` works on it.
 
 ### 11.3 Rules of the interface
@@ -1538,7 +1550,7 @@ end
 - **Every public function has a `@doc`, a `@spec` and at least one doctest.** Every public struct has a `@type t` and a `@typedoc`. What a host must not rely on is an `@opaque` type.
 - **No public function raises because of something a script does.** Raising is for misuse by the host (section 8.2).
 - **The functions of `Ampule` start no process,** with one exception: `compile/3` parses in a process of its own (section 7.1).
-- **`Ampule.eval/2` is the bare language for a text from a stranger. (P16)** `Ampule.eval("@price * 1.21", context: %{price: 100})` returns `{:ok, 121.0}`. It takes a dialect as an option. A script that asks for an effect in it ends with an error, because nobody answers. It is the shortest way to show the library, and most doctests use it.
+- **`Ampule.eval/2` is the bare language for a text from a stranger. (P16)** `Ampule.eval("@price * 1.21", context: %{price: 100})` returns `{:ok, 121.0}`. Without a dialect, the names of the context are those of the `context:` option. With the option `dialect:` the text is run in that dialect. A script that asks for an effect in it ends with an error, because nobody answers. It is the shortest way to show the library, and most doctests use it.
 
 ## 12. Documentation, demo and testing
 
@@ -1601,7 +1613,7 @@ The code of the notebooks is run by a test, so that the demo keeps working.
 
 These were not discussed. Each is open for review. If time is short, the ones that shape the most are 2, 3, 6, 13, 14 and 21.
 
-1. **Small parts of Elixir that the trial did not have** (sections 5.2, 5.5, 5.7): ranges, the pin, `===` and `!==`, `--`, `in`, the access brackets, `unless`, `&`, and `fn` with several clauses. A script author who knows Elixir expects them, and each is small. The alternative is to leave each out until somebody asks.
+1. **Small parts of Elixir that the trial did not have** (sections 5.2, 5.5, 5.6, 5.7): ranges, the pin, `===` and `!==`, `--`, `in`, the access brackets, `unless`, `&`, and `fn` with several clauses. A script author who knows Elixir expects them, and each is small. The alternative is to leave each out until somebody asks.
 2. **Entries** (sections 5.8, 6.8). `entry route(name :: text)` gives scripts blocks such as `route "internal" do ... end` with a written-out key, and the host starts a run at one of them. The first proposal showed this as `handler route(name)` without details. The alternative is to let the host call a function of the script by name, `def route("internal") do`, which gives patterns for free and looks less like a language of its own.
 3. **The library** (section 5.10). Functions that take a function are written in the script language, so they are counted, can be paused and never call back into the interpreter. They are slower than native ones would be. The alternative is native functions with frames of their own in the machine, which is faster and is more interpreter code to get right. The list of functions is a first proposal.
 4. **Failures** (section 5.11). `raise` ends a run, failures to handle are values, and a failed run can start again from its last snapshot. A way for a script to tidy up after an error is left for later (section 14).
@@ -1610,7 +1622,7 @@ These were not discussed. Each is open for review. If time is short, the ones th
 7. **`cost:` on a command** (section 6.2), for commands that do heavy work.
 8. **`expose`** as the name of the declaration for structs (section 6.6). The discussion used `struct`, which is taken by `Kernel.struct/2`.
 9. **`fields:` and `text:` on exposed structs** (section 6.6). `fields: []` gives handles, which the discussion described without a form. `text:` gives a struct a text form, which the discussion listed as not built.
-10. **Features** (section 6.10): their names, which are on by default, and `enable:` beside `features:`. The first proposal had `features:` only.
+10. **Features** (section 6.10): their names, which of them are on by default, and `enable:` beside `features:`. The first proposal had `features:` only.
 11. **Identity of a program** (section 7.3). The hash covers what a program does and not its layout. A program lists what it needs from the dialect, and that is checked when it is loaded, so a dialect can grow while runs wait. The alternative is one hash over everything including the dialect, which is simpler and makes every change of a dialect a new program.
 12. **One error for each compilation** in the first version (section 7.4), with a result type that allows more.
 13. **The functional interface** (sections 8.2, 11.2): the names `run`, `resume`, `signal`, `continue`, `grant`, `where`, `dump` and `load`; outcomes that always carry the run; a run that holds its program.
@@ -1624,7 +1636,7 @@ These were not discussed. Each is open for review. If time is short, the ones th
 21. **The runner** (section 8.8): an owner and a worker for each active run, programs in shared storage, values checked in the process that sends them, no process for a parked run. The discussion fixed the jobs. The form follows from the measurement in that section.
 22. **Patterns in which a loop wraps something that can match nothing are refused** (section 9.5). The discussion left open whether they get a rule or are refused.
 23. **Reports are always made** (section 10.1). The trial has a switch. The measured cost is small enough to drop it.
-24. **Dependencies and the Elixir requirement** (section 12.3).
+24. **Dependencies and the Elixir requirement** (section 12.3): `:telemetry` as the only dependency at run time, the tools for development, and `~> 1.20` until the build shows that older versions work.
 
 ## 14. Later
 
@@ -1672,7 +1684,7 @@ What luerl does well was taken over: the whole state is one immutable value, hos
 | Run | Result |
 |---|---|
 | 3,000 random scripts, before the fixes | the interpreter raised in 1,835 |
-| 60,000 random scripts, 10.5 billion steps, after the fixes | no exception, nothing stopped from outside, every call of 100,000 steps under 17 ms |
+| 60,000 random scripts, 10.5 billion steps, after the fixes | no exception, nothing stopped from outside, no call of 100,000 steps took longer than 17 ms |
 | 30,000 random and damaged texts into the compiler | first 7,162 raised; in the end none |
 | 20,000 scripts with handlers and modules, 8,395 handler runs | no exception, no internal error |
 | 200,000 random terms at the door | no wrong decision |
@@ -1684,4 +1696,4 @@ The fuzz runs found six holes in an interpreter that had been hardened by hand: 
 
 ### A.3 What the trial does not have
 
-These parts of the design have not been tried: guards, `cond`, `with` and `unless`; functions with several clauses; `&`; ranges; the library; typed signatures; entries; the macros for structs and events; the runner as a module; compiling in a process of its own; the check and the signature of snapshots; warnings; a graceful limit on total memory.
+These parts of the design have not been tried: guards, `cond`, `with` and `unless`; functions with several clauses; `&`; ranges; the pin, `===` and `!==`, `--`, `in` and the access brackets; the library; typed signatures; entries; the macros for structs and events, with `fields:` and `text:`; the runner as a module, with its limit on held events; compiling in a process of its own; the full check and the signature of snapshots; warnings; a graceful limit on total memory.
