@@ -1,0 +1,140 @@
+defmodule Ampule.CompilerFuzzTest do
+  @moduledoc false
+  # Text of every sort goes to the compiler: pieces of Elixir in no order, and
+  # scripts with random damage. The compiler is a border. Whatever it is given:
+  #
+  #   - it gives a program or one diagnostic, and never raises, hangs or takes
+  #     much memory;
+  #   - a diagnostic is one line of text of limited length, its place is in the
+  #     text, and nothing of the inner workings shows in it;
+  #   - the same text gives the same program;
+  #   - a program that it lets through runs under the rules of the interpreter.
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  alias Ampule.Diagnostic
+  alias Ampule.Dialect
+  alias Ampule.Test.Fuzz
+  alias Ampule.Test.Generators
+
+  @moduletag :fuzz
+  @moduletag timeout: :infinity
+
+  for seed <- Fuzz.seeds() do
+    property "the compiler keeps its rules on pieces of Elixir in no order (seed #{seed})" do
+      check all source <- Generators.noise(),
+                initial_seed: unquote(seed),
+                max_runs: Fuzz.runs(150) do
+        assert {:ok, :kept, _micros} = Fuzz.guarded(fn -> rules(source) end, timeout: 20_000),
+               "this text:\n\n#{inspect(source, printable_limit: :infinity)}"
+      end
+    end
+
+    property "the compiler keeps its rules on damaged scripts (seed #{seed})" do
+      check all source <- Generators.damaged(),
+                initial_seed: unquote(seed),
+                max_runs: Fuzz.runs(60) do
+        assert {:ok, :kept, _micros} = Fuzz.guarded(fn -> rules(source) end, timeout: 20_000),
+               "this text:\n\n#{inspect(source, printable_limit: :infinity)}"
+      end
+    end
+  end
+
+  # Runs in the guarded process, and gives :kept or which rule was broken.
+  defp rules(source) do
+    case Ampule.compile(source, %Dialect{}, file: "fuzz.amp") do
+      {:ok, program} -> program(program, source)
+      {:error, [%Diagnostic{} = diagnostic]} -> diagnostic(diagnostic, source)
+      _other -> "compile/3 gave neither a program nor a list of one diagnostic"
+    end
+  end
+
+  defp program(program, source) do
+    {:ok, again} = Ampule.compile(source, %Dialect{}, file: "fuzz.amp")
+
+    Fuzz.first_broken([
+      {"the same text gave another program", fn -> again.hash != program.hash end},
+      {"the same text gave other code", fn -> again.code != program.code end},
+      {"the program does not run by the rules", fn -> not runs?(program) end}
+    ])
+  end
+
+  defp runs?(program) do
+    case Ampule.run(program, limits: [run_steps: 3_000, call_depth: 100, value_bytes: 10_000]) do
+      {:done, _value, _run} -> true
+      {:paused, :budget, _run} -> true
+      {:error, error, _run} -> error.reason != :internal
+      _other -> false
+    end
+  end
+
+  defp diagnostic(diagnostic, source) do
+    lines = String.split(source, "\n")
+    text = Diagnostic.format(diagnostic)
+
+    Fuzz.first_broken([
+      {fn -> "the message is not one line of at most 300 bytes: #{shown(diagnostic.message)}" end,
+       fn -> not line?(diagnostic.message) end},
+      {"the hint is not one line of at most 300 bytes", fn -> not hint?(diagnostic.hint) end},
+      {fn -> "the message shows the inner workings: #{diagnostic.message}" end,
+       fn -> inner_notation?(diagnostic.message <> " " <> (diagnostic.hint || "")) end},
+      {"there is a column or an excerpt without a line", fn -> not placed?(diagnostic) end},
+      {fn -> "the place #{diagnostic.line}:#{diagnostic.column} is not in the text" end,
+       fn -> not place?(diagnostic, lines) end},
+      {"the text of the diagnostic is not text of at most 2,000 bytes",
+       fn -> not text?(text) end},
+      {"the severity or the file is wrong", fn -> not labelled?(diagnostic) end}
+    ])
+  end
+
+  defp shown(message), do: inspect(message, printable_limit: 400, limit: 50)
+
+  defp line?(text) do
+    is_binary(text) and String.valid?(text) and text != "" and byte_size(text) <= 300 and
+      not String.contains?(text, ["\n", "\r"])
+  end
+
+  defp hint?(nil), do: true
+  defp hint?(hint), do: line?(hint)
+
+  defp inner_notation?(text),
+    do: String.contains?(text, ["$a", "$name", "<<\"", "{atom,", "Elixir."])
+
+  # A diagnostic without a line has no column and no line of the script either.
+  defp placed?(%{line: nil, column: nil, excerpt: nil}), do: true
+  defp placed?(%{line: line}), do: line != nil
+
+  # The line is one of the text, and the column is on it or just behind its end.
+  defp place?(%{line: nil}, _lines), do: true
+
+  defp place?(%{line: line, column: column}, lines) do
+    is_integer(line) and line >= 1 and line <= length(lines) and
+      column?(column, Enum.at(lines, line - 1))
+  end
+
+  defp column?(nil, _line), do: true
+  defp column?(column, line), do: is_integer(column) and column in 1..(byte_size(line) + 2)
+
+  defp text?(text), do: String.valid?(text) and byte_size(text) <= 2_000
+
+  defp labelled?(diagnostic), do: diagnostic.severity == :error and diagnostic.file == "fuzz.amp"
+
+  test "the rules notice a diagnostic that breaks them" do
+    good = %Diagnostic{
+      message: "undefined variable x",
+      file: "fuzz.amp",
+      line: 1,
+      column: 1,
+      excerpt: "x"
+    }
+
+    assert diagnostic(good, "x") == :kept
+    assert diagnostic(%{good | line: 2}, "x") =~ "is not in the text"
+    assert diagnostic(%{good | column: 9}, "x") =~ "is not in the text"
+    assert diagnostic(%{good | message: "two\nlines"}, "x") =~ "not one line"
+    assert diagnostic(%{good | message: "before: {'$a',<<\"x\">>}"}, "x") =~ "inner workings"
+    assert diagnostic(%{good | line: nil}, "x") =~ "without a line"
+    assert rules("x = 1\nx + 1") == :kept
+    assert rules("x +") == :kept
+  end
+end

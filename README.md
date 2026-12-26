@@ -5,8 +5,29 @@ The application defines a small language for its own domain, on top of a base la
 like Elixir. A script can use only what that language offers, gets exact limits on processor time
 and memory, and can be stopped wherever it waits, stored, and continued later.
 
-**Status:** under construction, and not usable yet. The [design](docs/design.md) says what is
-being built, and the [plan](docs/plan.md) lists the milestones and how far they are.
+**Status:** under construction. The [design](docs/design.md) says what is being built, and the
+[plan](docs/plan.md) lists the milestones and how far they are.
+
+What runs so far is the core of the base language: numbers, text, variables, `if`, `case`,
+functions and tail calls. A script is compiled, runs for as many steps as it is given, can be
+paused and continued, and every error says where in the script it happened. Dialects, effects and
+stored runs come with the next milestones.
+
+```elixir
+source = """
+def total(n, sum) do
+  if n == 0, do: sum, else: total(n - 1, sum + n)
+end
+
+total(100, 0)
+"""
+
+{:ok, program} = Ampule.compile(source, %Ampule.Dialect{})
+
+# 500 steps, and then the rest
+{:paused, :slice, run} = Ampule.run(program, steps: 500)
+{:done, 5050, run} = Ampule.continue(run)
+```
 
 ## Development
 
@@ -37,7 +58,7 @@ starts only by hand. The comment at its top says how to make it run for every pu
 | `lib/` | The library. |
 | `test/` | Unit tests, doctests and property tests, laid out like `lib/`. |
 | `test/fuzz/` | Fuzz tests. Each is a property that runs once for each seed and is tagged `:fuzz`. |
-| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. |
+| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them. |
 | `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
 | `docs/` | The design and the plan. |
 

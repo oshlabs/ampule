@@ -1,0 +1,396 @@
+defmodule Ampule.Report do
+  @moduledoc ~S"""
+  A description of a place in a run: where it is, how it got there, and what the
+  variables hold.
+
+  A run that fails carries a report in its `Ampule.Error`, and `Ampule.where/1` gives
+  one for a run that is paused.
+
+  A report is plain data of limited size, whatever the script holds. Values of the
+  script are in it only as text, and that text is cut off: a variable that holds a
+  megabyte of text is shown with its first characters and its size.
+
+  ## Examples
+
+      iex> source = ~S\"""
+      ...> def count(n) do
+      ...>   1 + count(n + 1)
+      ...> end
+      ...>
+      ...> count("one")
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, %Ampule.Dialect{}, file: "count.amp")
+      iex> {:error, error, _run} = Ampule.run(program)
+      iex> error.report.at
+      %{file: "count.amp", line: 2, column: 15, in: "count/1"}
+      iex> error.report.stack
+      [%{in: "the main flow", file: "count.amp", line: 5, times: 1}]
+      iex> error.report.variables
+      [{"n", ~S("one")}]
+
+  `Ampule.Report.format(error.report, source: source)` gives this text for it:
+
+  ```text
+  ** (script error) arithmetic needs numbers, but this is "one" and 1
+      count.amp:2:15: in count/1
+        |
+      2 |   1 + count(n + 1)
+        |               ^
+      called from the main flow, count.amp:5
+      variables there: n = "one"
+  ```
+  """
+
+  alias Ampule.Limits
+  alias Ampule.Program
+  alias Ampule.Render
+
+  defstruct kind: :error,
+            message: "",
+            hint: nil,
+            at: nil,
+            stack: [],
+            more_calls: 0,
+            variables: []
+
+  @typedoc ~S"""
+  A place in a script: the file, the line and the column, and the function it is in,
+  such as `"count/1"` or `"the main flow"`.
+  """
+  @type place :: %{
+          file: String.t() | nil,
+          line: pos_integer | nil,
+          column: pos_integer | nil,
+          in: String.t()
+        }
+
+  @typedoc ~S"""
+  A call that had not returned yet: the function the call is written in, the place of
+  the call, and how many times in a row the same call was found.
+  """
+  @type call :: %{
+          in: String.t(),
+          file: String.t() | nil,
+          line: pos_integer | nil,
+          times: pos_integer
+        }
+
+  @typedoc ~S"""
+  A report.
+
+  - `:kind`: `:error` for a run that failed, `:paused` for one that can go on, `:done`
+    for one that has ended.
+  - `:message`: what happened, in one sentence.
+  - `:hint`: a suggestion, or `nil`.
+  - `:at`: the place, or `nil` when there is none, as for a run that has ended.
+  - `:stack`: the calls that led there, nearest first. A call that is repeated is one
+    entry with a count, and at most 25 calls are looked at.
+  - `:more_calls`: how many calls there are beyond those.
+  - `:variables`: the variables that can be seen at the place, each with its value as
+    text that is cut off. At most 20 are listed.
+  """
+  @type t :: %__MODULE__{
+          kind: :error | :paused | :done,
+          message: String.t(),
+          hint: String.t() | nil,
+          at: place | nil,
+          stack: [call],
+          more_calls: non_neg_integer,
+          variables: [{name :: String.t(), value :: String.t()}]
+        }
+
+  @max_calls 25
+  @max_variables 20
+  @excerpt_characters 160
+
+  @doc ~S"""
+  The report as text.
+
+  ## Options
+
+  - `:source`: the text of the script. With it, the text shows the line of the script
+    with a marker under the place.
+
+  ## Examples
+
+      iex> source = "price = 100\nprice <> \" euro\""
+      iex> {:ok, program} = Ampule.compile(source, %Ampule.Dialect{})
+      iex> {:error, error, _run} = Ampule.run(program)
+      iex> text = Ampule.Report.format(error.report)
+      iex> String.split(text, "\n")
+      [
+        ~S|** (script error) <> joins two pieces of text, but this is 100 and " euro"|,
+        "    script:2:7: in the main flow",
+        "    variables there: price = 100"
+      ]
+
+  With `source: source` the same report reads:
+
+  ```text
+  ** (script error) <> joins two pieces of text, but this is 100 and " euro"
+      script:2:7: in the main flow
+        |
+      2 | price <> " euro"
+        |       ^
+      variables there: price = 100
+  ```
+  """
+  @spec format(t, keyword) :: String.t()
+  def format(%__MODULE__{} = report, opts \\ []) when is_list(opts) do
+    opts = Keyword.validate!(opts, source: nil)
+
+    head =
+      case report.kind do
+        :error -> "** (script error) " <> report.message
+        :paused -> "paused: " <> report.message
+        :done -> report.message
+      end
+
+    head = if report.hint, do: head <> ", " <> report.hint, else: head
+
+    lines =
+      [head] ++
+        at_lines(report.at, opts[:source]) ++
+        Enum.map(report.stack, &call_line/1) ++
+        more_lines(report.more_calls) ++
+        variable_lines(report.variables)
+
+    Enum.join(lines, "\n")
+  end
+
+  defp at_lines(nil, _source), do: []
+
+  defp at_lines(at, source) do
+    excerpt = if is_binary(source) and at.line, do: excerpt(source, at.line)
+    place_lines(at.file, at.line, at.column, at.in, excerpt)
+  end
+
+  defp call_line(call) do
+    times = if call.times > 1, do: " (#{call.times} times)", else: ""
+    place = if call.line, do: ", #{call.file || "script"}:#{call.line}", else: ""
+    "    called from #{call.in}#{place}#{times}"
+  end
+
+  defp more_lines(0), do: []
+  defp more_lines(1), do: ["    ... and 1 more call"]
+  defp more_lines(count), do: ["    ... and #{count} more calls"]
+
+  defp variable_lines([]), do: []
+
+  defp variable_lines(variables) do
+    one =
+      "    variables there: " <>
+        Enum.map_join(variables, ", ", fn {name, value} -> "#{name} = #{value}" end)
+
+    if byte_size(one) <= 110,
+      do: [one],
+      else: [
+        "    variables there:"
+        | Enum.map(variables, fn {name, value} -> "        #{name} = #{value}" end)
+      ]
+  end
+
+  @doc false
+  # The lines that show a place: file, line and column, the function it is in when
+  # there is one, and the line of the script with a marker when that is given.
+  # Diagnostics use them as well.
+  @spec place_lines(
+          String.t() | nil,
+          pos_integer | nil,
+          pos_integer | nil,
+          String.t() | nil,
+          String.t() | nil
+        ) :: [String.t()]
+  def place_lines(_file, nil, _column, nil, _excerpt), do: []
+  def place_lines(_file, nil, _column, label, _excerpt), do: ["    in #{label}"]
+
+  def place_lines(file, line, column, label, excerpt) do
+    column_text = if column, do: ":#{column}", else: ""
+    label_text = if label, do: ": in #{label}", else: ""
+    first = "    #{file || "script"}:#{line}#{column_text}#{label_text}"
+
+    if excerpt do
+      number = Integer.to_string(line)
+      pad = String.duplicate(" ", byte_size(number))
+
+      marker =
+        if column && column <= @excerpt_characters,
+          do: ["    #{pad} |#{String.duplicate(" ", column)}^"],
+          else: []
+
+      [first, "    #{pad} |", "    #{number} | #{excerpt}"] ++ marker
+    else
+      [first]
+    end
+  end
+
+  @doc false
+  # One line of a text, cut off, with every byte that is not text replaced.
+  @spec excerpt(binary, pos_integer) :: String.t() | nil
+  def excerpt(source, line) when is_binary(source) and is_integer(line) and line > 0 do
+    case source |> String.split("\n", parts: line + 1) |> Enum.at(line - 1) do
+      nil ->
+        nil
+
+      text ->
+        text = String.trim_trailing(text, "\r")
+        text = if String.valid?(text), do: text, else: String.replace_invalid(text)
+        String.slice(text, 0, @excerpt_characters)
+    end
+  end
+
+  # ------------------------------------------------------------ making a report
+
+  @doc false
+  # A report about a place in a run. The place is the node, the variables and the
+  # continuation of that moment, or nil.
+  @spec build(
+          Program.t(),
+          :error | :paused,
+          String.t(),
+          String.t() | nil,
+          {non_neg_integer, map, list} | nil
+        ) :: t
+  def build(%Program{} = program, kind, message, hint, nil) do
+    _ = program
+    %__MODULE__{kind: kind, message: message, hint: hint}
+  end
+
+  def build(%Program{file: file} = program, kind, message, hint, {id, env, k}) do
+    debug = Program.debug(program)
+    {calls, more} = stack(k, debug, file, 0, [])
+
+    %__MODULE__{
+      kind: kind,
+      message: message,
+      hint: hint,
+      at: place(id, debug, file),
+      stack: calls,
+      more_calls: more,
+      variables: variables(id, env, debug)
+    }
+  end
+
+  defp place(id, debug, file) do
+    {line, column} = elem(debug.places, id)
+    %{file: file, line: line, column: column, in: elem(debug.labels, elem(debug.owners, id))}
+  end
+
+  # The calls are read off the continuation: a frame that returns to a caller
+  # names the call it belongs to. A call in tail position has taken the place of
+  # its caller and left no frame, as in Elixir.
+  defp stack([], _debug, _file, count, calls),
+    do: {fold(Enum.reverse(calls)), max(count - @max_calls, 0)}
+
+  defp stack([{:ret, _env, call} | k], debug, file, count, calls) when count < @max_calls do
+    at = place(call, debug, file)
+
+    stack(k, debug, file, count + 1, [
+      %{in: at.in, file: at.file, line: at.line, times: 1} | calls
+    ])
+  end
+
+  defp stack([{:ret, _env, _call} | k], debug, file, count, calls),
+    do: stack(k, debug, file, count + 1, calls)
+
+  defp stack([_frame | k], debug, file, count, calls), do: stack(k, debug, file, count, calls)
+
+  # The same call many times over, as in a function that calls itself, is one entry.
+  defp fold([]), do: []
+
+  defp fold([call | rest]) do
+    {same, rest} = Enum.split_while(rest, &(&1 == call))
+    [%{call | times: 1 + length(same)} | fold(rest)]
+  end
+
+  defp variables(id, env, debug) when is_map(env) do
+    space = elem(debug.spaces, elem(debug.owners, id))
+
+    debug.slots
+    |> Map.get(space, [])
+    |> Enum.filter(fn {slot, _name, from, to} ->
+      id >= from and id <= to and is_map_key(env, slot)
+    end)
+    |> Enum.sort()
+    # Of two variables with one name, the one that was bound later hides the other.
+    |> Enum.reduce(%{}, fn {slot, name, _from, _to}, seen -> Map.put(seen, name, slot) end)
+    |> Enum.sort_by(fn {_name, slot} -> slot end)
+    |> Enum.take(@max_variables)
+    |> Enum.map(fn {name, slot} ->
+      {String.slice(name, 0, 40), Render.text(Map.fetch!(env, slot), 70)}
+    end)
+  end
+
+  # ------------------------------------------------------------ words
+
+  @doc false
+  # What went wrong, as a sentence about the script. The values are those the
+  # interpreter gave with the reason, and they become text of limited length.
+  @spec words(atom, [term], Limits.t()) :: String.t()
+  def words(reason, values, %Limits{} = limits), do: sentence(reason, values, limits)
+
+  defp sentence(:not_numbers, [a, b], _limits),
+    do: "arithmetic needs numbers, but this is #{show(a)} and #{show(b)}"
+
+  defp sentence(:not_a_number, [operator, a], _limits) when is_atom(operator),
+    do: "#{operator} needs a number, but this is #{show(a)}"
+
+  defp sentence(:not_whole_numbers, [a, b], _limits),
+    do: "div and rem need whole numbers, but this is #{show(a)} and #{show(b)}"
+
+  defp sentence(:division_by_zero, [a], _limits), do: "#{show(a)} cannot be divided by zero"
+
+  defp sentence(:number_too_large, [], limits),
+    do: "the result is a whole number of more than #{limits.integer_bits} bits"
+
+  defp sentence(:float_overflow, [], _limits), do: "the result is too large for a float"
+
+  defp sentence(:not_text, [a, b], _limits),
+    do: "<> joins two pieces of text, but this is #{show(a)} and #{show(b)}"
+
+  defp sentence(:not_for_text, [a], _limits),
+    do: "#{show(a)} cannot be put into a text with \#{}"
+
+  defp sentence(:not_ordered, [a, b], _limits) do
+    "only two numbers or two pieces of text can be ordered, " <>
+      "but this is #{show(a)} and #{show(b)}"
+  end
+
+  defp sentence(:not_boolean, [:not, a], _limits),
+    do: "not needs true or false, but this is #{show(a)}"
+
+  defp sentence(:not_boolean, [word, a], _limits) when word in [:and, :or],
+    do: "#{word} needs true or false on its left, but this is #{show(a)}"
+
+  defp sentence(:no_match, [a], _limits), do: "the pattern on the left does not match #{show(a)}"
+  defp sentence(:no_clause, [a], _limits), do: "no clause of this case matches #{show(a)}"
+
+  defp sentence(:no_function_clause, [], _limits),
+    do: "no clause of the function matches these arguments"
+
+  defp sentence(:not_a_function, [a], _limits),
+    do: "#{show(a)} is not a function, so it cannot be called"
+
+  defp sentence(:wrong_arity, [a, 1], _limits), do: "#{show(a)} cannot be called with 1 argument"
+
+  defp sentence(:wrong_arity, [a, count], _limits) when is_integer(count),
+    do: "#{show(a)} cannot be called with #{count} arguments"
+
+  defp sentence(:call_depth, [depth], _limits) when is_integer(depth),
+    do: "calls are nested more than #{depth} deep (a function that keeps calling itself?)"
+
+  defp sentence(:value_too_large, [size, limit], _limits)
+       when is_integer(size) and is_integer(limit),
+       do: "this text would have #{size} bytes, and a value can have #{limit} at most"
+
+  defp sentence(:comparison_too_large, [parts], _limits) when is_integer(parts),
+    do: "this comparison goes through more than #{parts} parts"
+
+  defp sentence(:result_cannot_leave, [a], _limits),
+    do: "the script ends with #{show(a)}, and a function cannot leave a script"
+
+  defp sentence(_reason, _values, _limits),
+    do: "the interpreter failed. That is a mistake in Ampule, not in the script"
+
+  defp show(value), do: Render.text(value, 60)
+end

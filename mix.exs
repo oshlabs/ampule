@@ -26,7 +26,7 @@ defmodule Ampule.MixProject do
   @spec application() :: keyword
   def application do
     [
-      extra_applications: [:logger]
+      extra_applications: [:logger, :crypto]
     ]
   end
 

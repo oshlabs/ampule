@@ -39,6 +39,13 @@ defmodule Ampule.Test.Fuzz do
   runs only the fuzz tests, a hundred times as long. `AMPULE_FUZZ_SCALE` sets another
   factor for either command.
 
+  ## Rules
+
+  A fuzz test states what must hold as a list of rules, and `first_broken/1` gives the
+  first one that does not, in a few words. The words are what the guarded function
+  returns, so that a failure says which rule was broken and nothing large leaves the
+  guarded process.
+
   ## Guarded runs
 
   `guarded/2` runs a function in a process of its own with a limit on memory and on
@@ -146,6 +153,37 @@ defmodule Ampule.Test.Fuzz do
   """
   @spec runs(pos_integer) :: pos_integer
   def runs(base) when is_integer(base) and base > 0, do: base * scale()
+
+  @doc """
+  The first rule that is broken, in the words of that rule, or `:kept`.
+
+  A rule is a pair: what to say when it is broken, and a function that says whether it
+  is. The rules are asked in order, and the asking stops at the first one that is
+  broken, so a rule can count on the ones before it. The words can be a function as
+  well, for words that can only be made when the earlier rules hold.
+
+  ## Examples
+
+      iex> Ampule.Test.Fuzz.first_broken([
+      ...>   {"is not a number", fn -> not is_number(5) end},
+      ...>   {fn -> "is odd: #{5}" end, fn -> rem(5, 2) == 1 end},
+      ...>   {"is small", fn -> 5 < 10 end}
+      ...> ])
+      "is odd: 5"
+
+      iex> Ampule.Test.Fuzz.first_broken([{"is not a number", fn -> not is_number(5) end}])
+      :kept
+
+  """
+  @spec first_broken([{String.t() | (-> String.t()), (-> boolean)}]) :: :kept | String.t()
+  def first_broken(rules) when is_list(rules) do
+    Enum.find_value(rules, :kept, fn {words, broken?} ->
+      if broken?.(), do: words(words)
+    end)
+  end
+
+  defp words(words) when is_binary(words), do: words
+  defp words(words) when is_function(words, 0), do: words.()
 
   @doc """
   Runs `fun` in a process of its own, under a limit on memory and on time.

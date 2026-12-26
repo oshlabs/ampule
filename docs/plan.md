@@ -23,9 +23,10 @@ This plan builds the library described in [design.md](design.md), in milestones 
 1. **Ground work** (done)
    - Builds: `mix ci` (format, no warnings, Credo, tests, Dialyzer, ExDoc) and the workflow that runs it, the licence, `mix fuzz` and `mix bench` with the layout for fuzz tests and benchmarks.
    - Done when: the build is green on the skeleton.
-2. **Core machine**
+2. **Core machine** (done)
    - Builds: parsing with names as data; compiler and machine for numbers, text, variables, `if`, `case`, `def`, `fn` and tail calls; steps, pausing and continuing; errors with places from the first day, and `Ampule.where`.
    - Done when: a paused loop continues exactly, one call gives the same as many small calls, and the fuzz tests for the interpreter, the compiler and the error reports pass.
+   - Open: the choices made while building it are listed at the end of design section 13 and have not been reviewed.
 3. **Values and the door**
    - Builds: lists, tuples, maps, patterns, atoms in two forms, sealed values, the door, the counted walk.
    - Done when: the door agrees with a separately written checker on random terms, and no test adds an atom to the VM.

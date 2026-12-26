@@ -11,7 +11,7 @@ Ampule is an Elixir library that lets an application run scripts written by peop
 - Sections 1 to 4 give the picture: what Ampule is, the words used, who is trusted, and one example from start to end.
 - Sections 5 to 10 are the reference: the language, dialects, compiling, running, limits and safety, errors and debugging.
 - Section 11 lists the public modules and types. Section 12 covers documentation, the demo and testing.
-- Section 13 lists the choices that were made while writing this document. They were not part of the discussion and were accepted afterwards, as written. In the text they are marked **(P1)**, **(P2)** and so on. Everything else was agreed in the discussion, or is a detail that fills in a point that was agreed.
+- Section 13 lists the choices that were made while writing this document. They were not part of the discussion and were accepted afterwards, as written. In the text they are marked **(P1)**, **(P2)** and so on. Everything else was agreed in the discussion, or is a detail that fills in a point that was agreed. The section ends with the choices that were made while the library was built. Those are marked **(B1)**, **(B2)** and so on.
 - A line that starts with **Measured** reports what the trial showed. A line that starts with **Not in the trial** marks a part that is designed and has not been tried.
 
 **Contents**
@@ -325,6 +325,8 @@ Structs defined by scripts themselves are left for later. The same machinery wou
 
 Variables are bound with `=` and can be bound again, as in Elixir. The left side of `=` is a pattern.
 
+A variable can be read from the statement after the one that binds it, until its block ends. What the condition of an `if` or the subject of a `case` binds can be read in the branches and after them. What is bound inside a branch, inside a function value, or on the right of `and`, `or`, `&&` and `||` ends there, because that code may not have run. A variable that can be read was therefore bound on every path that leads to the place, and a script that reads one that was not is refused when it is compiled: `undefined variable x`. Elixir has the same rules. **(B1)**
+
 Patterns can be: a literal, a variable, `_`, a tuple, a list (`[]`, `[a, b]`, `[head | tail]`), a map (`%{key: pattern}`), an exposed struct (`%SIP.URI{host: h}`), a text with a fixed start (`"1" <> rest`), and a pinned variable (`^expected`). A pattern that does not match is a script error that shows the value: `the pattern on the left does not match {:error, :bad_uri}`.
 
 | Group | Operators |
@@ -370,7 +372,7 @@ names = Enum.map(candidates, & &1.name)
 ```
 
 - `def` and `defp` define named functions, with several clauses, patterns and guards. Functions can call themselves and each other.
-- `fn` makes a function value, with one clause or several. It keeps the variables it uses. It is called with `f.(x)`.
+- `fn` makes a function value, with one clause or several. It keeps the variables it uses. It is called with `f.(x)`. Two function values are equal when the same `fn` in the text made them and they keep equal variables. **(B2)**
 - `&` is short for `fn`: `&(&1 + 1)`, `&weight/2`, `&String.upcase/1`.
 - A function defined in a script cannot have the name and number of arguments of a command, an effect or a library function that needs no module name. That is a compile error.
 
@@ -391,7 +393,7 @@ A script consists of, in any order:
 - handlers for events, `on :hangup, cause do ... end` (section 8.5);
 - and either the **main flow** or **entry blocks**, depending on the dialect.
 
-In a dialect that declares no entries, the statements at the top level are the main flow. They run from top to bottom, and the value of the last one is the result of the run. The document process of the demo is written this way:
+In a dialect that declares no entries, the statements at the top level are the main flow. They run from top to bottom, and the value of the last one is the result of the run. A definition is not a statement: a script that ends with a `def` gives the value of the statement before it, and a script of definitions alone gives `nil`. **(B3)** The document process of the demo is written this way:
 
 ```elixir
 doc = document()
@@ -768,7 +770,7 @@ Ampule cannot see what host code does with a value. These points stay with the d
 
 Every stage is bounded and none of them fails by raising. Whatever the text, the caller gets a program or a list of diagnostics.
 
-The options of `Ampule.compile/3` are `file:`, the name that diagnostics and reports show for the script; `loader:`, the function that gives the text of a script module (section 5.9); and `limits:`, the limits of compiling (section 9.7).
+The options of `Ampule.compile/3` are `file:`, the name that diagnostics and reports show for the script; `loader:`, the function that gives the text of a script module (section 5.9); and `limits:`, limits that differ from those of the dialect. They hold while the script is compiled, and they are the limits of every run of the program unless the run is given others (section 9.7). **(B4)**
 
 **Measured.**
 
@@ -784,6 +786,7 @@ A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use 
 |---|---|
 | `hash` | the identity of the program (7.3) |
 | `dialect` | the dialect module it was compiled for |
+| `file` | the name that diagnostics and reports show for the script |
 | nodes, functions, entries, handlers | the code. Opaque to the host. |
 | `modules` | the script modules it was built from, each with a digest of its text |
 | `needs` | what it uses from the dialect (7.3) |
@@ -797,13 +800,15 @@ A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use 
 - **Compiling is repeatable.** The same text, the same modules, the same dialect and the same Ampule version give the same program.
 - **A program lists what it needs from its dialect:** the commands and effects it calls with their number of arguments, the events it handles, the structs and fields it uses, the features, the context names. When a stored program is loaded, the list is checked against the dialect as it is at that moment. **(P11)** A dialect can therefore grow while runs wait. Taking away or changing something that a stored program uses is reported when the program is loaded, with the list of what is missing.
 - **Atoms are stored as names.** A stored program and a stored run keep every atom as its name and give it its form again when loaded. The vocabulary can therefore change between storing and loading.
+- **The hash is a SHA-256** over the code in Erlang's external term format, with the version of that format fixed and with the version of the form of the code. The code holds tuples, lists, numbers, text and a fixed set of atoms. It holds no maps, because the order of a map in that format is not fixed. **(B5)**
 
 ### 7.4 Diagnostics
 
-A problem found while compiling is an `%Ampule.Diagnostic{}` with a severity, a message, a suggestion where there is one, the file, the line and the column. `Ampule.Diagnostic.format/1` gives the text with the line of the script and a marker under the place, as in section 4.6.
+A problem found while compiling is an `%Ampule.Diagnostic{}` with a severity, a message, a suggestion where there is one, the file, the line and the column. `Ampule.Diagnostic.format/1` gives the text with the line of the script and a marker under the place, as in section 4.6. The diagnostic carries that line itself, as `excerpt`, cut to 160 characters, so that it can be shown where the text of the script is not at hand. **(B6)**
 
 - **Suggestions.** For a name that does not exist, the compiler proposes the closest existing one: a variable, a function with its number of arguments, a field of a struct, an event, a context name. The trial uses the Jaro distance with a threshold of 0.8, over at most 500 candidates of at most 64 bytes each.
 - **A mistake in a script module** is reported with the file of the module.
+- **A message of Elixir's parser is put into the words of a script.** The parser words its errors for Elixir, some of them at length, and it shows a name in the form in which Ampule handed it over (section 5.3). Ampule keeps the first sentence, makes the parser's hint the hint of the diagnostic, shows names and atoms as the script has them, and gives `syntax error` in place of a message that would still show the inner form. A fuzz test fails when a diagnostic shows any of it. **(B7)**
 - **The first version stops at the first error.** `Ampule.compile/3` returns a list, so that a later version can report several errors, and warnings such as a variable that is never used. **(P12)**
 
 Section 10.2 shows more messages.
@@ -819,7 +824,7 @@ Section 10.2 shows more messages.
 A program is a table of numbered nodes. The state of a run is a small value that says three things:
 
 - which node is being worked on, or which value was just produced;
-- the variables, as a tuple of slots for each function that is active;
+- the variables of the function that is active, as a map from the number of a slot to its value. The variables of its callers are in the frames that return to them. **(B8)**
 - the **continuation**: a list of frames that says what remains to be done with the next value. A frame says, for instance, "the second operand of this `+` comes next" or "this call returns to node 214 with these variables".
 
 All of it is ordinary data: node numbers, tuples, lists and the values of the script. Nothing about the script is remembered on the stack of the BEAM. The interpreter can therefore stop between any two steps and hand the state back, and the state can be stored.
@@ -835,6 +840,8 @@ All of it is ordinary data: node numbers, tuples, lists and the values of the sc
 - Speed in the last trial version, with every check and with the information for error reports: 26 ns per step in a loop of tail calls, 45 ns with calls that are not tail calls, 74 ns in a loop with an effect.
 - `fib(27)` took 157 to 180 ms for 5.7 million steps in the first trial version. luerl took 350 to 550 ms for the same function on the same machine.
 - While a script looped for 20 million steps on one scheduler thread, another process was never delayed by more than 2 ms. The interpreter is ordinary Elixir code, and the BEAM takes turns as usual.
+- In the library as it stands after milestone 2, on the same machine: 25 ns per step in a loop of tail calls (12 million steps in 302 ms), and 21 ns with calls that are not tail calls. A run in calls of 2,000 steps takes the same time as a run in one call. A script of 12 lines compiles in 24 µs, and one of 200 kB with 14,000 variables in 42 ms. The time grows with the length of the script. A test holds the compiler to that with the largest scripts that fit under the size limit, after a first version had taken 1.5 seconds for that script.
+- The functions of the interpreter's loop call each other at every step, and hand the same five values on. With those at the same places in the arguments of each function, a step takes 24 ns. With one function taking them one place later, a step took 54 ns, because every call then moved every argument. The benchmark of the machine is there to notice this.
 
 ### 8.2 The functional interface
 
@@ -1101,6 +1108,19 @@ The interpreter counts steps. Three budgets and two caps are built on that count
 - **Work that grows with a value is charged by its size.** That includes the interpreter's own measuring: the size check before a command is called, comparing two texts, a map with text keys.
 - **No single step may take long.** A fuzz test fails when one call of bounded steps takes longer than a time limit.
 
+The charges as they are built **(B9)**:
+
+| Work | Steps |
+|---|---|
+| One node of the program | 1 |
+| Joining text with `<>`, and a text with values in it | 1 more for every 16 bytes of the result |
+| Ordering two texts with `<` and its relatives | 1 more for every 8 bytes of the shorter one |
+| Comparing with `==` and `!=` | 1 more for every part that is looked at: 1 for a number; 1 for a text, and 1 for every 8 bytes when both have the same size; 1 for a function value, and its kept variables part by part |
+| A clause that is tried and does not match | 1 more, and for a text in the pattern 1 for every 64 bytes |
+| Making a function value | 1 more for every variable it keeps |
+
+An operation is charged when it is done, so the count can go below zero. The run then pauses before the next node, and the next call pays what is owed (section 8.1).
+
 **Measured.**
 
 - With 1,000,000 steps, a function that calls itself, a function value that calls itself, and two functions that call each other were all paused at the budget after about 20 ms. The stored state was 74 bytes for the named functions, still 74 bytes after 5 million steps, and under 200 bytes for the function value.
@@ -1267,6 +1287,8 @@ Each limit is a field of `%Ampule.Limits{}`. A dialect sets the limits for its r
 | Time without a report from the worker | worker killed, run failed | 2 s |
 | Events held for a run | the event is refused | not in the trial |
 
+The fields that exist so far are `source_bytes`, `run_steps`, `call_depth`, `value_bytes`, `integer_bits` and `compare_parts`. Their defaults are the trial values: 262,144 bytes, 1,000,000 steps, 10,000 calls, 1,048,576 bytes, 1024 bits and 300,000 parts. The steps of one call are not a field: each call is given them with `steps:`.
+
 ### 9.8 Rules for the implementation
 
 Each rule below was a hole in the trial until it was measured. None of them can be seen from the code of Ampule, so they are written down here, and every new operation and library function is held against them.
@@ -1278,7 +1300,7 @@ Each rule below was a hole in the trial until it was measured. None of them can 
 5. **An exception inside the interpreter's process is a way to attack.** The reason of the exit and the stack trace hold values of the script, whole argument lists, and are copied in full to every process that is linked to the dying one or monitors it. The memory limit of the dying process does not apply to that copy. In the trial, a script of one line that made the interpreter raise while it held a tuple nested in itself 22 levels deep pushed the memory of the node up by between 100 MB and 1 GB. So every operation checks what it is given and returns an error value, a last rescue turns anything else into an error of fixed size, and nothing prints, sends or formats an exception or a stack trace that came out of the interpreter.
 6. **Charge all work whose cost depends on the size of a value,** including the interpreter's own measuring. An operation of bounded size may overdraw, and the debt is paid by the next call.
 7. **Whole numbers have a size limit everywhere they can appear:** results of arithmetic, numbers written in a script, results of commands, answers of the host.
-8. **The parser is a border.** It can raise, it needs 250 to 500 times the size of the text in memory, and it makes atoms from a fixed set of its own. It runs guarded, in a process of its own, with a limit of its own (section 7.1).
+8. **The parser is a border.** It can raise, it needs 250 to 500 times the size of the text in memory, and it makes atoms from a fixed set of its own: one for each letter that starts a sigil in a text, 52 at most. It runs guarded, in a process of its own, with a limit of its own (section 7.1).
 9. **The interpreter's own values are sealed structs.** A tag that cannot be written in a script is not enough: a script can still take a value apart and put the tag into a new one. `:__struct__` is never in a vocabulary, and only plain data enters a script.
 10. **The graceful caps add up to well below the process limit** (section 9.3).
 11. **A struct from the host is checked at the door,** not only when a script builds or changes one (section 6.6).
@@ -1321,14 +1343,19 @@ A run that fails returns `{:error, %Ampule.Error{}, run}`. The error has a `reas
 
 | Part of the report | Content |
 |---|---|
+| `kind` | `:error` for a run that failed, `:paused` or `:done` for a report of `Ampule.where/1` (10.5) |
+| `message` | what happened, in one line |
 | `at` | file, line, column, and the function, handler or entry block |
 | `stack` | the calls that led there, nearest first. Repeated calls are folded, and at most 25 are kept. |
+| `more_calls` | how many calls there are beyond those 25 |
 | `variables` | the variables at that place, each as bounded text |
 | `waiting` | for an error inside a handler: where the script waited when the event came |
 | `hint` | a suggestion, such as the closest key of a map |
 | `host` | for the host developer only (10.4) |
 
-`Ampule.Report.format/2` makes the text. Examples from the trial:
+`Ampule.Report.format/2` makes the text. A report does not hold the text of the script. `Ampule.Report.format(report, source: text)` shows the line of the script and the marker, and without the text the place alone is shown. A value is shown in at most 70 characters. A text that was cut is followed by its size, as in `"abcdefgh"... (40960 bytes)`, and a function value is shown as `#Function<fn/1>`. **(B10)**
+
+Examples from the trial:
 
 ```text
 ** (script error) no clause of this case matches :busy
@@ -1385,7 +1412,7 @@ A wrong answer of the host is reported at the line where the script waits: `the 
 
 ### 10.5 Where a run stands
 
-`Ampule.where/1` gives the same kind of report for a run that has not failed: one that waits, or one that is paused. It works the same on a run that was loaded from a snapshot.
+`Ampule.where/1` gives the same kind of report for a run that has not failed: one that waits, or one that is paused. It works the same on a run that was loaded from a snapshot. For a run that failed it gives the report of the error, and for a run that has ended a report of the kind `:done` without a place.
 
 ```text
 waiting for the host to answer ring/2
@@ -1534,7 +1561,8 @@ defmodule Ampule.Diagnostic do
           hint: String.t() | nil,
           file: String.t() | nil,
           line: pos_integer | nil,
-          column: pos_integer | nil
+          column: pos_integer | nil,
+          excerpt: String.t() | nil
         }
 end
 
@@ -1551,6 +1579,7 @@ The structs `Ampule.Program`, `Ampule.Report`, `Ampule.Limits` and `Ampule.Diale
 
 - **Every public function has a `@doc`, a `@spec` and at least one doctest.** Every public struct has a `@type t` and a `@typedoc`. What a host must not rely on is an `@opaque` type.
 - **No public function raises because of something a script does.** Raising is for misuse by the host (section 8.2).
+- **`inspect` shows no value of a script.** A run, a program and a function value have `Inspect` implementations of their own, such as `#Ampule.Run<paused, 50 steps>`. Whatever options `inspect` is given, and whatever a log line or a crash report prints, nothing that a script holds is walked or shown (rule 14 in section 9.8). **(B11)**
 - **The functions of `Ampule` start no process,** with one exception: `compile/3` parses in a process of its own (section 7.1).
 - **`Ampule.eval/2` is the bare language for a text from a stranger. (P16)** `Ampule.eval("@price * 1.21", context: %{price: 100})` returns `{:ok, 121.0}`. Without a dialect, the names of the context are those of the `context:` option. With the option `dialect:` the text is run in that dialect. A script that asks for an effect in it ends with an error, because nobody answers. It is the shortest way to show the library, and most doctests use it.
 
@@ -1640,6 +1669,24 @@ These were not part of the discussion. They were reviewed with the rest of this 
 22. **Patterns in which a loop wraps something that can match nothing are refused** (section 9.5). The discussion left open whether they get a rule or are refused.
 23. **Reports are always made** (section 10.1). The trial has a switch. The measured cost is small enough to drop it.
 24. **Dependencies and the Elixir requirement** (section 12.3): `:telemetry` as the only dependency at run time, the tools for development, and `~> 1.20` until the build shows that older versions work.
+
+### Choices made while building
+
+These were made while a milestone was built, where the design left a point open or where building showed a better way. Each is marked in the text. They have not been reviewed yet.
+
+Milestone 2, the core machine:
+
+1. **Where a variable can be read** (section 5.5). A binding counts from the next statement on. What a branch, a function value or the right side of `and`, `or`, `&&` and `||` binds ends there. These are Elixir's rules. They also mean that nothing has to be put back when a branch ends, so a call in tail position finds no frame in its way.
+2. **When two function values are equal** (section 5.7): made by the same `fn`, with equal kept variables. The alternative is that a function value is equal to itself alone, which is cheaper and is not what Elixir does.
+3. **A definition is not a statement** (section 5.8). The alternative is that `def` gives a value, as it does in Elixir, where that value is of no use.
+4. **Limits given to `Ampule.compile/3` are the limits of the runs** (section 7.1), so that one option sets the limits of a program. The alternative is to keep them for compiling alone.
+5. **How the hash is made** (section 7.3). The design said what it covers.
+6. **`excerpt` in a diagnostic** (sections 7.4, 11.2). The alternative is that `Ampule.Diagnostic.format/1` takes the text of the script, as `Ampule.Report.format/2` does. A diagnostic is made once and shown soon after, and a report is kept with a run, where the line would be dead weight.
+7. **Messages of the parser are reworded** (section 7.4). The alternative is to pass them on as Elixir words them, which shows the script author a form of names that exists only inside Ampule.
+8. **Variables in a map** (section 8.1) in place of a tuple of slots. A function value can then keep some of the variables of the function around it without a second numbering, and the speed is that of the trial.
+9. **The charges** (section 9.2). The design said that such work is charged, and not how much.
+10. **`kind`, `message` and `more_calls` in a report, and `source:` for its text** (section 10.3).
+11. **`Inspect` implementations** (section 11.3).
 
 ## 14. Later
 
