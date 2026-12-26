@@ -10,9 +10,15 @@ defmodule Ampule.Limits do
   | `:source_bytes` | the size of the text of a script | compile error | 262,144 |
   | `:run_steps` | the steps of the whole life of a run | the run pauses with `:budget` | 1,000,000 |
   | `:call_depth` | how deep calls that are not tail calls are nested | script error | 10,000 |
-  | `:value_bytes` | the size of one text | script error, before the text is made | 1,048,576 |
+  | `:value_bytes` | the size of what one operation makes: a text, or the part of a list that `++` copies, at 16 bytes for an element | script error, before it is made | 1,048,576 |
   | `:integer_bits` | the size of a whole number | script error | 1,024 |
   | `:compare_parts` | the parts that one `==` or `!=` walks through | script error | 300,000 |
+  | `:value_parts` | the parts of a value that leaves a script or enters one | script error | 100,000 |
+
+  The parts of a value are what somebody finds who walks through all of it: one for a
+  number or an atom, one for every element of a list and one for its end, one for a
+  tuple or a map and those of what is in it, and one for a text and for every 8 bytes
+  of it.
 
   A run that reaches `:run_steps` still has its whole state: `Ampule.grant/2` raises
   the limit for that run, and `Ampule.continue/2` lets it go on. The other limits of
@@ -34,7 +40,8 @@ defmodule Ampule.Limits do
             call_depth: 10_000,
             value_bytes: 1_048_576,
             integer_bits: 1024,
-            compare_parts: 300_000
+            compare_parts: 300_000,
+            value_parts: 100_000
 
   @typedoc "The limits, as described in the documentation of this module."
   @type t :: %__MODULE__{
@@ -43,7 +50,8 @@ defmodule Ampule.Limits do
           call_depth: pos_integer,
           value_bytes: pos_integer,
           integer_bits: pos_integer,
-          compare_parts: pos_integer
+          compare_parts: pos_integer,
+          value_parts: pos_integer
         }
 
   @doc ~S"""
@@ -77,7 +85,7 @@ defmodule Ampule.Limits do
       100
 
       iex> Ampule.Limits.merge(Ampule.Limits.new(), depth: 5)
-      ** (ArgumentError) :depth is not a limit. The limits are :call_depth, :compare_parts, :integer_bits, :run_steps, :source_bytes and :value_bytes
+      ** (ArgumentError) :depth is not a limit. The limits are :call_depth, :compare_parts, :integer_bits, :run_steps, :source_bytes, :value_bytes and :value_parts
 
   """
   @spec merge(t, keyword | t) :: t

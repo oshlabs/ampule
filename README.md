@@ -8,10 +8,12 @@ and memory, and can be stopped wherever it waits, stored, and continued later.
 **Status:** under construction. The [design](docs/design.md) says what is being built, and the
 [plan](docs/plan.md) lists the milestones and how far they are.
 
-What runs so far is the core of the base language: numbers, text, variables, `if`, `case`,
-functions and tail calls. A script is compiled, runs for as many steps as it is given, can be
-paused and continued, and every error says where in the script it happened. Dialects, effects and
-stored runs come with the next milestones.
+What runs so far is the core of the base language and its values: numbers, text, atoms, lists,
+tuples, maps, variables, patterns, `if`, `case`, functions and tail calls. A script is compiled,
+runs for as many steps as it is given, can be paused and continued, and every error says where in
+the script it happened. An atom that a script makes up never becomes an atom of the VM, and what
+a script gives back is measured before the host gets it. Dialects, effects and stored runs come
+with the next milestones.
 
 ```elixir
 source = """
@@ -58,7 +60,7 @@ starts only by hand. The comment at its top says how to make it run for every pu
 | `lib/` | The library. |
 | `test/` | Unit tests, doctests and property tests, laid out like `lib/`. |
 | `test/fuzz/` | Fuzz tests. Each is a property that runs once for each seed and is tagged `:fuzz`. |
-| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them. |
+| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, and `Ampule.Test.DoorChecker` is the second opinion that the door is held to. |
 | `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
 | `docs/` | The design and the plan. |
 

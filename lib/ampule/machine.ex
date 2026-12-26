@@ -25,6 +25,8 @@ defmodule Ampule.Machine do
   #     {:op1, node}, {:op2l, node}, {:op2r, node, left}
   #     {:logic, node}                    the left side of and, or, && and ||
   #     {:interp, node, rest, parts, size}
+  #     {:build, node, rest, values}      the parts of a tuple, a list or a map
+  #     {:field, node}                    the map of map.name is being worked on
   #     {:args, node, rest, values}       the arguments of a call
   #     {:applyf, node}                   the function of f.(x) is being worked on
   #     {:applya, node, function, rest, values}
@@ -41,9 +43,12 @@ defmodule Ampule.Machine do
   # leaves this module would carry values of the script with it.
 
   import Bitwise, only: [bsl: 2, bsr: 2]
+  import Ampule.Walk, only: [is_key: 1, is_plain_map: 1]
 
   alias Ampule.Function
   alias Ampule.Limits
+  alias Ampule.Symbol
+  alias Ampule.Walk
 
   # What stays the same for the whole of a call is in one tuple, "m": the nodes,
   # the functions, the first whole number that is too large, and the limits on
@@ -167,6 +172,19 @@ defmodule Ampule.Machine do
     cont(function, env, k, gas - map_size(kept), depth, m)
   end
 
+  defp node(_id, env, k, gas, depth, m, {:tuple, []}), do: cont({}, env, k, gas, depth, m)
+  defp node(_id, env, k, gas, depth, m, {:list, []}), do: cont([], env, k, gas, depth, m)
+  defp node(_id, env, k, gas, depth, m, {:map, []}), do: cont(%{}, env, k, gas, depth, m)
+
+  # A tuple, a list or a map: its parts are worked on from left to right, and it
+  # is made when the last one is there.
+  defp node(id, env, k, gas, depth, m, {kind, [first | rest]})
+       when kind in [:tuple, :list, :cons, :map, :update],
+       do: eval(first, env, [{:build, id, rest, []} | k], gas, depth, m)
+
+  defp node(id, env, k, gas, depth, m, {:field, map, _key}),
+    do: eval(map, env, [{:field, id} | k], gas, depth, m)
+
   defp node(_id, env, k, gas, depth, m, {:interp, []}), do: cont("", env, k, gas, depth, m)
 
   defp node(id, env, k, gas, depth, m, {:interp, [first | rest]}),
@@ -194,6 +212,8 @@ defmodule Ampule.Machine do
       {:ok, result} -> cont(result, env, k, gas, depth, m)
       {:ok, result, cost} -> cont(result, env, k, gas - cost, depth, m)
       {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
+      # Work that was done before it turned out that it cannot be finished.
+      {:error, reason, values, cost} -> {:error, reason, values, {id, env, k}, gas - cost}
     end
   end
 
@@ -230,18 +250,46 @@ defmodule Ampule.Machine do
   defp cont(value, env, [{:match, id} | k], gas, depth, m) do
     {:match, pattern, _value} = node_at(m, id)
 
-    case match(pattern, value, env) do
-      {:ok, env} -> cont(value, env, k, gas, depth, m)
-      :nomatch -> {:error, :no_match, [value], {id, env, k}, gas}
+    case match(pattern, value, env, gas, m) do
+      {:ok, env, gas} -> cont(value, env, k, gas, depth, m)
+      {:nomatch, gas} -> {:error, :no_match, [value], {id, env, k}, gas}
+      {:error, reason, values, gas} -> {:error, reason, values, {id, env, k}, gas}
     end
   end
 
   defp cont(value, env, [{:case, id} | k], gas, depth, m) do
     {:case, _subject, clauses} = node_at(m, id)
 
-    case select(clauses, value, env, gas) do
+    case select(clauses, value, env, gas, m) do
       {:ok, body, env, gas} -> eval(body, env, k, gas, depth, m)
       {:nomatch, gas} -> {:error, :no_clause, [value], {id, env, k}, gas}
+      {:error, reason, values, gas} -> {:error, reason, values, {id, env, k}, gas}
+    end
+  end
+
+  defp cont(value, env, [{:build, id, [], values} | k], gas, depth, m) do
+    case build(node_at(m, id), [value | values]) do
+      {:ok, result} -> cont(result, env, k, gas, depth, m)
+      {:ok, result, cost} -> cont(result, env, k, gas - cost, depth, m)
+      {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
+    end
+  end
+
+  defp cont(value, env, [{:build, id, [next | rest], values} | k], gas, depth, m),
+    do: eval(next, env, [{:build, id, rest, [value | values]} | k], gas, depth, m)
+
+  defp cont(value, env, [{:field, id} | k], gas, depth, m) do
+    {:field, _map, key} = node_at(m, id)
+
+    case value do
+      %{^key => found} when is_plain_map(value) ->
+        cont(found, env, k, gas - Walk.key_cost(key), depth, m)
+
+      _other when is_plain_map(value) ->
+        {:error, :no_key, [key, value], {id, env, k}, gas}
+
+      _other ->
+        {:error, :no_field, [value, key], {id, env, k}, gas}
     end
   end
 
@@ -327,9 +375,10 @@ defmodule Ampule.Machine do
 
   # A call of a function with a name.
   defp call(index, env, k, gas, depth, m, id, args) do
-    case select_clause(function_at(m, index), args, %{}, gas) do
+    case select_clause(function_at(m, index), args, %{}, gas, m) do
       {:ok, body, callee_env, gas} -> enter(body, env, k, gas, depth, m, id, callee_env)
       {:nomatch, gas} -> {:error, :no_function_clause, [], {id, env, k}, gas}
+      {:error, reason, values, gas} -> {:error, reason, values, {id, env, k}, gas}
     end
   end
 
@@ -345,9 +394,10 @@ defmodule Ampule.Machine do
          args
        )
        when length(args) == arity do
-    case select_clause(function_at(m, index), args, kept, gas) do
+    case select_clause(function_at(m, index), args, kept, gas, m) do
       {:ok, body, callee_env, gas} -> enter(body, env, k, gas, depth, m, id, callee_env)
       {:nomatch, gas} -> {:error, :no_function_clause, [], {id, env, k}, gas}
+      {:error, reason, values, gas} -> {:error, reason, values, {id, env, k}, gas}
     end
   end
 
@@ -374,47 +424,216 @@ defmodule Ampule.Machine do
   defp tail?({:call, _function, _args, tail?}), do: tail?
   defp tail?({:apply, _function, _args, tail?}), do: tail?
 
-  defp select_clause({_arity, clauses}, args, env, gas),
-    do: select_clause(clauses, args, env, gas)
+  defp select_clause({_arity, clauses}, args, env, gas, m),
+    do: select_clause(clauses, args, env, gas, m)
 
-  defp select_clause([], _args, _env, gas), do: {:nomatch, gas}
+  defp select_clause([], _args, _env, gas, _m), do: {:nomatch, gas}
 
-  defp select_clause([{patterns, _guard, body} | rest], args, env, gas) do
-    case match_all(patterns, args, env) do
-      {:ok, env} -> {:ok, body, env, gas}
-      :nomatch -> select_clause(rest, args, env, gas - 1)
+  defp select_clause([{patterns, _guard, body} | rest], args, env, gas, m) do
+    case match_all(patterns, args, env, gas, m) do
+      {:ok, env, gas} -> {:ok, body, env, gas}
+      {:nomatch, gas} -> select_clause(rest, args, env, gas - 1, m)
+      error -> error
     end
   end
 
   # ------------------------------------------------------------ patterns
+  #
+  # A pattern is matched against a value, and binds its variables as it goes.
+  # Gives {:ok, variables, steps left}, {:nomatch, steps left}, or an error.
+  #
+  # A variable, _ and a value that is written out cost nothing beyond the step
+  # of the node they belong to. A pattern with parts costs a step for each part
+  # that is looked at, and what compares a text or a whole value costs by size.
 
-  defp select([], _value, _env, gas), do: {:nomatch, gas}
+  defp select([], _value, _env, gas, _m), do: {:nomatch, gas}
 
-  defp select([{pattern, _guard, body} | rest], value, env, gas) do
-    case match(pattern, value, env) do
-      {:ok, env} -> {:ok, body, env, gas}
-      :nomatch -> select(rest, value, env, gas - weight(pattern))
+  defp select([{pattern, _guard, body} | rest], value, env, gas, m) do
+    case match(pattern, value, env, gas, m) do
+      {:ok, env, gas} -> {:ok, body, env, gas}
+      {:nomatch, gas} -> select(rest, value, env, gas - 1, m)
+      error -> error
     end
   end
 
-  # What a clause that did not match costs: a step, and more for a text, which
-  # is compared byte by byte.
-  defp weight({:plit, text}) when is_binary(text), do: 1 + bsr(byte_size(text), 6)
-  defp weight(_pattern), do: 1
+  defp match({:pvar, slot}, value, env, gas, _m), do: {:ok, :maps.put(slot, value, env), gas}
+  defp match(:pany, _value, env, gas, _m), do: {:ok, env, gas}
 
-  defp match({:pvar, slot}, value, env), do: {:ok, :maps.put(slot, value, env)}
-  defp match(:pany, _value, env), do: {:ok, env}
-  defp match({:plit, literal}, value, env) when literal === value, do: {:ok, env}
-  defp match(_pattern, _value, _env), do: :nomatch
+  defp match({:plit, literal}, value, env, gas, _m) when is_binary(literal) do
+    gas = gas - bsr(byte_size(literal), 6)
+    if literal === value, do: {:ok, env, gas}, else: {:nomatch, gas}
+  end
 
-  defp match_all([], [], env), do: {:ok, env}
+  defp match({:plit, literal}, value, env, gas, _m) when literal === value, do: {:ok, env, gas}
+  defp match({:plit, _literal}, _value, _env, gas, _m), do: {:nomatch, gas}
 
-  defp match_all([pattern | patterns], [value | values], env) do
-    case match(pattern, value, env) do
-      {:ok, env} -> match_all(patterns, values, env)
-      :nomatch -> :nomatch
+  defp match({:psym, name}, %Symbol{name: other}, env, gas, _m) when name == other,
+    do: {:ok, env, gas}
+
+  defp match({:psym, _name}, _value, _env, gas, _m), do: {:nomatch, gas}
+
+  defp match({:ptuple, size, patterns}, value, env, gas, m)
+       when is_tuple(value) and tuple_size(value) == size,
+       do: match_elements(patterns, value, 1, env, gas, m)
+
+  defp match({:ptuple, _size, _patterns}, _value, _env, gas, _m), do: {:nomatch, gas}
+
+  defp match({:plist, patterns, tail}, value, env, gas, m),
+    do: match_list(patterns, tail, value, env, gas, m)
+
+  defp match({:pmap, pairs}, value, env, gas, m) when is_plain_map(value),
+    do: match_pairs(pairs, value, env, gas, m)
+
+  defp match({:pmap, _pairs}, _value, _env, gas, _m), do: {:nomatch, gas}
+
+  # "text" <> rest. The rest is a part of the text that is matched, and is not
+  # copied.
+  defp match({:pprefix, prefix, rest}, value, env, gas, m) when is_binary(value) do
+    size = byte_size(prefix)
+    gas = gas - bsr(size, 6)
+
+    if byte_size(value) >= size and binary_part(value, 0, size) == prefix,
+      do: match(rest, binary_part(value, size, byte_size(value) - size), env, gas, m),
+      else: {:nomatch, gas}
+  end
+
+  defp match({:pprefix, _prefix, _rest}, _value, _env, gas, _m), do: {:nomatch, gas}
+
+  # ^name, and a name that stands in the pattern for the second time: the value
+  # must be the one the variable has. 1 and 1.0 are not the same here, as in
+  # Elixir.
+  defp match({kind, slot}, value, env, gas, m) when kind in [:ppin, :psame] do
+    case env do
+      %{^slot => bound} ->
+        case Walk.equal(bound, value, compare_parts(m), :strict) do
+          {true, left} -> {:ok, env, gas - (compare_parts(m) - left)}
+          {false, left} -> {:nomatch, gas - (compare_parts(m) - left)}
+          :over -> {:error, :comparison_too_large, [compare_parts(m)], gas - compare_parts(m)}
+        end
+
+      _unbound ->
+        {:error, :internal, [], gas}
     end
   end
+
+  defp match({:pboth, one, other}, value, env, gas, m) do
+    case match(one, value, env, gas, m) do
+      {:ok, env, gas} -> match(other, value, env, gas, m)
+      stop -> stop
+    end
+  end
+
+  # The parameters of a function against its arguments.
+  defp match_all([], [], env, gas, _m), do: {:ok, env, gas}
+
+  defp match_all([pattern | patterns], [value | values], env, gas, m) do
+    case match(pattern, value, env, gas, m) do
+      {:ok, env, gas} -> match_all(patterns, values, env, gas, m)
+      stop -> stop
+    end
+  end
+
+  defp match_elements([], _tuple, _index, env, gas, _m), do: {:ok, env, gas}
+
+  defp match_elements([pattern | patterns], tuple, index, env, gas, m) do
+    case match(pattern, :erlang.element(index, tuple), env, gas - 1, m) do
+      {:ok, env, gas} -> match_elements(patterns, tuple, index + 1, env, gas, m)
+      stop -> stop
+    end
+  end
+
+  defp match_list([], nil, [], env, gas, _m), do: {:ok, env, gas}
+  defp match_list([], nil, _value, _env, gas, _m), do: {:nomatch, gas}
+  defp match_list([], tail, value, env, gas, m), do: match(tail, value, env, gas, m)
+
+  defp match_list([pattern | patterns], tail, [head | rest], env, gas, m) do
+    case match(pattern, head, env, gas - 1, m) do
+      {:ok, env, gas} -> match_list(patterns, tail, rest, env, gas, m)
+      stop -> stop
+    end
+  end
+
+  defp match_list(_patterns, _tail, _value, _env, gas, _m), do: {:nomatch, gas}
+
+  defp match_pairs([], _map, env, gas, _m), do: {:ok, env, gas}
+
+  defp match_pairs([{key, pattern} | pairs], map, env, gas, m) do
+    case pattern_key(key, env) do
+      {:ok, key} -> match_pair(key, pattern, pairs, map, env, gas - 1 - Walk.key_cost(key), m)
+      :nomatch -> {:nomatch, gas - 1}
+    end
+  end
+
+  defp match_pair(key, pattern, pairs, map, env, gas, m) do
+    case map do
+      %{^key => value} ->
+        case match(pattern, value, env, gas, m) do
+          {:ok, env, gas} -> match_pairs(pairs, map, env, gas, m)
+          stop -> stop
+        end
+
+      _missing ->
+        {:nomatch, gas}
+    end
+  end
+
+  # A key that is pinned can hold any value. One that cannot be a key is in no
+  # map, and is not looked up: the map would walk through all of it.
+  defp pattern_key({:pin, slot}, env) do
+    case env do
+      %{^slot => key} when is_key(key) -> {:ok, key}
+      _other -> :nomatch
+    end
+  end
+
+  defp pattern_key(key, _env), do: {:ok, key}
+
+  # ------------------------------------------------------------ values with parts
+  #
+  # The values of the parts come in the order they were worked on, last first.
+
+  defp build({:tuple, _nodes}, values), do: {:ok, :erlang.list_to_tuple(:lists.reverse(values))}
+  defp build({:list, _nodes}, values), do: {:ok, :lists.reverse(values)}
+
+  # [a, b | tail]. A script has no lists that end in something else than a list.
+  defp build({:cons, _nodes}, [tail | values]) when is_list(tail),
+    do: {:ok, :lists.reverse(values, tail)}
+
+  defp build({:cons, _nodes}, [tail | _values]), do: {:error, :improper_list, [tail]}
+
+  # Of two entries with the same key, the one that is written later counts. The
+  # pairs come last first, so a key that is there already is left alone.
+  defp build({:map, _nodes}, values), do: entries(values, %{}, 0)
+
+  defp build({:update, _nodes}, values) do
+    case :lists.reverse(values) do
+      [map | pairs] when is_plain_map(map) -> update(pairs, map, 0)
+      [other | _pairs] -> {:error, :not_a_map, [other]}
+    end
+  end
+
+  defp entries([], map, cost), do: {:ok, map, cost}
+
+  defp entries([value, key | rest], map, cost) when is_key(key) do
+    cost = cost + Walk.key_cost(key)
+
+    if is_map_key(map, key),
+      do: entries(rest, map, cost),
+      else: entries(rest, :maps.put(key, value, map), cost)
+  end
+
+  defp entries([_value, key | _rest], _map, _cost), do: {:error, :not_a_key, [key]}
+
+  # %{map | key => value} changes keys that the map has.
+  defp update([], map, cost), do: {:ok, map, cost}
+
+  defp update([key, value | rest], map, cost) when is_key(key) do
+    if is_map_key(map, key),
+      do: update(rest, :maps.put(key, value, map), cost + Walk.key_cost(key)),
+      else: {:error, :no_key, [key, map]}
+  end
+
+  defp update([key, _value | _rest], _map, _cost), do: {:error, :not_a_key, [key]}
 
   # ------------------------------------------------------------ operators
 
@@ -461,12 +680,28 @@ defmodule Ampule.Machine do
     end
   end
 
+  defp op2(:==, a, b, _m) when is_number(a) and is_number(b), do: {:ok, a == b, 1}
+  defp op2(:!=, a, b, _m) when is_number(a) and is_number(b), do: {:ok, a != b, 1}
+
   defp op2(operator, a, b, m) when operator in [:==, :!=] do
-    case equal(a, b, compare_parts(m)) do
+    case Walk.equal(a, b, compare_parts(m), :loose) do
       {same?, left} -> {:ok, same? == (operator == :==), compare_parts(m) - left}
-      :over -> {:error, :comparison_too_large, [compare_parts(m)]}
+      :over -> {:error, :comparison_too_large, [compare_parts(m)], compare_parts(m)}
     end
   end
+
+  # The list on the left is copied in front of the one on the right, so it is
+  # counted first, and no further than the size that one value can have.
+  defp op2(:++, a, b, m) when is_list(a) and is_list(b) do
+    most = bsr(value_bytes(m), 4)
+
+    case Walk.count(a, most) do
+      {:ok, count} -> {:ok, a ++ b, bsr(count, 2)}
+      :over -> {:error, :list_too_large, [most], bsr(most, 2)}
+    end
+  end
+
+  defp op2(:++, a, b, _m), do: {:error, :not_lists, [a, b]}
 
   defp op2(operator, a, b, _m) when is_number(a) and is_number(b),
     do: {:ok, order(operator, a, b)}
@@ -506,48 +741,8 @@ defmodule Ampule.Machine do
   defp as_text(value) when is_binary(value), do: {:ok, value}
   defp as_text(value) when is_integer(value), do: {:ok, Integer.to_string(value)}
   defp as_text(value) when is_float(value), do: {:ok, Float.to_string(value)}
-  defp as_text(true), do: {:ok, "true"}
-  defp as_text(false), do: {:ok, "false"}
   defp as_text(nil), do: {:ok, ""}
+  defp as_text(value) when is_atom(value), do: {:ok, Atom.to_string(value)}
+  defp as_text(%Symbol{name: name}) when is_binary(name), do: {:ok, name}
   defp as_text(_value), do: :error
-
-  # ------------------------------------------------------------ equality
-  #
-  # Two values are compared part by part, and every part is counted. The BEAM's
-  # own == would walk through a value however large it is, and a function value
-  # keeps variables that can keep function values in turn.
-  #
-  # Gives {same?, parts that are left}, or :over when the count is used up.
-
-  defp equal(_a, _b, left) when left <= 0, do: :over
-  defp equal(a, b, left) when is_number(a) and is_number(b), do: {a == b, left - 1}
-
-  defp equal(a, b, left) when is_binary(a) and is_binary(b) do
-    if byte_size(a) == byte_size(b),
-      do: {a == b, left - 1 - bsr(byte_size(a), 3)},
-      else: {false, left - 1}
-  end
-
-  defp equal(%Function{} = a, %Function{} = b, left) do
-    if a.index == b.index and map_size(a.env) == map_size(b.env),
-      do: equal_envs(:maps.next(:maps.iterator(a.env)), b.env, left - 1),
-      else: {false, left - 1}
-  end
-
-  defp equal(a, b, left), do: {a === b and not is_map(a), left - 1}
-
-  defp equal_envs(:none, _other, left), do: {true, left}
-
-  defp equal_envs({slot, value, iterator}, other, left) do
-    case other do
-      %{^slot => other_value} ->
-        case equal(value, other_value, left) do
-          {true, left} -> equal_envs(:maps.next(iterator), other, left)
-          result -> result
-        end
-
-      _missing ->
-        {false, left}
-    end
-  end
 end

@@ -51,8 +51,6 @@ defmodule Ampule.CompileErrorsTest do
      nil, {1, 1}},
     {"def div(a, b), do: a",
      "a function cannot have the name div, which is a word of the language", nil, {1, 1}},
-    {"def f(x, x), do: x", "the variable x stands twice in these parameters", nil, {1, 7}},
-    {"fn a, a -> a end", "the variable a stands twice in these parameters", nil, {1, 4}},
     {"def f()", "def needs a name and a do block", nil, {1, 1}},
     {"def 1, do: 2", "def needs the name of the function and its parameters", nil, {1, 1}},
     {"def f(x), do: x, else: 2", "def takes a do block and nothing else", nil, {1, 1}},
@@ -63,10 +61,47 @@ defmodule Ampule.CompileErrorsTest do
     {"case 1 do\nend", "case needs clauses written as pattern -> result", nil, {1, 1}},
     {"case 1 do\n  2\nend", "case needs clauses written as pattern -> result", nil, {1, 1}},
     {"case 1 do\n  1, 2 -> 3\nend", "a clause of case has one pattern on the left of ->", nil,
-     {2, 8}},
+     {2, 3}},
     {"1 + 1 = 2", "this cannot stand in a pattern", nil, {1, 3}},
     {"1 |> 2", "|> needs a call on its right, such as value |> double()", nil, {1, 3}},
     {"x = 1\nx |> x", "|> needs a call on its right, such as value |> double()", nil, {2, 3}},
+    # patterns
+    {"x = 1\n^x + 1", "^ pins a variable in a pattern, and cannot stand here", nil, {2, 1}},
+    {"^y = 1", "undefined variable y", nil, {1, 1}},
+    {"^1 = 1", "^ pins a variable, as in ^name", nil, {1, 1}},
+    {"k = 1\n%{k => 1} = %{}",
+     "a key in a pattern is a number, an atom or a text that is written out, " <>
+       "or a pinned variable such as ^key", nil, {2, 3}},
+    {"x = %{}\n%{x | a: 1} = x",
+     "%{map | key => value} makes a map, and cannot stand in a pattern", nil, {2, 1}},
+    {~S|x <> "a" = "ba"|, "in a pattern, the left side of <> is a text that is written out", nil,
+     {1, 3}},
+    {~S|"a" <> {x} = "ab"|, "in a pattern, the right side of <> is a variable or a text", nil,
+     {1, 5}},
+    {~S|"a" <> 1 = "ab"|, "in a pattern, the right side of <> is a variable or a text", nil,
+     {1, 8}},
+    {~S|case 1 do
+  "a#{1}" -> 1
+end|, ~S|a text in a pattern cannot have #{} in it|, nil, {2, 3}},
+    # values
+    {"x = %{}\nx.y()",
+     "y() cannot be called on a value: " <>
+       "a function is called by its name, and a function value with f.()", nil, {2, 3}},
+    {"'abc'",
+     "single quotes make a list of character numbers in Elixir, which a script does not have: " <>
+       "a text is written in double quotes", nil, {1, 1}},
+    {"x = ''",
+     "single quotes make a list of character numbers in Elixir, which a script does not have: " <>
+       "a text is written in double quotes", nil, {1, 5}},
+    {"[1 | [2], 3]",
+     "| stands before the rest of a list, as in [first | rest], " <>
+       "or before the changes of a map, as in %{map | key => value}", nil, {1, 4}},
+    {"{1, 2 | 3}",
+     "| stands before the rest of a list, as in [first | rest], " <>
+       "or before the changes of a map, as in %{map | key => value}", nil, {1, 7}},
+    {"[a | b | c] = [1, 2]",
+     "| stands before the rest of a list, as in [first | rest], " <>
+       "or before the changes of a map, as in %{map | key => value}", nil, {1, 8}},
     # what is outside the sandbox
     {~S|File.read!("/etc/passwd")|, "module File is not available", nil, {1, 6}},
     {"System.halt()", "module System is not available", nil, {1, 8}},
@@ -137,12 +172,9 @@ defmodule Ampule.CompileErrorsTest do
     # Each of these gets a meaning or a message of its own in a later milestone.
     # Until then the compiler refuses them with the place, and never lets one through.
     for source <- [
-          ":ok",
-          "[1, 2]",
-          "{1, 2}",
-          "{1, 2, 3}",
-          "%{a: 1}",
-          "x = 1\n^x = 1",
+          "%Foo{a: 1}",
+          "%{1}",
+          "[1 | 2 | 3]",
           "1 === 1",
           "&(&1 + 1)",
           "1..2",
@@ -150,14 +182,13 @@ defmodule Ampule.CompileErrorsTest do
           ~S|"a" =~ "a"|,
           "~r/a/",
           "~s(abc)",
-          "'abc'",
+          "~c(abc)",
           "<<1, 2>>",
           "<<>>",
           ~S|<<"abc">>|,
           "x = 1\nx[0]",
-          "x = 1\nx.y",
           "@x",
-          "1 ++ 2",
+          "[1] -- [1]",
           "unless true do\n  1\nend",
           "cond do\n  true -> 1\nend",
           "with x <- 1 do\n  x\nend",
@@ -220,7 +251,7 @@ defmodule Ampule.CompileErrorsTest do
 
       diagnostic = diagnostic!("x = #{Integer.pow(2, 64)}", limits: [integer_bits: 64])
       assert diagnostic.message == "this whole number has more than 64 bits"
-      assert {diagnostic.line, diagnostic.column} == {1, 3}
+      assert {diagnostic.line, diagnostic.column} == {1, 5}
 
       assert diagnostic!("x = #{Integer.pow(2, 1024)}").message ==
                "this whole number has more than 1024 bits"
@@ -288,7 +319,8 @@ defmodule Ampule.CompileErrorsTest do
       assert byte_size(diagnostic!("def #{long}(a), do: a\ndef #{long}(a), do: a").message) < 100
       assert byte_size(diagnostic!("A#{long}.b()").message) < 100
       assert byte_size(diagnostic!(":#{long}.#{long}()").message) < 300
-      assert byte_size(diagnostic!("def f(#{long}, #{long}), do: 1").message) < 150
+      assert byte_size(diagnostic!("x = 1\nx.#{long}()").message) < 200
+      assert byte_size(diagnostic!("^#{long} = 1").message) < 100
       assert byte_size(diagnostic!("#{long} = 1\n#{long}(2)").hint) < 250
       assert byte_size(diagnostic!("def #{long}(a), do: a\n#{long}").hint) < 250
     end

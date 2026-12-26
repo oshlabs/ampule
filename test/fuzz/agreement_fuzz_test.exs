@@ -6,10 +6,16 @@ defmodule Ampule.AgreementFuzzTest do
   #
   # Elixir evaluates the scripts here. That is safe because the test makes them:
   # nothing that a script writer wrote ever reaches Elixir's evaluator.
+  #
+  # An atom of the script is a script atom here and an atom there, so what Elixir
+  # gives goes through the door first, which puts every atom into the form that a
+  # script has it in.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
   alias Ampule.Dialect
+  alias Ampule.Door
+  alias Ampule.Limits
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
   alias Ampule.Test.Script
@@ -26,6 +32,7 @@ defmodule Ampule.AgreementFuzzTest do
 
         case {elixir(source), Ampule.run(program)} do
           {{:ok, expected}, {:done, value, _run}} ->
+            assert {:ok, expected, _parts} = as_a_script_has_it(expected), source
             assert value === expected, source
 
           {:arithmetic_error, {:error, error, _run}} ->
@@ -60,8 +67,13 @@ defmodule Ampule.AgreementFuzzTest do
     result
   end
 
+  defp as_a_script_has_it(value),
+    do: Door.admit(value, Dialect.names(%Dialect{}), Limits.new())
+
   test "the comparison notices a difference" do
     assert elixir("1 + 2") == {:ok, 3}
+    assert elixir("[:ok, :busy]") == {:ok, [:ok, :busy]}
+    assert as_a_script_has_it([:ok, :busy]) == {:ok, [:ok, %Ampule.Symbol{name: "busy"}], 5}
     assert elixir("div(1, 0)") == :arithmetic_error
     assert elixir("x = 2.0\n1 / (x - 2)") == :arithmetic_error
   end

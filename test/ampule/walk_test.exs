@@ -1,0 +1,224 @@
+defmodule Ampule.WalkTest do
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  import Ampule.Walk, only: [is_key: 1, is_plain_map: 1]
+
+  alias Ampule.Function
+  alias Ampule.Symbol
+  alias Ampule.Walk
+
+  # x = {x, x}, sixty times: small in memory, and 2^60 parts to walk through.
+  defp huge(leaf), do: Enum.reduce(1..60, leaf, fn _round, x -> {x, x} end)
+
+  # Values as a script holds them.
+  defp value do
+    simple =
+      one_of([
+        integer(-5..5),
+        member_of([1.0, 2.0, -1.5, 0.0]),
+        member_of([nil, true, false, :ok, :error]),
+        map(member_of(["a", "b", "ok", "name"]), &%Symbol{name: &1}),
+        member_of(["", "a", "ab", "ok", String.duplicate("x", 40)])
+      ])
+
+    tree(simple, fn inner ->
+      one_of([
+        list_of(inner, max_length: 4),
+        map(list_of(inner, max_length: 3), &List.to_tuple/1),
+        map(list_of(tuple({simple, inner}), max_length: 3), &Map.new/1)
+      ])
+    end)
+  end
+
+  # The parts of a value, counted the plain way.
+  defp parts(value) when is_binary(value), do: 1 + div(byte_size(value), 8)
+  defp parts(%Symbol{name: name}), do: 1 + div(byte_size(name), 8)
+  defp parts(value) when is_list(value), do: 1 + length(value) + sum(value)
+  defp parts(value) when is_tuple(value), do: 1 + sum(Tuple.to_list(value))
+
+  defp parts(value) when is_map(value),
+    do: 1 + sum(Map.keys(value)) + sum(Map.values(value))
+
+  defp parts(_value), do: 1
+
+  defp sum(values), do: values |> Enum.map(&parts/1) |> Enum.sum()
+
+  describe "equal/4" do
+    property "agrees with == on ordinary values" do
+      check all a <- value(),
+                b <- one_of([value(), constant(a)]) do
+        assert {same?, left} = Walk.equal(a, b, 1_000_000, :loose)
+        assert same? == (a == b)
+        assert left < 1_000_000
+      end
+    end
+
+    property "agrees with === when it compares strictly" do
+      check all a <- value(),
+                b <- one_of([value(), constant(a)]) do
+        assert {same?, _left} = Walk.equal(a, b, 1_000_000, :strict)
+        assert same? == (a === b)
+      end
+    end
+
+    property "counts no more parts than the two values have, and stops when they are used up" do
+      check all a <- value(),
+                b <- one_of([value(), constant(a)]) do
+        {_same?, left} = Walk.equal(a, b, 1_000_000, :loose)
+        used = 1_000_000 - left
+
+        # A key is looked up and not walked through, so a map can cost less than
+        # its parts, and never more than twice.
+        assert used >= 1
+        assert used <= 2 * (parts(a) + parts(b))
+
+        assert Walk.equal(a, b, used, :loose) == {a == b, 0}
+        assert Walk.equal(a, b, used - 1, :loose) == :over
+        assert Walk.equal(a, b, 0, :loose) == :over
+      end
+    end
+
+    test "1 equals 1.0 loosely, and not strictly, wherever it stands" do
+      assert {true, _} = Walk.equal(1, 1.0, 10, :loose)
+      assert {false, _} = Walk.equal(1, 1.0, 10, :strict)
+      assert {true, _} = Walk.equal([{1, %{ok: 2}}], [{1.0, %{ok: 2.0}}], 100, :loose)
+      assert {false, _} = Walk.equal([{1, %{ok: 2}}], [{1, %{ok: 2.0}}], 100, :strict)
+    end
+
+    test "the keys of a map are never compared loosely" do
+      assert {false, _} = Walk.equal(%{1 => :ok}, %{1.0 => :ok}, 100, :loose)
+    end
+
+    test "two script atoms are equal when they have the same name" do
+      assert {true, _} = Walk.equal(%Symbol{name: "a"}, %Symbol{name: "a"}, 10, :loose)
+      assert {false, _} = Walk.equal(%Symbol{name: "a"}, %Symbol{name: "b"}, 10, :loose)
+      assert {false, _} = Walk.equal(%Symbol{name: "a"}, "a", 10, :loose)
+      assert {false, _} = Walk.equal(%Symbol{name: "ok"}, :ok, 10, :loose)
+    end
+
+    test "a sealed value equals no map" do
+      symbol = %Symbol{name: "a"}
+      function = %Function{index: 1, arity: 0, env: %{}}
+
+      assert {false, _} = Walk.equal(symbol, Map.from_struct(symbol), 10, :loose)
+      assert {false, _} = Walk.equal(Map.from_struct(symbol), symbol, 10, :loose)
+      assert {false, _} = Walk.equal(function, symbol, 10, :loose)
+      assert {false, _} = Walk.equal(function, %{}, 10, :loose)
+    end
+
+    test "two function values are equal when the same fn made them with equal variables" do
+      one = %Function{index: 1, arity: 0, env: %{0 => [1, 2], 3 => :ok}}
+
+      assert {true, _} = Walk.equal(one, %{one | env: %{3 => :ok, 0 => [1, 2]}}, 100, :loose)
+      assert {false, _} = Walk.equal(one, %{one | index: 2}, 100, :loose)
+      assert {false, _} = Walk.equal(one, %{one | env: %{0 => [1, 3], 3 => :ok}}, 100, :loose)
+      assert {false, _} = Walk.equal(one, %{one | env: %{0 => [1, 2]}}, 100, :loose)
+    end
+
+    test "comparing text costs a part for every 8 bytes, when the sizes are the same" do
+      text = String.duplicate("a", 800)
+
+      assert Walk.equal(text, text, 1_000, :loose) == {true, 1_000 - 101}
+      assert Walk.equal(text, text <> "b", 1_000, :loose) == {false, 999}
+    end
+
+    test "a value that is huge to walk through is given up on at the limit" do
+      {micros, result} = :timer.tc(fn -> Walk.equal(huge(0), huge(0), 300_000, :loose) end)
+
+      assert result == :over
+      assert micros < 1_000_000
+
+      # A difference that is found early is an answer, however large the rest is.
+      assert {false, _left} = Walk.equal(huge(0), huge(1), 300_000, :loose)
+      assert {false, _left} = Walk.equal(huge(0), [huge(0)], 300_000, :loose)
+    end
+  end
+
+  describe "size/2" do
+    property "counts the parts of a value" do
+      check all value <- value() do
+        assert Walk.size(value, 1_000_000) == {:ok, parts(value)}
+      end
+    end
+
+    property "gives up on a value of more parts than the limit, and on no other" do
+      check all value <- value() do
+        parts = parts(value)
+
+        assert Walk.size(value, parts) == {:ok, parts}
+        assert Walk.size(value, parts - 1) == :over
+        assert Walk.size(value, 0) == :over
+      end
+    end
+
+    test "counts a part for every 8 bytes of a text and of the name of a script atom" do
+      assert Walk.size("", 100) == {:ok, 1}
+      assert Walk.size("1234567", 100) == {:ok, 1}
+      assert Walk.size("12345678", 100) == {:ok, 2}
+      assert Walk.size(%Symbol{name: "12345678"}, 100) == {:ok, 2}
+      assert Walk.size(String.duplicate("a", 800), 100) == :over
+    end
+
+    test "says that a value has a function value in it" do
+      function = %Function{index: 1, arity: 0, env: %{}}
+
+      assert Walk.size(function, 100) == :sealed
+      assert Walk.size([1, {2, %{ok: function}}], 100) == :sealed
+      assert Walk.size(%{__struct__: :other}, 100) == :sealed
+    end
+
+    test "gives up on a value that is huge to walk through" do
+      {micros, result} = :timer.tc(fn -> Walk.size(huge(0), 100_000) end)
+
+      assert result == :over
+      assert micros < 1_000_000
+    end
+  end
+
+  describe "count/2" do
+    test "is the length of a list, up to the limit" do
+      assert Walk.count([], 10) == {:ok, 0}
+      assert Walk.count([1, 2, 3], 10) == {:ok, 3}
+      assert Walk.count([1, 2, 3], 3) == {:ok, 3}
+      assert Walk.count([1, 2, 3], 2) == :over
+      assert Walk.count(Enum.to_list(1..1_000_000), 100) == :over
+    end
+
+    test "is :over for what is not a list" do
+      assert Walk.count(:ok, 10) == :over
+      assert Walk.count([1 | 2], 10) == :over
+    end
+  end
+
+  describe "the guards" do
+    test "is_key is true for numbers, atoms and text" do
+      for key <- [1, 1.5, "a", "", :ok, nil, true, %Symbol{name: "a"}] do
+        assert is_key(key)
+      end
+
+      for other <- [[], [1], {1}, %{}, %{name: "a"}, %Function{index: 0, arity: 0, env: %{}}] do
+        refute is_key(other)
+      end
+    end
+
+    test "is_plain_map is true for a map of a script, and false for a sealed value" do
+      assert is_plain_map(%{})
+      assert is_plain_map(%{%Symbol{name: "a"} => 1})
+      refute is_plain_map(%Symbol{name: "a"})
+      refute is_plain_map(%Function{index: 0, arity: 0, env: %{}})
+      refute is_plain_map([])
+    end
+  end
+
+  describe "key_cost/1" do
+    test "is a step for every 16 bytes of a text or of the name of a script atom" do
+      assert Walk.key_cost("") == 0
+      assert Walk.key_cost(String.duplicate("a", 15)) == 0
+      assert Walk.key_cost(String.duplicate("a", 160)) == 10
+      assert Walk.key_cost(%Symbol{name: String.duplicate("a", 160)}) == 10
+      assert Walk.key_cost(:ok) == 0
+      assert Walk.key_cost(12) == 0
+    end
+  end
+end

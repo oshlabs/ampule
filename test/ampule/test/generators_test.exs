@@ -19,6 +19,7 @@ defmodule Ampule.Test.GeneratorsTest do
     "&&",
     "*",
     "+",
+    "++",
     "-",
     "/",
     "<",
@@ -33,13 +34,30 @@ defmodule Ampule.Test.GeneratorsTest do
     "a call of a function value",
     "a call of a function value in tail position",
     "a float",
-    "a pattern that is a literal",
-    "a pattern that is a variable",
+    "a list",
+    "a list with a tail",
+    "a map",
+    "a map with changes",
+    "a pattern for a list",
+    "a pattern for a list with a tail",
+    "a pattern for a map",
+    "a pattern for a map with a pinned key",
+    "a pattern for a text with a start",
+    "a pattern for a tuple",
     "a pattern that is _",
+    "a pattern that is a literal",
+    "a pattern that is a pinned variable",
+    "a pattern that is a script atom",
+    "a pattern that is a variable",
+    "a pattern that is a variable again",
+    "a pattern that is two patterns",
+    "a script atom",
     "a text",
     "a text with values in it",
+    "a tuple",
     "a variable",
     "a whole number",
+    "an atom of the vocabulary",
     "and",
     "case",
     "div",
@@ -52,6 +70,7 @@ defmodule Ampule.Test.GeneratorsTest do
     "rem",
     "the sign +",
     "the sign -",
+    "the value of a key",
     "true or false",
     "||"
   ]
@@ -62,19 +81,27 @@ defmodule Ampule.Test.GeneratorsTest do
     :comparison_too_large,
     :division_by_zero,
     :float_overflow,
+    :improper_list,
+    :list_too_large,
     :no_clause,
+    :no_field,
     :no_function_clause,
+    :no_key,
     :no_match,
     :not_a_function,
+    :not_a_key,
+    :not_a_map,
     :not_a_number,
     :not_boolean,
     :not_for_text,
+    :not_lists,
     :not_numbers,
     :not_ordered,
     :not_text,
     :not_whole_numbers,
     :number_too_large,
     :result_cannot_leave,
+    :result_too_large,
     :value_too_large,
     :wrong_arity
   ]
@@ -83,8 +110,15 @@ defmodule Ampule.Test.GeneratorsTest do
     [run_steps: 20_000],
     [run_steps: 5_000, call_depth: 50],
     [run_steps: 30_000, call_depth: 300, value_bytes: 4_096, integer_bits: 128],
-    [run_steps: 20_000, value_bytes: 2_000, compare_parts: 30],
-    [run_steps: 500, call_depth: 10, value_bytes: 64, integer_bits: 16, compare_parts: 5]
+    [run_steps: 20_000, value_bytes: 2_000, compare_parts: 30, value_parts: 40],
+    [
+      run_steps: 500,
+      call_depth: 10,
+      value_bytes: 64,
+      integer_bits: 16,
+      compare_parts: 5,
+      value_parts: 6
+    ]
   ]
 
   describe "script/0" do
@@ -100,24 +134,29 @@ defmodule Ampule.Test.GeneratorsTest do
     end
 
     test "gives scripts that end in every way a run can end" do
+      # Each script runs under one of the limits, in turn. The rarest ending is
+      # then reached by a few scripts, and not by one script five times.
       ends =
-        for source <- Generators.sample(Generators.script(), 400, 1), limits <- @limits do
+        Generators.script()
+        |> Generators.sample(1_500, 1)
+        |> Enum.zip(Stream.cycle(@limits))
+        |> Enum.map(fn {source, limits} ->
           case Ampule.run(compile!(source), limits: limits) do
             {:done, _value, _run} -> :done
             {:paused, :budget, _run} -> :paused
             {:error, error, _run} -> error.reason
           end
-        end
+        end)
 
       counts = Enum.frequencies(ends)
 
       assert Enum.sort(Map.keys(counts) -- [:done, :paused]) == @reasons
 
       # A generator whose scripts all fail at their first operation tests little.
-      # About one in six of these runs ends well, and about one in eight is still
+      # About one in six of these runs ends well, and about one in six is still
       # running when its steps are used up.
       assert counts.done > length(ends) / 10
-      assert counts.paused > length(ends) / 15
+      assert counts.paused > length(ends) / 10
     end
   end
 
@@ -223,13 +262,21 @@ defmodule Ampule.Test.GeneratorsTest do
   defp words({:lit, value}) when is_binary(value), do: ["a text"]
   defp words({:lit, value}) when is_boolean(value), do: ["true or false"]
   defp words({:lit, nil}), do: ["nil"]
+  defp words({:lit, value}) when is_atom(value), do: ["an atom of the vocabulary"]
+  defp words({:lit, %Ampule.Symbol{}}), do: ["a script atom"]
+  defp words({:tuple, _nodes}), do: ["a tuple"]
+  defp words({:list, _nodes}), do: ["a list"]
+  defp words({:cons, _nodes}), do: ["a list with a tail"]
+  defp words({:map, _nodes}), do: ["a map"]
+  defp words({:update, _nodes}), do: ["a map with changes"]
+  defp words({:field, _map, _key}), do: ["the value of a key"]
   defp words({:var, _slot}), do: ["a variable"]
-  defp words({:match, pattern, _value}), do: ["pattern = value", pattern(pattern)]
+  defp words({:match, pattern, _value}), do: ["pattern = value" | patterns(pattern)]
   defp words({:seq, _nodes}), do: ["a block of statements"]
   defp words({:if, _condition, _then, _otherwise}), do: ["if"]
 
   defp words({:case, _subject, clauses}),
-    do: ["case" | for({pattern, _guard, _body} <- clauses, do: pattern(pattern))]
+    do: ["case" | for({pattern, _guard, _body} <- clauses, words <- patterns(pattern), do: words)]
 
   defp words({:op1, :-, _operand}), do: ["the sign -"]
   defp words({:op1, :+, _operand}), do: ["the sign +"]
@@ -249,7 +296,33 @@ defmodule Ampule.Test.GeneratorsTest do
 
   defp words({:fn, _function, _arity, _kept}), do: ["fn"]
 
-  defp pattern(:pany), do: "a pattern that is _"
-  defp pattern({:pvar, _slot}), do: "a pattern that is a variable"
-  defp pattern({:plit, _value}), do: "a pattern that is a literal"
+  # A pattern in words, and the patterns in it.
+  defp patterns(:pany), do: ["a pattern that is _"]
+  defp patterns({:pvar, _slot}), do: ["a pattern that is a variable"]
+  defp patterns({:psame, _slot}), do: ["a pattern that is a variable again"]
+  defp patterns({:ppin, _slot}), do: ["a pattern that is a pinned variable"]
+  defp patterns({:plit, _value}), do: ["a pattern that is a literal"]
+  defp patterns({:psym, _name}), do: ["a pattern that is a script atom"]
+
+  defp patterns({:ptuple, _size, inner}),
+    do: ["a pattern for a tuple" | Enum.flat_map(inner, &patterns/1)]
+
+  defp patterns({:plist, inner, nil}),
+    do: ["a pattern for a list" | Enum.flat_map(inner, &patterns/1)]
+
+  defp patterns({:plist, inner, tail}),
+    do: ["a pattern for a list with a tail" | Enum.flat_map([tail | inner], &patterns/1)]
+
+  defp patterns({:pmap, pairs}) do
+    pinned = for {{:pin, _slot}, _pattern} <- pairs, do: "a pattern for a map with a pinned key"
+
+    ["a pattern for a map" | pinned] ++
+      Enum.flat_map(pairs, fn {_key, pattern} -> patterns(pattern) end)
+  end
+
+  defp patterns({:pprefix, _text, rest}),
+    do: ["a pattern for a text with a start" | patterns(rest)]
+
+  defp patterns({:pboth, one, other}),
+    do: ["a pattern that is two patterns" | patterns(one) ++ patterns(other)]
 end

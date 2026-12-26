@@ -27,9 +27,10 @@ This plan builds the library described in [design.md](design.md), in milestones 
    - Builds: parsing with names as data; compiler and machine for numbers, text, variables, `if`, `case`, `def`, `fn` and tail calls; steps, pausing and continuing; errors with places from the first day, and `Ampule.where`.
    - Done when: a paused loop continues exactly, one call gives the same as many small calls, and the fuzz tests for the interpreter, the compiler and the error reports pass.
    - Open: the choices made while building it are listed at the end of design section 13 and have not been reviewed.
-3. **Values and the door**
+3. **Values and the door** (done)
    - Builds: lists, tuples, maps, patterns, atoms in two forms, sealed values, the door, the counted walk.
    - Done when: the door agrees with a separately written checker on random terms, and no test adds an atom to the VM.
+   - Open: the choices made while building it are listed at the end of design section 13 and have not been reviewed.
 4. **Dialects**
    - Builds: `use Ampule.Dialect`, `defcommand` with types, `context`, `vocabulary`, features, the generated reference, `Ampule.eval`.
    - Done when: wrong arguments are refused before a command runs, and a command that raises gives a report with the part for the host developer.

@@ -10,6 +10,7 @@ defmodule Ampule.MachineFuzzTest do
   #   - many small calls end where one call ends, after the same steps;
   #   - a paused run can go on twice from the same point, to the same end;
   #   - a run never takes many more steps than its budget;
+  #   - a result is no larger than its limits let out;
   #   - no single call takes long.
   use ExUnit.Case, async: true
   use ExUnitProperties
@@ -17,6 +18,7 @@ defmodule Ampule.MachineFuzzTest do
   import Ampule.Test.Script, only: [compile!: 1, summary: 1, in_slices: 3]
 
   alias Ampule.Dialect
+  alias Ampule.Door
   alias Ampule.Limits
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
@@ -71,14 +73,15 @@ defmodule Ampule.MachineFuzzTest do
        fn -> summary(whole) != summary(pieces) end},
       {fn -> "#{elem(whole, 2).steps} steps were taken, far over the budget" end,
        fn -> elem(whole, 2).steps > allowed end},
+      {"the result is larger than the limits let out",
+       fn -> not leaves?(whole, Limits.new(limits)) end},
       {"one call took #{div(slowest, 1_000)} ms", fn -> slowest > @call_millis * 1_000 end},
       {"going on twice from one point gave two ends",
        fn -> not same_twice?(program, slices, limits) end}
     ])
   end
 
-  defp outcome?({:done, value, %Ampule.Run{status: :done}}),
-    do: is_number(value) or is_binary(value) or is_boolean(value) or is_nil(value)
+  defp outcome?({:done, _value, %Ampule.Run{status: :done}}), do: true
 
   defp outcome?({:paused, :budget, %Ampule.Run{status: :paused}}), do: true
 
@@ -87,10 +90,21 @@ defmodule Ampule.MachineFuzzTest do
 
   defp outcome?(_other), do: false
 
+  # A result that left went through the door, so it has no function value in it
+  # and no more parts than the limit: the test process could hold it and compare
+  # it. It is not sent there all the same.
+  defp leaves?({:done, value, _run}, limits),
+    do: match?({:ok, _parts}, Door.out(value, limits.value_parts))
+
+  defp leaves?(_outcome, _limits), do: true
+
   # One operation can cost more than what is left: a comparison up to its limit
-  # of parts, and work on a text in proportion to the largest text.
-  defp allowed_steps(limits),
-    do: limits.run_steps + limits.compare_parts + div(limits.value_bytes, 4) + 1_000
+  # of parts, work on a text or a list in proportion to the largest there can
+  # be, and the result on its way out up to its limit of parts.
+  defp allowed_steps(limits) do
+    limits.run_steps + limits.compare_parts + div(limits.value_bytes, 4) + limits.value_parts +
+      1_000
+  end
 
   # Like Ampule.Test.Script.in_slices/3, and measures the longest call.
   defp timed_slices(program, [first | _] = slices, limits) do

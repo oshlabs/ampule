@@ -12,7 +12,8 @@ defmodule Ampule.LimitsTest do
              call_depth: 10_000,
              value_bytes: 1_048_576,
              integer_bits: 1024,
-             compare_parts: 300_000
+             compare_parts: 300_000,
+             value_parts: 100_000
            }
   end
 

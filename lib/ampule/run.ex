@@ -19,7 +19,7 @@ defmodule Ampule.Run do
       iex> {:ok, program} = Ampule.compile("1 + 2", %Ampule.Dialect{})
       iex> {:done, 3, run} = Ampule.run(program)
       iex> {run.status, run.steps}
-      {:done, 3}
+      {:done, 4}
 
   """
 

@@ -17,9 +17,12 @@ defmodule Ampule.StepsTest do
 
   defp count_to(limit), do: String.replace(@count_to, "LIMIT", Integer.to_string(limit))
 
+  # The steps a script takes until it has its result. Handing the result to the
+  # host costs a step for each of its parts, and that is taken off here.
   defp steps(source, opts \\ []) do
-    {:done, _value, run} = source |> compile!() |> Ampule.run(opts)
-    run.steps
+    {:done, value, run} = source |> compile!() |> Ampule.run(opts)
+    {:ok, parts} = Ampule.Door.out(value, run.limits.value_parts)
+    run.steps - parts
   end
 
   describe "a step" do
@@ -70,9 +73,10 @@ defmodule Ampule.StepsTest do
       assert steps("1 == 1") == 3 + 1
       assert steps("f = fn -> 1 end\nf == f") == 6 + 1
 
-      # The function value keeps a and b, and is compared by them.
+      # The function value keeps a and b, and is compared by them: one part for
+      # the function value, and for each variable one and the parts of its value.
       kept = "a = 1\nb = 2\nc = 3\nf = fn -> a + b end\nf == f"
-      assert steps(kept) == 12 + 2 + (1 + 2)
+      assert steps(kept) == 12 + 2 + (1 + 2 * 2)
     end
 
     test "making a function value costs a step for every variable it keeps" do
@@ -87,7 +91,7 @@ defmodule Ampule.StepsTest do
       assert {:done, 500, first} = Ampule.run(program)
       assert {:done, 500, second} = Ampule.run(program)
       assert first.steps == second.steps
-      assert first.steps == 4508
+      assert first.steps == 4509
     end
   end
 
@@ -107,7 +111,7 @@ defmodule Ampule.StepsTest do
       assert {:paused, :slice, run} = Ampule.continue(run, steps: 1_000)
       assert {:paused, :slice, run} = Ampule.continue(run, steps: 2_000)
       assert {:done, 500, run} = Ampule.continue(run, steps: 1_000)
-      assert run.steps == 4508
+      assert run.steps == 4509
       assert run.status == :done
     end
 
@@ -116,12 +120,13 @@ defmodule Ampule.StepsTest do
 
       assert {:paused, :slice, run} = Ampule.run(program, steps: 7)
       assert {:done, 500, run} = Ampule.continue(run)
-      assert run.steps == 4508
+      assert run.steps == 4509
     end
 
     test "a script that ends within its steps is done" do
+      # three steps for the script, and one for handing over its result
       assert {:done, 3, run} = "1 + 2" |> compile!() |> Ampule.run(steps: 3)
-      assert run.steps == 3
+      assert run.steps == 4
       assert {:paused, :slice, _run} = "1 + 2" |> compile!() |> Ampule.run(steps: 2)
     end
 
@@ -257,7 +262,7 @@ defmodule Ampule.StepsTest do
       assert run.steps == 800
 
       assert {:done, 100, run} = run |> Ampule.grant(steps: 1_000) |> Ampule.continue()
-      assert run.steps == 908
+      assert run.steps == 909
     end
 
     test "counts the steps of all calls together" do

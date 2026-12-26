@@ -112,7 +112,7 @@ defmodule AmpuleTest do
         |> Task.async_stream(fn _ -> summary(Ampule.run(program)) end)
         |> Enum.map(fn {:ok, result} -> result end)
 
-      assert Enum.uniq(results) == [{:done, 50, 558}]
+      assert Enum.uniq(results) == [{:done, 50, 559}]
     end
   end
 
@@ -120,7 +120,7 @@ defmodule AmpuleTest do
     test "gives the result and the run" do
       assert {:done, 3, %Run{} = run} = Ampule.run(compile!("1 + 2"))
       assert run.status == :done
-      assert run.steps == 3
+      assert run.steps == 4
       assert run.limits == %Limits{}
       assert %Program{} = run.program
     end

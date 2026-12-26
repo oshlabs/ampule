@@ -44,6 +44,8 @@ defmodule Ampule.Report do
   alias Ampule.Limits
   alias Ampule.Program
   alias Ampule.Render
+  alias Ampule.Suggest
+  alias Ampule.Symbol
 
   defstruct kind: :error,
             message: "",
@@ -101,6 +103,7 @@ defmodule Ampule.Report do
 
   @max_calls 25
   @max_variables 20
+  @max_keys_for_a_hint 64
   @excerpt_characters 160
 
   @doc ~S"""
@@ -386,6 +389,30 @@ defmodule Ampule.Report do
   defp sentence(:comparison_too_large, [parts], _limits) when is_integer(parts),
     do: "this comparison goes through more than #{parts} parts"
 
+  defp sentence(:improper_list, [tail], _limits),
+    do: "the tail of a list must be a list, but this is #{show(tail)}"
+
+  defp sentence(:not_lists, [a, b], _limits),
+    do: "++ joins two lists, but this is #{show(a)} and #{show(b)}"
+
+  defp sentence(:list_too_large, [most], _limits) when is_integer(most),
+    do: "the list on the left of ++ has more than #{most} elements"
+
+  defp sentence(:not_a_key, [key], _limits),
+    do: "a key of a map is a number, an atom or a text, but this is #{show(key)}"
+
+  defp sentence(:not_a_map, [value], _limits),
+    do: "%{map | key => value} changes a map, but this is #{show(value)}"
+
+  defp sentence(:no_key, [key, map], _limits),
+    do: "the map #{Render.text(map, 40)} has no key #{show(key)}"
+
+  defp sentence(:no_field, [value, key], _limits),
+    do: "#{show(value)} is not a map, so it has no key #{show(key)}"
+
+  defp sentence(:result_too_large, [parts], _limits) when is_integer(parts),
+    do: "the script ends with a value of more than #{parts} parts"
+
   defp sentence(:result_cannot_leave, [a], _limits),
     do: "the script ends with #{show(a)}, and a function cannot leave a script"
 
@@ -393,4 +420,36 @@ defmodule Ampule.Report do
     do: "the interpreter failed. That is a mistake in Ampule, not in the script"
 
   defp show(value), do: Render.text(value, 60)
+
+  @doc false
+  # What may help, to be said after the sentence. For a key that a map does not
+  # have, that is the key it does have that is most like it: the same name in
+  # the other kind, as in "name" for :name, or a name that differs by a letter.
+  # Only the keys of a small map are looked at.
+  @spec hint(atom, [term]) :: String.t() | nil
+  def hint(:no_key, [key, map]) when is_map(map) and map_size(map) <= @max_keys_for_a_hint do
+    name = name_of(key)
+    named = for other <- Map.keys(map), text = name_of(other), text != nil, do: {text, other}
+
+    with true <- is_binary(name),
+         {_name, other} <- List.keyfind(named, name, 0) || closest(name, named) do
+      "did you mean #{show(other)}?"
+    else
+      _nothing -> nil
+    end
+  end
+
+  def hint(_reason, _values), do: nil
+
+  defp closest(name, named) do
+    case Suggest.closest(name, Enum.map(named, &elem(&1, 0))) do
+      nil -> nil
+      best -> List.keyfind(named, best, 0)
+    end
+  end
+
+  defp name_of(key) when is_binary(key), do: key
+  defp name_of(key) when is_atom(key), do: Atom.to_string(key)
+  defp name_of(%Symbol{name: name}) when is_binary(name), do: name
+  defp name_of(_number), do: nil
 end

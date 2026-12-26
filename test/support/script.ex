@@ -106,7 +106,7 @@ defmodule Ampule.Test.Script do
       iex> program = Ampule.Test.Script.compile!("1 + 2 + 3")
       iex> {:done, 6, run} = Ampule.Test.Script.in_slices(program, [1, 2])
       iex> run.steps
-      5
+      6
 
   """
   @spec in_slices(Program.t(), [pos_integer, ...], keyword) :: Ampule.outcome()
@@ -123,13 +123,36 @@ defmodule Ampule.Test.Script do
   defp go_on(outcome, _rest, _slices), do: outcome
 
   @doc """
+  Runs a function and gives the work it did with its result. The work is counted in
+  reductions of the VM, which is about the number of function calls.
+
+  A test that has to show that something stops early measures the work and not the
+  time. The time depends on what else the machine is doing, and the work does not.
+
+  ## Examples
+
+      iex> {few, 3} = Ampule.Test.Script.work(fn -> length([1, 2, 3]) end)
+      iex> {many, 100_000} = Ampule.Test.Script.work(fn -> Enum.count(1..100_000, &(&1 > 0)) end)
+      iex> few < 1_000 and many > 50_000
+      true
+
+  """
+  @spec work((-> result)) :: {non_neg_integer, result} when result: term
+  def work(fun) when is_function(fun, 0) do
+    {:reductions, before} = Process.info(self(), :reductions)
+    result = fun.()
+    {:reductions, later} = Process.info(self(), :reductions)
+    {later - before, result}
+  end
+
+  @doc """
   The summary of an outcome.
 
   ## Examples
 
       iex> program = Ampule.Test.Script.compile!("1 + 2")
       iex> Ampule.Test.Script.summary(Ampule.run(program))
-      {:done, 3, 3}
+      {:done, 3, 4}
 
   """
   @spec summary(Ampule.outcome()) :: summary

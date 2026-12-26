@@ -25,6 +25,12 @@ defmodule Ampule.Syntax do
   - `{:interpolation, position, parts}`: a text with `#{}` in it. A part is a piece
     of text or a form.
   - `{:atom, position, name}` and `{:dynamic_atom, position}` (`:"a#{b}"`)
+  - `{:list, position, elements, tail}`: `[a, b]`, and `[a, b | tail]`. The tail is
+    `nil` for a list that is written out.
+  - `{:tuple, position, elements}`
+  - `{:map, position, pairs}` and `{:map_update, position, map, pairs}`:
+    `%{key => value}` and `%{map | key => value}`. A pair is `{key, value}`.
+  - `{:pin, position, form}`: `^name`
   - `{:variable, position, name}`
   - `{:call, position, name, arguments, blocks}`: `f(x)`. The blocks are `nil`, or a
     list of `{"do", form}` and the like for a call that ends in `do ... end`.
@@ -107,7 +113,13 @@ defmodule Ampule.Syntax do
   end
 
   defp elixir_parser(source, encoder) do
-    options = [static_atoms_encoder: encoder, columns: true, emit_warnings: false]
+    options = [
+      static_atoms_encoder: encoder,
+      literal_encoder: &literal/2,
+      token_metadata: true,
+      columns: true,
+      emit_warnings: false
+    ]
 
     case Code.string_to_quoted(source, options) do
       {:ok, quoted} ->
@@ -122,6 +134,33 @@ defmodule Ampule.Syntax do
   catch
     _kind, _reason -> :raised
   end
+
+  # The parser gives no place for a value that is written out: a number, a text,
+  # an atom, a list, a tuple of two. It hands each of them to this function with
+  # its place, and what this function returns takes the place of the value in
+  # the tree. So every such value is wrapped, to keep its place.
+  #
+  # Two kinds stay as they are, because the parser and this module look for them
+  # in the tree: the words of a block that is written with do and end, and a name
+  # that is written as "name:".
+  #
+  # 'abc' is a list of numbers in Elixir, and comes as one. What tells it from a
+  # list in brackets is the quote it was written with, so it is marked here.
+  defp literal(list, meta) when is_list(list) and is_list(meta) do
+    if List.keymember?(meta, :delimiter, 0),
+      do: {:ok, {:"$charlist", meta, []}},
+      else: {:ok, {:"$lit", meta, [list]}}
+  end
+
+  defp literal(word, _meta) when word in @block_atoms, do: {:ok, word}
+
+  defp literal({:"$a", _name} = name, meta) when is_list(meta) do
+    if List.keymember?(meta, :format, 0),
+      do: {:ok, name},
+      else: {:ok, {:"$lit", meta, [name]}}
+  end
+
+  defp literal(value, meta), do: {:ok, {:"$lit", meta, [value]}}
 
   # The message of the parser, and the hint when it has one.
   #
@@ -252,15 +291,24 @@ defmodule Ampule.Syntax do
 
   # ------------------------------------------------------------ forms
   #
-  # The second argument is the place of whatever the piece is part of. Elixir gives
-  # no place for a number or a text, so those take the place of what holds them.
+  # The second argument is the place of whatever the piece is part of. A piece
+  # that has no place of its own takes that one.
+
+  # a value that is written out, with its place
+  defp form({:"$lit", meta, [value]}, at), do: form(value, position(meta, at))
 
   defp form(value, at) when is_integer(value) or is_float(value) or is_binary(value),
     do: {:literal, at, value}
 
   defp form(value, at) when is_boolean(value) or is_nil(value), do: {:literal, at, value}
 
+  # The parser has atoms of its own for the names of operators, as in :+, and
+  # does not hand those over as text.
+  defp form(value, at) when is_atom(value), do: {:atom, at, Atom.to_string(value)}
+
   defp form({:"$a", name}, at) when is_binary(name), do: {:atom, at, name}
+
+  defp form({:"$charlist", meta, []}, at), do: {:other, position(meta, at), :charlist}
 
   # a variable
   defp form({{:"$a", name}, meta, nil}, at) when is_binary(name),
@@ -363,20 +411,64 @@ defmodule Ampule.Syntax do
 
   defp form({:@, meta, _}, at), do: {:other, position(meta, at), :context}
   defp form({:&, meta, _}, at), do: {:other, position(meta, at), :capture}
-  defp form({:^, meta, _}, at), do: {:other, position(meta, at), :pin}
-  defp form({:%{}, meta, _}, at), do: {:other, position(meta, at), :map}
+
+  defp form({:^, meta, [pinned]}, at) do
+    at = position(meta, at)
+    {:pin, at, form(pinned, at)}
+  end
+
+  defp form({:%{}, meta, [{:|, _, [map, pairs]}]}, at) when is_list(pairs) do
+    at = position(meta, at)
+
+    if Enum.all?(pairs, &match?({_key, _value}, &1)),
+      do: {:map_update, at, form(map, at), pairs(pairs, at)},
+      else: {:invalid, at, "a map is changed with %{map | key => value}"}
+  end
+
+  defp form({:%{}, meta, pairs}, at) when is_list(pairs) do
+    at = position(meta, at)
+
+    if Enum.all?(pairs, &match?({_key, _value}, &1)),
+      do: {:map, at, pairs(pairs, at)},
+      else: {:invalid, at, "a map is written as %{key => value}"}
+  end
+
   defp form({:%, meta, _}, at), do: {:other, position(meta, at), :struct}
-  defp form({:{}, meta, _}, at), do: {:other, position(meta, at), :tuple}
+
+  defp form({:{}, meta, elements}, at) when is_list(elements) do
+    at = position(meta, at)
+    {:tuple, at, forms(elements, at)}
+  end
+
+  # | anywhere else than before the last part of a list or the changes of a map
+  defp form({:|, meta, _}, at) do
+    {:invalid, position(meta, at),
+     "| stands before the rest of a list, as in [first | rest], " <>
+       "or before the changes of a map, as in %{map | key => value}"}
+  end
+
   defp form({:when, meta, _}, at), do: {:other, position(meta, at), :guard}
   defp form({:->, meta, _}, at), do: {:other, position(meta, at), :arrow}
-  defp form({_first, _second}, at), do: {:other, at, :tuple}
-  defp form(list, at) when is_list(list), do: {:other, at, :list}
+  defp form({first, second}, at), do: {:tuple, at, [form(first, at), form(second, at)]}
+  defp form(list, at) when is_list(list), do: list_form(Enum.reverse(list), at)
 
   # anything else that Elixir can parse
   defp form({_name, meta, _args}, at), do: {:other, position(meta, at), :unknown}
   defp form(_other, at), do: {:other, at, :unknown}
 
   defp forms(list, at), do: Enum.map(list, &form(&1, at))
+
+  defp pairs(pairs, at),
+    do: Enum.map(pairs, fn {key, value} -> {form(key, at), form(value, at)} end)
+
+  # A list, given from its last element on. [a, b | tail] has the tail inside its
+  # last element.
+  defp list_form([{:|, meta, [last, tail]} | before], at) do
+    at = position(meta, at)
+    {:list, at, forms(Enum.reverse(before, [last]), at), form(tail, at)}
+  end
+
+  defp list_form(reversed, at), do: {:list, at, forms(Enum.reverse(reversed), at), nil}
 
   defp target({:__aliases__, meta, _segments} = module, at),
     do: {:module, position(meta, at), module_names(module)}

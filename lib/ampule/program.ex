@@ -24,6 +24,7 @@ defmodule Ampule.Program do
 
   """
 
+  alias Ampule.Compiler
   alias Ampule.Diagnostic
   alias Ampule.Dialect
 
@@ -68,11 +69,15 @@ defmodule Ampule.Program do
   @doc false
   @spec new(Dialect.t(), String.t() | nil, tuple, map) :: t
   def new(%Dialect{} = dialect, file, code, debug) when is_tuple(code) and is_map(debug) do
-    %__MODULE__{hash: hash(code), dialect: dialect, file: file, code: code, debug: debug}
+    # The compiler gives the code with every atom of the script as its name. That
+    # is what the hash covers, so a program is the same program in every dialect.
+    # What runs has each name in its form for this dialect.
+    linked = Compiler.link(code, Dialect.names(dialect))
+    %__MODULE__{hash: hash(code), dialect: dialect, file: file, code: linked, debug: debug}
   end
 
-  # The code holds tuples, lists, numbers, text and a fixed set of atoms, and no
-  # maps, so its external form is the same wherever it is made.
+  # Before it is linked, the code holds tuples, lists, numbers, text and a fixed
+  # set of atoms, and no maps, so its external form is the same wherever it is made.
   defp hash(code),
     do: :crypto.hash(:sha256, :erlang.term_to_binary({@format, code}, minor_version: 2))
 

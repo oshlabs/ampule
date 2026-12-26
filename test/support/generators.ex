@@ -10,6 +10,7 @@ defmodule Ampule.Test.Generators do
   - `noise/0` gives text made of pieces of Elixir in no order.
   - `damaged/0` gives a script of `script/0` with changes at a few random places.
   - `limits/0` and `slices/0` give limits for a run and the steps of its calls.
+  - `host_term/0` gives a term as a host might hand it to a script.
   - `sample/3` gives the same values of a generator every time it is asked.
 
   Every operation of the language is in `expression/0` and in `script/0`. An operation
@@ -18,7 +19,9 @@ defmodule Ampule.Test.Generators do
   ## Kinds
 
   An expression is made for a kind of value: a whole number, a float, a text, true or
-  false, nil, or a function of one whole number. That is what lets the generated
+  false, nil, a function of one whole number, an atom, a list of whole numbers, a
+  tuple of a whole number and a text, or a map with a count and a name. That is what
+  lets the generated
   scripts get somewhere: a script of random pieces fails at its first operation.
   `script/0` takes a value of another kind now and then, so that mistakes are found in
   the middle of a run and not only at its start.
@@ -26,9 +29,11 @@ defmodule Ampule.Test.Generators do
 
   import StreamData
 
+  alias Ampule.Symbol
+
   defstruct vars: %{}, calls: [], call_weight: 0, sloppy: nil
 
-  @typep kind :: :int | :float | :text | :bool | :null | :fun
+  @typep kind :: :int | :float | :text | :bool | :null | :fun | :atom | :list | :pair | :map
   @typep context :: %__MODULE__{
            vars: %{optional(kind) => [String.t()]},
            calls: [{String.t(), [kind], kind}],
@@ -36,7 +41,13 @@ defmodule Ampule.Test.Generators do
            sloppy: pos_integer | nil
          }
 
-  @kinds [:int, :float, :text, :bool, :null, :fun]
+  @kinds [:int, :float, :text, :bool, :null, :fun, :atom, :list, :pair, :map]
+
+  # The kinds that have a text form, for "#{value}".
+  @kinds_with_text [:int, :float, :text, :bool, :null, :atom]
+
+  # The kinds a variable of a block can have: every kind but a function.
+  @kinds_of_data [:int, :float, :text, :bool, :atom, :list, :pair, :map]
 
   # The functions that every script of script/0 defines.
   @calls [
@@ -46,7 +57,12 @@ defmodule Ampule.Test.Generators do
     {"tower", [:fun, :int], :fun},
     {"ping", [:int], :int},
     {"pong", [:int], :int},
-    {"mix", [:int, :int], :int}
+    {"mix", [:int, :int], :int},
+    {"total", [:list], :int},
+    {"build", [:int, :list], :list},
+    {"double", [:list, :int], :list},
+    {"nest", [:pair, :int], :pair},
+    {"swell", [:text, :int], :text}
   ]
 
   # ------------------------------------------------------------ scripts
@@ -58,9 +74,7 @@ defmodule Ampule.Test.Generators do
   """
   @spec expression() :: StreamData.t(String.t())
   def expression do
-    context = %__MODULE__{
-      vars: %{int: ["i", "j"], float: ["x"], text: ["s", "t"], bool: ["p"]}
-    }
+    context = %__MODULE__{vars: variables_of_the_preamble()}
 
     sized(fn size ->
       map(fixed_list([preamble(), any_kind(depth(size), context)]), fn [preamble, expression] ->
@@ -125,8 +139,15 @@ defmodule Ampule.Test.Generators do
       [run_steps: 20_000],
       [run_steps: 5_000, call_depth: 50],
       [run_steps: 30_000, call_depth: 300, value_bytes: 4_096, integer_bits: 128],
-      [run_steps: 20_000, value_bytes: 2_000, compare_parts: 30],
-      [run_steps: 500, call_depth: 10, value_bytes: 64, integer_bits: 16, compare_parts: 5]
+      [run_steps: 20_000, value_bytes: 2_000, compare_parts: 30, value_parts: 40],
+      [
+        run_steps: 500,
+        call_depth: 10,
+        value_bytes: 64,
+        integer_bits: 16,
+        compare_parts: 5,
+        value_parts: 6
+      ]
     ])
   end
 
@@ -143,6 +164,117 @@ defmodule Ampule.Test.Generators do
   end
 
   @doc """
+  A term as a host might hand it to a script.
+
+  Most of it is data that can go in: numbers, text, atoms and script atoms, in lists,
+  tuples and maps. Now and then there is something in it that cannot: a process
+  identifier, a function, a struct, a list that does not end in a list, bits that are
+  not whole bytes, a key of a map that is a list, a script atom with a name that is
+  not text. The atoms and the script atoms have their names from one small set, so
+  that a map often has one name in both forms.
+
+      iex> terms = Ampule.Test.Generators.sample(Ampule.Test.Generators.host_term(), 200, 1)
+      iex> Enum.any?(terms, &is_map/1) and Enum.any?(terms, &is_list/1)
+      true
+  """
+  @spec host_term() :: StreamData.t(term)
+  def host_term do
+    # The size of a tree grows with the number of the run, and a fuzz run has
+    # many. Past this size a term only gets larger, not different.
+    scale(host_tree(), &min(&1, 60))
+  end
+
+  defp host_tree do
+    tree(host_leaf(), fn inner ->
+      frequency([
+        {4, list_of(inner, max_length: 5)},
+        {3, map(list_of(inner, max_length: 4), &List.to_tuple/1)},
+        {4, map(list_of(tuple({host_key(), inner}), max_length: 4), &Map.new/1)},
+        {1, map(tuple({list_of(inner, min_length: 1, max_length: 3), host_leaf()}), &improper/1)},
+        {1, map(tuple({inner, inner}), fn {key, value} -> %{key => value} end)},
+        {1, map(inner, &%{__struct__: &1})}
+      ])
+    end)
+  end
+
+  @host_atoms [
+    nil,
+    true,
+    false,
+    :ok,
+    :error,
+    :ringing,
+    :busy,
+    :"two words",
+    :"a name of 20 bytes."
+  ]
+  @host_names ["ok", "error", "nil", "ringing", "busy", "two words", "other", "", "é→", "1234567"]
+
+  defp host_leaf do
+    frequency([
+      {10, integer(-100..100)},
+      {2,
+       member_of([
+         255,
+         256,
+         -256,
+         65_535,
+         65_536,
+         -65_536,
+         Integer.pow(2, 64),
+         Integer.pow(2, 2000)
+       ])},
+      {4, float()},
+      {8, string(:printable, max_length: 12)},
+      {2, binary(max_length: 20)},
+      {1, map(binary(min_length: 12, max_length: 40), &binary_part(&1, 2, byte_size(&1) - 4))},
+      {10, member_of(@host_atoms)},
+      {8, map(member_of(@host_names), &%Symbol{name: &1})},
+      {2, constant([])},
+      {1, not_data()}
+    ])
+  end
+
+  defp host_key do
+    frequency([
+      {4, integer(-3..3)},
+      {1, member_of([1.0, 2.5])},
+      {4, member_of(["", "a", "key", "a key of 20 bytes..."])},
+      {6, member_of(@host_atoms)},
+      {6, map(member_of(@host_names), &%Symbol{name: &1})}
+    ])
+  end
+
+  # What a script may not hold.
+  defp not_data do
+    one_of([
+      map(constant(nil), fn nil -> self() end),
+      map(constant(nil), fn nil -> make_ref() end),
+      constant(:erlang.list_to_port(~c"#Port<0.1>")),
+      member_of([&is_atom/1, &Enum.map/2]),
+      map(binary(max_length: 3), &<<&1::binary, 1::3>>),
+      member_of([
+        1..3,
+        ~D[2026-12-26],
+        MapSet.new([1]),
+        %Ampule.Function{index: 0, arity: 0, env: %{}}
+      ]),
+      member_of([
+        %Symbol{name: :ringing},
+        %Symbol{name: nil},
+        %Symbol{name: <<255>>},
+        %Symbol{name: String.duplicate("a", 256)},
+        %Symbol{name: String.duplicate("é", 255) <> "a"},
+        Map.put(%Symbol{name: "ok"}, :more, 1),
+        %{__struct__: Symbol}
+      ])
+    ])
+  end
+
+  defp improper({elements, tail}),
+    do: elements |> Enum.reverse() |> Enum.reduce(tail, &[&1 | &2])
+
+  @doc """
   The values that a generator gives for a seed: the same ones every time.
 
   A test that counts what the generators reach uses it, so that it finds the same
@@ -156,11 +288,16 @@ defmodule Ampule.Test.Generators do
   """
   @spec sample(StreamData.t(value), pos_integer, integer) :: [value] when value: term
   def sample(generator, count, seed) when is_integer(count) and count > 0 and is_integer(seed) do
-    generator
-    |> list_of(length: count)
-    |> resize(60)
-    |> seeded(seed)
-    |> Enum.at(0)
+    generator = resize(generator, 60)
+
+    # One value at a time, each from a seed of its own. A generator keeps the
+    # ways to shrink a value beside the value, which for one script is megabytes:
+    # a list of 400 scripts made in one go took 3.5 GB.
+    for index <- 1..count do
+      generator
+      |> seeded(seed * 1_000_003 + index)
+      |> Enum.at(0)
+    end
   end
 
   # ------------------------------------------------------------ the parts of a script
@@ -175,10 +312,30 @@ defmodule Ampule.Test.Generators do
         literal(:float),
         literal(:text),
         literal(:text),
-        literal(:bool)
+        literal(:bool),
+        literal(:atom),
+        literal(:list),
+        literal(:pair),
+        literal(:map)
       ]),
-      fn [i, j, x, s, t, p] -> "i = #{i}\nj = #{j}\nx = #{x}\ns = #{s}\nt = #{t}\np = #{p}\n" end
+      fn [i, j, x, s, t, p, k, l, d, m] ->
+        "i = #{i}\nj = #{j}\nx = #{x}\ns = #{s}\nt = #{t}\np = #{p}\n" <>
+          "k = #{k}\nl = #{l}\nd = #{d}\nm = #{m}\n"
+      end
     )
+  end
+
+  defp variables_of_the_preamble do
+    %{
+      int: ["i", "j"],
+      float: ["x"],
+      text: ["s", "t"],
+      bool: ["p"],
+      atom: ["k"],
+      list: ["l"],
+      pair: ["d"],
+      map: ["m"]
+    }
   end
 
   defp definitions(depth, context) do
@@ -225,7 +382,24 @@ defmodule Ampule.Test.Generators do
       # anything at all
       map(any_kind(depth, with_vars.(int: ["a", "b"])), fn body ->
         "def mix(a, b) do\n  #{body}\nend\n\n"
-      end)
+      end),
+      # a walk through a list, one call for every element
+      map(of_kind(:int, depth, with_vars.(int: ["h"], list: ["rest"])), fn each ->
+        "def total(l) do\n  case l do\n    [] -> 0\n    [h | rest] -> #{each} + total(rest)\n  end\nend\n\n"
+      end),
+      # a list that grows by an element with every round
+      map(of_kind(:int, depth, with_vars.(int: ["n"], list: ["acc"])), fn element ->
+        "def build(n, acc) do\n  if n <= 0, do: acc, else: build(n - 1, [#{element} | acc])\nend\n\n"
+      end),
+      # a list that doubles with every round
+      constant("def double(l, n) do\n  if n <= 0, do: l, else: double(l ++ l, n - 1)\nend\n\n"),
+      # a value that holds itself twice with every round: after n rounds it has 2
+      # to the power of n parts, and is small in memory
+      constant("def nest(d, n) do\n  if n <= 0, do: d, else: nest({d, d}, n - 1)\nend\n\n"),
+      # a text that doubles with every round
+      constant(
+        "def swell(t, n) do\n  if n <= 0, do: t, else: swell(t <> \"-\" <> t, n - 1)\nend\n\n"
+      )
     ]
     |> fixed_list()
     |> map(&Enum.join/1)
@@ -235,7 +409,7 @@ defmodule Ampule.Test.Generators do
     context = %{
       context
       | call_weight: 6,
-        vars: %{int: ["i", "j"], float: ["x"], text: ["s", "t"], bool: ["p"], fun: ["f"]}
+        vars: Map.put(variables_of_the_preamble(), :fun, ["f"])
     }
 
     statement =
@@ -244,6 +418,10 @@ defmodule Ampule.Test.Generators do
         map(of_kind(:text, depth, context), &"s = #{&1}\n"),
         map(of_kind(:fun, depth, context), &"f = #{&1}\n"),
         map(of_kind(:bool, depth, context), &"p = #{&1}\n"),
+        map(of_kind(:atom, depth, context), &"k = #{&1}\n"),
+        map(of_kind(:list, depth, context), &"l = #{&1}\n"),
+        map(of_kind(:pair, depth, context), &"d = #{&1}\n"),
+        map(of_kind(:map, depth, context), &"m = #{&1}\n"),
         map(any_kind(depth, context), &"#{&1}\n")
       ])
 
@@ -328,47 +506,101 @@ defmodule Ampule.Test.Generators do
   defp literal(:null), do: constant("nil")
   defp literal(:fun), do: member_of(["(fn q0 -> q0 end)", "(fn q0 -> q0 + 1 end)"])
 
+  # :ok and :error are in the vocabulary of every dialect, and the others are not.
+  defp literal(:atom), do: member_of([":ok", ":error", ":busy", ":ringing", ":\"two words\""])
+
+  defp literal(:list) do
+    map(list_of(integer(-9..9), max_length: 4), fn numbers ->
+      "[" <> Enum.map_join(numbers, ", ", &number/1) <> "]"
+    end)
+  end
+
+  defp literal(:pair),
+    do:
+      map(fixed_list([literal(:int), literal(:text)]), fn [count, name] ->
+        "{#{count}, #{name}}"
+      end)
+
+  defp literal(:map) do
+    map(fixed_list([literal(:int), literal(:text)]), fn [count, name] ->
+      "%{count: #{count}, name: #{name}}"
+    end)
+  end
+
   defp number(number) when number < 0, do: "(#{number})"
   defp number(number), do: "#{number}"
 
   # The shapes an expression of a kind can have. Those of every kind first.
   defp shapes(kind, context) do
-    [:if, :if_on_one_line, :block, :or_else, :and_also] ++
-      case kind do
-        :int ->
-          [:add, :subtract, :multiply, :div, :rem, :minus, :plus, :case, :apply, :pipe, :pipe_div] ++
-            call_value(context)
-
-        :float ->
-          [:divide, :float_add, :float_multiply, :minus]
-
-        :text ->
-          [:join, :twice, :interpolate, :case_of_text]
-
-        :bool ->
-          [
-            :less,
-            :less_or_equal,
-            :greater,
-            :greater_or_equal,
-            :equal,
-            :not_equal,
-            :same_text,
-            :text_before,
-            :same_bool,
-            :and,
-            :or,
-            :not,
-            :bang
-          ]
-
-        :null ->
-          [:if_without_else]
-
-        :fun ->
-          [:fn]
-      end
+    [:if, :if_on_one_line, :block, :or_else, :and_also, :case_of_atom, :same_twice] ++
+      shapes_of(kind, context)
   end
+
+  defp shapes_of(:int, context) do
+    [
+      :add,
+      :subtract,
+      :multiply,
+      :div,
+      :rem,
+      :minus,
+      :plus,
+      :case,
+      :apply,
+      :pipe,
+      :pipe_div,
+      :head,
+      :second,
+      :first_of_pair,
+      :count_of_map,
+      :count_by_case,
+      :count_by_pin,
+      :pin
+    ] ++ call_value(context)
+  end
+
+  defp shapes_of(:float, _context), do: [:divide, :float_add, :float_multiply, :minus]
+
+  defp shapes_of(:text, _context) do
+    [
+      :join,
+      :twice,
+      :interpolate,
+      :case_of_text,
+      :rest_of_text,
+      :second_of_pair,
+      :name_of_map
+    ]
+  end
+
+  defp shapes_of(:bool, _context) do
+    [
+      :less,
+      :less_or_equal,
+      :greater,
+      :greater_or_equal,
+      :equal,
+      :not_equal,
+      :same_text,
+      :text_before,
+      :same_bool,
+      :same_atom,
+      :same_list,
+      :same_pair,
+      :same_map,
+      :and,
+      :or,
+      :not,
+      :bang
+    ]
+  end
+
+  defp shapes_of(:null, _context), do: [:if_without_else]
+  defp shapes_of(:fun, _context), do: [:fn]
+  defp shapes_of(:atom, _context), do: [:other_atom]
+  defp shapes_of(:list, _context), do: [:list_of, :cons, :concat, :tail]
+  defp shapes_of(:pair, _context), do: [:pair_of, :whole_pair]
+  defp shapes_of(:map, _context), do: [:map_of, :map_with_more, :change_count, :change_name]
 
   # Shapes that are right in their kinds and still fail for some values: a pattern
   # that does not match, a function called with an argument too many, a comparison
@@ -377,9 +609,20 @@ defmodule Ampule.Test.Generators do
   defp shapes_that_can_fail(_kind, %{calls: []}), do: []
 
   defp shapes_that_can_fail(:int, _context),
-    do: [:case_without_rest, :match_literal, :one_too_many, :only_for_true]
+    do: [:case_without_rest, :match_literal, :one_too_many, :only_for_true, :missing_key]
 
-  defp shapes_that_can_fail(:bool, _context), do: [:case_without_rest, :same_function]
+  defp shapes_that_can_fail(:bool, _context),
+    do: [:case_without_rest, :same_function, :same_nest, :pinned_nest, :and_with_number]
+
+  defp shapes_that_can_fail(:text, _context),
+    do: [:case_without_rest, :join_with_atom, :text_of_list]
+
+  defp shapes_that_can_fail(:list, _context),
+    do: [:case_without_rest, :tail_that_is_no_list, :concat_with_number]
+
+  defp shapes_that_can_fail(:map, _context),
+    do: [:case_without_rest, :change_missing_key, :change_what_is_no_map, :key_that_is_a_list]
+
   defp shapes_that_can_fail(_kind, _context), do: [:case_without_rest]
 
   # f.(x) needs a function value, which expression/0 has none of.
@@ -405,7 +648,7 @@ defmodule Ampule.Test.Generators do
   end
 
   defp shape(:block, kind, depth, context) do
-    bind(member_of([:int, :float, :text, :bool]), fn kind_of_variable ->
+    bind(member_of(@kinds_of_data), fn kind_of_variable ->
       name = "v#{depth}"
       inner = with_variable(context, kind_of_variable, name)
 
@@ -423,9 +666,12 @@ defmodule Ampule.Test.Generators do
   end
 
   defp shape(:and_also, kind, depth, context) do
-    bind(member_of([:int, :float, :text]), fn kind_that_counts_as_true ->
-      two(kind_that_counts_as_true, kind, depth, context, &"(#{&1} && #{&2})")
-    end)
+    bind(
+      member_of([:int, :float, :text, :atom, :list, :pair, :map]),
+      fn kind_that_counts_as_true ->
+        two(kind_that_counts_as_true, kind, depth, context, &"(#{&1} && #{&2})")
+      end
+    )
   end
 
   defp shape(:add, _kind, depth, context), do: two(:int, :int, depth, context, &"(#{&1} + #{&2})")
@@ -591,8 +837,238 @@ defmodule Ampule.Test.Generators do
   defp shape(:interpolate, _kind, depth, context) do
     plain = string([?a..?z, ?\s, ?é], max_length: 6)
 
-    map(fixed_list([plain, any_kind(depth, context), plain]), fn [before, value, later] ->
+    map(fixed_list([plain, with_text(depth, context), plain]), fn [before, value, later] ->
       "\"" <> before <> "\#{" <> value <> "}" <> later <> "\""
+    end)
+  end
+
+  # ---- atoms, lists, tuples and maps
+
+  defp shape(:case_of_atom, kind, depth, context) do
+    map(
+      fixed_list([
+        of_kind(:atom, depth, context),
+        of_kind(kind, depth, context),
+        of_kind(kind, depth, context),
+        of_kind(kind, depth, context)
+      ]),
+      fn [subject, first, second, third] ->
+        "(case #{subject} do\n  :ok -> #{first}\n  :busy -> #{second}\n  _ -> #{third}\nend)"
+      end
+    )
+  end
+
+  # A name that stands twice in a pattern.
+  defp shape(:same_twice, kind, depth, context) do
+    name = "v#{depth}"
+
+    map(
+      fixed_list([
+        of_kind(:int, depth, context),
+        of_kind(:int, depth, context),
+        of_kind(kind, depth, context),
+        of_kind(kind, depth, context)
+      ]),
+      fn [one, other, first, second] ->
+        "(case {#{one}, #{other}} do\n  {#{name}, #{name}} -> #{first}\n  _ -> #{second}\nend)"
+      end
+    )
+  end
+
+  defp shape(:head, _kind, depth, context) do
+    name = "v#{depth}"
+
+    two(:list, :int, depth, context, fn list, otherwise ->
+      "(case #{list} do\n  [#{name} | _] -> #{name}\n  [] -> #{otherwise}\nend)"
+    end)
+  end
+
+  defp shape(:second, _kind, depth, context) do
+    name = "v#{depth}"
+
+    two(:list, :int, depth, context, fn list, otherwise ->
+      "(case #{list} do\n  [_, #{name} | _] -> #{name}\n  _ -> #{otherwise}\nend)"
+    end)
+  end
+
+  defp shape(:first_of_pair, _kind, depth, context) do
+    name = "v#{depth}"
+    map(of_kind(:pair, depth, context), &"({#{name}, _} = #{&1}\n#{name})")
+  end
+
+  defp shape(:second_of_pair, _kind, depth, context) do
+    name = "v#{depth}"
+    map(of_kind(:pair, depth, context), &"(case #{&1} do\n  {_, #{name}} -> #{name}\nend)")
+  end
+
+  # The map is in a variable first: map.count after an atom that is written out
+  # would be the call of a function in a module.
+  defp shape(:count_of_map, _kind, depth, context) do
+    name = "v#{depth}"
+    map(of_kind(:map, depth, context), &"(#{name} = #{&1}\n#{name}.count)")
+  end
+
+  defp shape(:name_of_map, _kind, depth, context) do
+    name = "v#{depth}"
+    map(of_kind(:map, depth, context), &"(#{name} = #{&1}\n#{name}.name)")
+  end
+
+  defp shape(:count_by_case, _kind, depth, context) do
+    name = "v#{depth}"
+
+    two(:map, :int, depth, context, fn map, otherwise ->
+      "(case #{map} do\n  %{count: #{name}, name: \"\"} -> #{name}\n" <>
+        "  %{:count => #{name}} -> #{name} + 1\n  _ -> #{otherwise}\nend)"
+    end)
+  end
+
+  defp shape(:count_by_pin, _kind, depth, context) do
+    key = "v#{depth}"
+    name = "w#{depth}"
+
+    two(:map, :int, depth, context, fn map, otherwise ->
+      "(#{key} = :count\ncase #{map} do\n  %{^#{key} => #{name}} -> #{name}\n  _ -> #{otherwise}\nend)"
+    end)
+  end
+
+  defp shape(:pin, _kind, depth, context) do
+    name = "v#{depth}"
+
+    map(
+      fixed_list([
+        of_kind(:int, depth, context),
+        of_kind(:int, depth, context),
+        of_kind(:int, depth, context),
+        of_kind(:int, depth, context)
+      ]),
+      fn [pinned, subject, first, second] ->
+        "(#{name} = #{pinned}\ncase #{subject} do\n  ^#{name} -> #{first}\n  _ -> #{second}\nend)"
+      end
+    )
+  end
+
+  defp shape(:rest_of_text, _kind, depth, context) do
+    name = "v#{depth}"
+
+    bind(member_of(["a", "ab", "é", " "]), fn start ->
+      map(of_kind(:text, depth, context), fn text ->
+        "(case #{text} do\n  \"#{start}\" <> #{name} -> #{name}\n  #{name} -> #{name}\nend)"
+      end)
+    end)
+  end
+
+  defp shape(:other_atom, _kind, depth, context) do
+    name = "v#{depth}"
+
+    map(of_kind(:atom, depth, context), fn atom ->
+      "(case #{atom} do\n  :ok -> :busy\n  :\"two words\" -> :error\n  #{name} -> #{name}\nend)"
+    end)
+  end
+
+  defp shape(:list_of, _kind, depth, context) do
+    map(list_of(of_kind(:int, depth, context), min_length: 1, max_length: 3), fn elements ->
+      "[" <> Enum.join(elements, ", ") <> "]"
+    end)
+  end
+
+  defp shape(:cons, _kind, depth, context),
+    do: two(:int, :list, depth, context, &"[#{&1} | #{&2}]")
+
+  defp shape(:concat, _kind, depth, context),
+    do: two(:list, :list, depth, context, &"(#{&1} ++ #{&2})")
+
+  defp shape(:tail, _kind, depth, context) do
+    name = "v#{depth}"
+
+    map(
+      of_kind(:list, depth, context),
+      &"(case #{&1} do\n  [_ | #{name}] -> #{name}\n  [] -> []\nend)"
+    )
+  end
+
+  defp shape(:pair_of, _kind, depth, context),
+    do: two(:int, :text, depth, context, &"{#{&1}, #{&2}}")
+
+  # pattern = pattern
+  defp shape(:whole_pair, _kind, depth, context) do
+    name = "v#{depth}"
+    map(of_kind(:pair, depth, context), &"(case #{&1} do\n  {_, _} = #{name} -> #{name}\nend)")
+  end
+
+  defp shape(:map_of, _kind, depth, context),
+    do: two(:int, :text, depth, context, &"%{count: #{&1}, name: #{&2}}")
+
+  defp shape(:map_with_more, _kind, depth, context) do
+    three(:int, :int, :text, depth, context, fn more, count, name ->
+      "%{\"more\" => #{more}, 7 => {}, :count => #{count}, name: #{name}}"
+    end)
+  end
+
+  defp shape(:change_count, _kind, depth, context),
+    do: two(:map, :int, depth, context, &"%{#{&1} | count: #{&2}}")
+
+  defp shape(:change_name, _kind, depth, context),
+    do: two(:map, :text, depth, context, &"%{#{&1} | :name => #{&2}}")
+
+  defp shape(:same_atom, _kind, depth, context),
+    do: two(:atom, :atom, depth, context, &"(#{&1} == #{&2})")
+
+  defp shape(:same_list, _kind, depth, context),
+    do: two(:list, :list, depth, context, &"(#{&1} == #{&2})")
+
+  defp shape(:same_pair, _kind, depth, context),
+    do: two(:pair, :pair, depth, context, &"(#{&1} != #{&2})")
+
+  defp shape(:same_map, _kind, depth, context),
+    do: two(:map, :map, depth, context, &"(#{&1} == #{&2})")
+
+  # ---- what fails for some values
+
+  defp shape(:missing_key, _kind, depth, context) do
+    name = "v#{depth}"
+    map(of_kind(:map, depth, context), &"(#{name} = #{&1}\n#{name}.missing)")
+  end
+
+  defp shape(:change_missing_key, _kind, depth, context),
+    do: two(:map, :int, depth, context, &"%{#{&1} | missing: #{&2}}")
+
+  defp shape(:change_what_is_no_map, _kind, depth, context),
+    do: two(:list, :int, depth, context, &"%{#{&1} | count: #{&2}}")
+
+  defp shape(:key_that_is_a_list, _kind, depth, context) do
+    three(:list, :int, :text, depth, context, fn key, count, name ->
+      "%{#{key} => 1, count: #{count}, name: #{name}}"
+    end)
+  end
+
+  defp shape(:join_with_atom, _kind, depth, context),
+    do: two(:text, :atom, depth, context, &"(#{&1} <> #{&2})")
+
+  defp shape(:text_of_list, _kind, depth, context),
+    do: map(of_kind(:list, depth, context), &("\"\#{" <> &1 <> "}\""))
+
+  defp shape(:and_with_number, _kind, depth, context),
+    do: two(:int, :bool, depth, context, &"(#{&1} and #{&2})")
+
+  defp shape(:tail_that_is_no_list, _kind, depth, context),
+    do: two(:int, :int, depth, context, &"[#{&1} | #{&2}]")
+
+  defp shape(:concat_with_number, _kind, depth, context),
+    do: two(:list, :int, depth, context, &"(#{&1} ++ #{&2})")
+
+  # Two values that are equal part for part, with more parts than can be counted.
+  defp shape(:same_nest, _kind, depth, context) do
+    map(fixed_list([of_kind(:pair, depth, context), integer(1..70)]), fn [pair, rounds] ->
+      "(nest(#{pair}, #{rounds}) == nest(#{pair}, #{rounds}))"
+    end)
+  end
+
+  defp shape(:pinned_nest, _kind, depth, context) do
+    name = "v#{depth}"
+
+    map(fixed_list([of_kind(:pair, depth, context), integer(1..70)]), fn [pair, rounds] ->
+      "(#{name} = nest(#{pair}, #{rounds})\ncase nest(#{pair}, #{rounds}) do\n" <>
+        "  ^#{name} -> true\n  {#{name}, #{name}} -> false\nend)"
     end)
   end
 
@@ -637,6 +1113,13 @@ defmodule Ampule.Test.Generators do
       fn [a, b, c] -> format.(a, b, c) end
     )
   end
+
+  # A value that "#{value}" has a text for. Elixir has none for a tuple or a map,
+  # and takes a list for the numbers of characters.
+  defp with_text(depth, %{sloppy: nil} = context),
+    do: bind(member_of(@kinds_with_text), &exactly(&1, depth, context))
+
+  defp with_text(depth, context), do: any_kind(depth, context)
 
   defp number_of(depth, context),
     do: bind(member_of([:int, :float]), &of_kind(&1, depth, context))

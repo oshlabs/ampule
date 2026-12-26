@@ -10,9 +10,10 @@ defmodule Ampule do
   > #### Under construction {: .warning}
   >
   > The [design](design.md) describes the whole library, and the [plan](plan.md) says how
-  > far the work is. What exists is the core: a script of numbers, text, variables, `if`,
-  > `case`, `def` and `fn` can be compiled and run, paused after any number of steps and
-  > continued, and every error says where in the script it happened.
+  > far the work is. What exists is the core and its values: a script of numbers, text,
+  > atoms, lists, tuples, maps, variables, patterns, `if`, `case`, `def` and `fn` can be
+  > compiled and run, paused after any number of steps and continued, and every error
+  > says where in the script it happened.
 
   ## Compiling and running
 
@@ -29,7 +30,7 @@ defmodule Ampule do
       iex> {:ok, program} = Ampule.compile(source, %Ampule.Dialect{})
       iex> {:done, "the sum is 5050", run} = Ampule.run(program)
       iex> run.steps
-      1211
+      1213
 
   ## Steps
 
@@ -57,6 +58,37 @@ defmodule Ampule do
       iex> run.steps
       10000
 
+  ## Values
+
+  A script holds numbers, text, atoms, lists, tuples, maps and function values, and
+  takes them apart with patterns, as Elixir does:
+
+      iex> source = ~S\"""
+      ...> def route(call) do
+      ...>   case call do
+      ...>     %{to: "+31" <> _rest, status: :open} -> {:ok, :amsterdam}
+      ...>     %{status: status} -> {:error, status}
+      ...>   end
+      ...> end
+      ...>
+      ...> [route(%{to: "+31201234567", status: :open}), route(%{to: "+1555", status: :closed})]
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, %Ampule.Dialect{})
+      iex> {:done, result, _run} = Ampule.run(program)
+      iex> result
+      [ok: %Ampule.Symbol{name: "amsterdam"}, error: %Ampule.Symbol{name: "closed"}]
+
+  `:ok` and `:error` came out as the atoms of Elixir, because every dialect has them
+  in its vocabulary. `:amsterdam` and `:closed` are names that this script made up, and
+  those are script atoms: an `Ampule.Symbol`, which holds the name as text. Atoms of
+  the VM are never freed and their table is shared by everything that runs on it, so no
+  name that a script writer chooses ever becomes one.
+
+  What a script gives back is measured before the host gets it. A result of more parts
+  than the limit `:value_parts` of `Ampule.Limits`, or one with a function value in it,
+  ends the run with an error. So the result of a run that is done can be compared, sent
+  and stored like any other term of its size.
+
   ## Errors
 
   A mistake in the text of a script is found by `compile/3` and comes back as a list of
@@ -72,8 +104,8 @@ defmodule Ampule do
   alias Ampule.Compiler
   alias Ampule.Diagnostic
   alias Ampule.Dialect
+  alias Ampule.Door
   alias Ampule.Error
-  alias Ampule.Function
   alias Ampule.Limits
   alias Ampule.Machine
   alias Ampule.Program
@@ -299,7 +331,7 @@ defmodule Ampule do
         do: "the steps of this run are used up",
         else: "the steps of this call are used up"
 
-    report(run.program, :paused, message, {id, env, k})
+    report(run.program, :paused, message, nil, {id, env, k})
   end
 
   defp where(_run, {:failed, %Report{} = report}), do: report
@@ -350,13 +382,22 @@ defmodule Ampule do
   # What a call of the machine gave, with the steps the run has used if the call
   # used all it was given. What the call has left of them is taken off again, and
   # is below zero when its last operation cost more than was left.
+  #
+  # The result of a script passes the door before the host sees it. Measuring it
+  # costs a step for each of its parts.
   defp finish({:done, value, left}, run, steps) do
-    case value do
-      %Function{} ->
-        failed(:result_cannot_leave, [value], last_statement(run.program), run, steps - left)
+    steps = steps - left
 
-      _plain ->
-        {:done, value, Run.keep(run, :done, {:done}, steps - left)}
+    case Door.out(value, run.limits.value_parts) do
+      {:ok, parts} ->
+        {:done, value, Run.keep(run, :done, {:done}, steps + parts)}
+
+      {:error, :sealed} ->
+        failed(:result_cannot_leave, [value], last_statement(run.program), run, steps)
+
+      {:error, :too_large} ->
+        parts = run.limits.value_parts
+        failed(:result_too_large, [parts], last_statement(run.program), run, steps + parts)
     end
   end
 
@@ -370,7 +411,7 @@ defmodule Ampule do
 
   defp failed(reason, values, place, run, steps) do
     message = words(reason, values, run.limits)
-    report = report(run.program, :error, message, place)
+    report = report(run.program, :error, message, hint(reason, values), place)
     error = %Error{reason: reason, message: message, report: report}
     {:error, error, Run.keep(run, :failed, {:failed, report}, steps)}
   end
@@ -378,8 +419,8 @@ defmodule Ampule do
   # A report is made from what a script left behind. Should making it fail, the
   # failure stays in here, because an exception would carry values of the script
   # with it in its stack trace. The report then has no place.
-  defp report(program, kind, message, place) do
-    Report.build(program, kind, message, nil, place)
+  defp report(program, kind, message, hint, place) do
+    Report.build(program, kind, message, hint, place)
   rescue
     _exception -> %Report{kind: kind, message: message}
   catch
@@ -392,6 +433,14 @@ defmodule Ampule do
     _exception -> Report.words(:internal, [], limits)
   catch
     _kind, _reason -> Report.words(:internal, [], limits)
+  end
+
+  defp hint(reason, values) do
+    Report.hint(reason, values)
+  rescue
+    _exception -> nil
+  catch
+    _kind, _reason -> nil
   end
 
   # Where a script stands when it has ended: at its last statement.

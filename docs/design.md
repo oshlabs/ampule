@@ -264,7 +264,7 @@ The suggested file extension for scripts is `.amp`. Where scripts are kept is th
 | Float | `3.14`, `1.0e-3` | As in Elixir. |
 | Text | `"hello #{name}"`, `"""` blocks | A binary, as in Elixir. |
 | Atom | `:ok`, `true`, `false`, `nil` | Section 5.3. |
-| List | `[1, 2, 3]`, `[head \| tail]`, `[timeout: 20]` | |
+| List | `[1, 2, 3]`, `[head \| tail]`, `[timeout: 20]` | Always ends in a list: `[1 \| 2]` is a script error. **(B13)** |
 | Tuple | `{:ok, value}` | |
 | Map | `%{name: "alice", "key" => 1}` | Keys are numbers, atoms or text. |
 | Range | `1..10`, `1..10//2` | Whole numbers only. **(P1)** |
@@ -273,6 +273,8 @@ The suggested file extension for scripts is `.amp`. Where scripts are kept is th
 | Struct | `%SIP.URI{host: "example.com"}` | Only structs that the dialect exposes. Section 5.4. |
 
 Values are immutable, as in Elixir. There are no process identifiers, references, ports or native functions inside a script, and none can get in: the door refuses them (section 9.4).
+
+Text in single quotes, `'abc'`, is refused when a script is compiled, with a message that says to use double quotes. In Elixir it is a list of character numbers, which a script has no use for, and a script author who writes it means a text. **(B17)**
 
 Functions, regular expressions, script atoms and structs are **sealed**. Inside the interpreter each is a struct of Ampule's own, and no operation of the language can look inside one or build one, apart from the struct syntax for exposed structs. A script that writes `%{__struct__: ...}` gets an ordinary map whose key is a script atom with that name.
 
@@ -284,10 +286,10 @@ A script author writes atoms wherever Elixir allows them: `:ringing`, `%{name: "
 
 Each dialect has a vocabulary: the atoms that its host code uses. Ampule keeps every atom of a script in one of two forms.
 
-- **A name in the vocabulary** is the ordinary Elixir atom.
+- **A name in the vocabulary** is the ordinary Elixir atom. Every vocabulary has `nil`, `true`, `false`, `:ok` and `:error`. **(B12)**
 - **Any other name** is a script atom: a small piece of plain data that holds the name as text. It is garbage-collected like a text and never enters the atom table of the VM.
 
-A script cannot tell the two forms apart. Everything that enters a script passes the door, and the door puts each name into its one form. A script can therefore match on `{:error, :nxdomain}` from the host even if the dialect never listed `:nxdomain`.
+A script cannot tell the two forms apart: both are written the same, are equal to themselves alone, have their name as their text inside `"#{...}"`, are keys of maps, and are shown as `:name` in a report. So a script does the same in every dialect, whatever the vocabulary. Everything that enters a script passes the door, and the door puts each name into its one form. A script can therefore match on `{:error, :nxdomain}` from the host even if the dialect never listed `:nxdomain`.
 
 Host code is handed Elixir atoms for names in the vocabulary and `%Ampule.Symbol{name: "tries"}` for names that a script made up.
 
@@ -329,6 +331,14 @@ A variable can be read from the statement after the one that binds it, until its
 
 Patterns can be: a literal, a variable, `_`, a tuple, a list (`[]`, `[a, b]`, `[head | tail]`), a map (`%{key: pattern}`), an exposed struct (`%SIP.URI{host: h}`), a text with a fixed start (`"1" <> rest`), and a pinned variable (`^expected`). A pattern that does not match is a script error that shows the value: `the pattern on the left does not match {:error, :bad_uri}`.
 
+Patterns mean what they mean in Elixir. **(B15)**
+
+- A number in a pattern matches that number alone: `1` does not match `1.0`, although `1 == 1.0`.
+- A name that stands twice, as in `{x, x}`, matches when both places hold the same value.
+- `pattern = pattern`, as in `{:ok, value} = result` inside a parameter, matches a value against both.
+- A pinned variable is read as it was before the pattern, also when the pattern binds the same name again.
+- A map pattern matches every map that has its keys. A key is written out or is a pinned variable.
+
 | Group | Operators |
 |---|---|
 | Arithmetic | `+` `-` `*` `/`, and `div/2`, `rem/2` |
@@ -340,6 +350,8 @@ Patterns can be: a literal, a variable, `_`, a tuple, a list (`[]`, `[a, b]`, `[
 A field is read with `state.tries`, an entry of a map or keyword list with `options[:timeout]`. A value of the context is read with `@caller`.
 
 Inside a text, `#{...}` accepts numbers, atoms and text. An exposed struct is accepted if the dialect names a function that turns it into text (section 6.6). Lists, tuples and maps are refused there, because turning them into text walks the whole value (section 9.4).
+
+`++` joins two lists and refuses anything else, so it never makes a list that does not end in a list. **(B13)**
 
 **Not in the trial:** the pin, `===` and `!==`, `--`, `in` and the access brackets. **(P1)**
 
@@ -513,6 +525,8 @@ A script author who knows Elixir should expect these differences.
 
 - **Ordering.** `<`, `<=`, `>` and `>=` compare a number with a number or a text with a text. Anything else is a script error, where Elixir would order any two terms. **(P5)**
 - **Map keys** are numbers, atoms or text.
+- **A list always ends in a list.** `[1 | 2]` and `[1] ++ 2` are script errors. **(B13)**
+- **Text in single quotes is refused.** **(B17)**
 - **Text interpolation** takes numbers, atoms, text, and structs for which the dialect gives a text form.
 - **A struct is not a map.**
 - **Whole numbers have a size limit,** 1024 bits unless the host sets another.
@@ -770,6 +784,8 @@ Ampule cannot see what host code does with a value. These points stay with the d
 
 Every stage is bounded and none of them fails by raising. Whatever the text, the caller gets a program or a list of diagnostics.
 
+Elixir's parser gives no place for a value that is written out, such as a number, a text, an atom or a list. The parser is therefore asked to hand every such value over together with its place (its `literal_encoder` option, with `token_metadata` for the quote that a text was written with), so a diagnostic or a report can point at `2` in `x + 2` and not only at the `+`. **(B19)** This costs no measurable parse time.
+
 The options of `Ampule.compile/3` are `file:`, the name that diagnostics and reports show for the script; `loader:`, the function that gives the text of a script module (section 5.9); and `limits:`, limits that differ from those of the dialect. They hold while the script is compiled, and they are the limits of every run of the program unless the run is given others (section 9.7). **(B4)**
 
 **Measured.**
@@ -800,6 +816,7 @@ A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use 
 - **Compiling is repeatable.** The same text, the same modules, the same dialect and the same Ampule version give the same program.
 - **A program lists what it needs from its dialect:** the commands and effects it calls with their number of arguments, the events it handles, the structs and fields it uses, the features, the context names. When a stored program is loaded, the list is checked against the dialect as it is at that moment. **(P11)** A dialect can therefore grow while runs wait. Taking away or changing something that a stored program uses is reported when the program is loaded, with the list of what is missing.
 - **Atoms are stored as names.** A stored program and a stored run keep every atom as its name and give it its form again when loaded. The vocabulary can therefore change between storing and loading.
+- **The compiler gives every atom as its name, and the hash is made of that form.** **(B14)** A last pass, linking, gives each name its form in the dialect of the program: the Elixir atom for a name in the vocabulary, a script atom for any other. The same script has the same hash in every dialect, and the code that is hashed holds no atom that comes from a script.
 - **The hash is a SHA-256** over the code in Erlang's external term format, with the version of that format fixed and with the version of the form of the code. The code holds tuples, lists, numbers, text and a fixed set of atoms. It holds no maps, because the order of a map in that format is not fixed. **(B5)**
 
 ### 7.4 Diagnostics
@@ -841,6 +858,7 @@ All of it is ordinary data: node numbers, tuples, lists and the values of the sc
 - `fib(27)` took 157 to 180 ms for 5.7 million steps in the first trial version. luerl took 350 to 550 ms for the same function on the same machine.
 - While a script looped for 20 million steps on one scheduler thread, another process was never delayed by more than 2 ms. The interpreter is ordinary Elixir code, and the BEAM takes turns as usual.
 - In the library as it stands after milestone 2, on the same machine: 25 ns per step in a loop of tail calls (12 million steps in 302 ms), and 21 ns with calls that are not tail calls. A run in calls of 2,000 steps takes the same time as a run in one call. A script of 12 lines compiles in 24 µs, and one of 200 kB with 14,000 variables in 42 ms. The time grows with the length of the script. A test holds the compiler to that with the largest scripts that fit under the size limit, after a first version had taken 1.5 seconds for that script.
+- After milestone 3: 20 ns per step in the loop of tail calls (12 million steps in 239 ms), because `==` on two numbers no longer goes through the counted walk, and 21 ns with calls that are not tail calls. A list of 100,000 elements is built and added up in 46 ms (2.1 million steps, 22 ns each). A map with three keys that are script atoms is changed 100,000 times in 46 ms (1.8 million steps, 25 ns each). Compiling takes what it took: 26 µs for the script of 12 lines, 48 ms for the one of 200 kB.
 - The functions of the interpreter's loop call each other at every step, and hand the same five values on. With those at the same places in the arguments of each function, a step takes 24 ns. With one function taking them one place later, a step took 54 ns, because every call then moved every argument. The benchmark of the machine is there to notice this.
 
 ### 8.2 The functional interface
@@ -1115,11 +1133,17 @@ The charges as they are built **(B9)**:
 | One node of the program | 1 |
 | Joining text with `<>`, and a text with values in it | 1 more for every 16 bytes of the result |
 | Ordering two texts with `<` and its relatives | 1 more for every 8 bytes of the shorter one |
-| Comparing with `==` and `!=` | 1 more for every part that is looked at: 1 for a number; 1 for a text, and 1 for every 8 bytes when both have the same size; 1 for a function value, and its kept variables part by part |
-| A clause that is tried and does not match | 1 more, and for a text in the pattern 1 for every 64 bytes |
+| Comparing with `==` and `!=` | 1 more for every part that is looked at (section 9.4). Two texts of different sizes cost 1, whatever their sizes. An entry of a map costs 1, and 1 for every 16 bytes of a key that is a text or a script atom. |
+| A clause that is tried and does not match | 1 more |
+| A pattern | nothing for a variable, `_` and a value that is written out, except 1 for every 64 bytes of a text; 1 for every element of a tuple, a list or a map that is looked at; for a pinned variable and for a name that stands a second time, the parts that the comparison looks at |
+| A key of a map that is a text or a script atom, wherever a map is made, changed, read or matched | 1 more for every 16 bytes |
+| `++` | 1 more for every 4 elements of the list on the left, which is the one that is copied |
 | Making a function value | 1 more for every variable it keeps |
+| The result of a run on its way to the host | 1 for every part (section 9.4) |
 
 An operation is charged when it is done, so the count can go below zero. The run then pauses before the next node, and the next call pays what is owed (section 8.1).
+
+The list on the left of `++` can have as many elements as fit into the limit for one value at 16 bytes each, which is 65,536 with the default. A longer one is a script error, so that no single operation copies more than that limit. **(B18)**
 
 **Measured.**
 
@@ -1171,6 +1195,25 @@ Further rules:
 | Out | arguments of commands and effects, the result of a run | measures the size by the counted walk and refuses a value over the limit; hands script atoms over as `%Ampule.Symbol{}`; refuses function values and regular expressions |
 
 **Measured.** The door was tested with 200,000 random terms against a checker that was written separately. It made no wrong decision and raised no exception. It also refuses a script atom with extra keys, and a map in which the atom `:x` and the script atom `x` are two different keys.
+
+As built so far **(B16)**, the door lets in numbers, text, atoms in both forms, lists, tuples and maps, and gives one of these reasons for anything else: `:process_identifier`, `:reference`, `:port`, `:function`, `:improper_list`, `:bitstring`, `:whole_number_too_large`, `:struct`, `:invalid_symbol`, `:map_key`, `:same_name_twice`, `:too_large`. It makes the value anew as it walks, and stops at the limit: a tuple or a map with more elements than the limit has parts left is refused before anything is made of it. Exposed structs come with milestone 8.
+
+The size of a value is counted in **parts**, and the limit is `value_parts`:
+
+| Value | Parts |
+|---|---|
+| A number, an atom of the vocabulary | 1 |
+| A text, a script atom | 1, and 1 for every 8 bytes |
+| A list | 1 for every element and 1 for its end, and the parts of the elements |
+| A tuple | 1, and the parts of its elements |
+| A map | 1, and the parts of its keys and of its values |
+| A function value, in a comparison | 1, and for every variable it keeps 1 and the parts of the value |
+
+The result of a run goes through the door, and the run is charged a step for every part, since that is work the interpreter does for the script. A result with more parts than the limit ends the run with `:result_too_large`, and one with a function value in it with `:result_cannot_leave`. So what a host gets from `{:done, value, run}` can be compared, sent and stored like any term of that size.
+
+The door fuzz test holds the door to `Ampule.Test.DoorChecker`, which was written apart from it and names every reason a term has. On random terms, the door must let in what the checker lets in, as the same value with the same number of parts, and must refuse the rest for one of the checker's reasons. It runs 2,000 terms in every build and 200,000 with `mix fuzz`. Four mistakes planted in the door one at a time (a name whose bytes are not counted, one name let in as two keys, a limit off by one, the end of a list not counted) were each found within the 2,000.
+
+**Measured** as built: 5,000 rows of a host, each a map with a number, a text and a list of two atoms, are 64,002 parts. They go in through the door in 2.1 ms, are measured on their way out in 0.35 ms, and the counted comparison of two such values takes 0.7 ms. The value of 60 rounds from above is refused by the door on its way out in 1 ms and by the comparison in 4 ms, which is the time that walking through as many parts as the limits allow takes, and a report shows its first 70 characters. A run that ends this way has paid for the walk: its steps include the parts that were looked at.
 
 **The counted walk** exists because of one fact about the BEAM. A script can write:
 
@@ -1287,7 +1330,7 @@ Each limit is a field of `%Ampule.Limits{}`. A dialect sets the limits for its r
 | Time without a report from the worker | worker killed, run failed | 2 s |
 | Events held for a run | the event is refused | not in the trial |
 
-The fields that exist so far are `source_bytes`, `run_steps`, `call_depth`, `value_bytes`, `integer_bits` and `compare_parts`. Their defaults are the trial values: 262,144 bytes, 1,000,000 steps, 10,000 calls, 1,048,576 bytes, 1024 bits and 300,000 parts. The steps of one call are not a field: each call is given them with `steps:`.
+The fields that exist so far are `source_bytes`, `run_steps`, `call_depth`, `value_bytes`, `integer_bits`, `compare_parts` and `value_parts`. Their defaults are the trial values: 262,144 bytes, 1,000,000 steps, 10,000 calls, 1,048,576 bytes, 1024 bits, 300,000 parts and 100,000 parts. The steps of one call are not a field: each call is given them with `steps:`.
 
 ### 9.8 Rules for the implementation
 
@@ -1354,6 +1397,10 @@ A run that fails returns `{:error, %Ampule.Error{}, run}`. The error has a `reas
 | `host` | for the host developer only (10.4) |
 
 `Ampule.Report.format/2` makes the text. A report does not hold the text of the script. `Ampule.Report.format(report, source: text)` shows the line of the script and the marker, and without the text the place alone is shown. A value is shown in at most 70 characters. A text that was cut is followed by its size, as in `"abcdefgh"... (40960 bytes)`, and a function value is shown as `#Function<fn/1>`. **(B10)**
+
+A list, a tuple or a map is shown as a script writes it: both forms of an atom as `:name`, a list of names with values as `[timeout: 20]`, a map as `%{name: "alice", "key" => 1}`. A map of up to 32 entries is shown in the order of its keys, so that the same map always looks the same. What does not fit is left out with `...`, and the walk that makes the text stops there, so a value that is huge to walk through costs no more than a small one. **(B20)**
+
+A key that a map does not have gets a hint when the map has one that is like it: `the map %{name: "alice", tries: 0} has no key :nmae, did you mean :name?`. The same name in the other kind counts as well, so `state.name` on `%{"name" => 1}` is answered with `did you mean "name"?`. Only the keys of a map of up to 64 entries are looked at.
 
 Examples from the trial:
 
@@ -1687,6 +1734,18 @@ Milestone 2, the core machine:
 9. **The charges** (section 9.2). The design said that such work is charged, and not how much.
 10. **`kind`, `message` and `more_calls` in a report, and `source:` for its text** (section 10.3).
 11. **`Inspect` implementations** (section 11.3).
+
+Milestone 3, values and the door:
+
+12. **The atoms of every vocabulary** (section 5.3): `nil`, `true`, `false`, `:ok` and `:error`. Nearly every host writes `{:ok, value}` and `{:error, reason}`. The alternative is that each dialect lists them.
+13. **A list always ends in a list** (sections 5.2, 5.5, 5.13). Elixir allows `[1 | 2]`. Every walk over a list would need a case for it, and nothing in the language has a use for it. The alternative is to allow it as Elixir does.
+14. **Atoms as names in the code, and linking** (section 7.3). The design said that a stored program keeps its atoms as names. The compiler now never gives them another form, so the hash of a script is the same in every dialect. The alternative is to resolve atoms while compiling and to turn them back into names for the hash and for storing.
+15. **Patterns as in Elixir** (section 5.5): a name can stand twice, `pattern = pattern` matches both, a pin reads the value from before the pattern. The trial refused a name that stands twice.
+16. **Parts, `value_parts` and the charge for a result** (sections 9.2, 9.4, 9.7). The design said that a value is measured by the counted walk and gave the trial's limit. What a part is, and that the walk over a result is charged to the run, were open.
+17. **Text in single quotes is refused** (section 5.2). The alternatives are to take it for a list of numbers, as Elixir does, which surprises whoever writes it, or to take it for a text, which is a quiet difference from Elixir.
+18. **The limit of `++`** (section 9.2). It follows from the rule that no operation makes more than the limit for one value at once (section 9.3), with 16 bytes for an element of a list.
+19. **The place of a value that is written out** (section 7.1), through two more options of the parser.
+20. **How lists, tuples and maps are shown in a report** (section 10.3).
 
 ## 14. Later
 

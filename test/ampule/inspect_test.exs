@@ -14,7 +14,7 @@ defmodule Ampule.InspectTest do
     {:error, _error, failed} = Ampule.run(compile!("1 + nil"))
 
     assert inspect(paused) == "#Ampule.Run<paused, 50 steps>"
-    assert inspect(done) == "#Ampule.Run<done, 3 steps>"
+    assert inspect(done) == "#Ampule.Run<done, 4 steps>"
     assert inspect(failed) == "#Ampule.Run<failed, 3 steps>"
   end
 

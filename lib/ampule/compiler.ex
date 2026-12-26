@@ -11,7 +11,13 @@ defmodule Ampule.Compiler do
   # ## Nodes
   #
   #     {:lit, value}
+  #     {:atom, name}                      becomes {:lit, atom} when the program is linked
   #     {:var, slot}
+  #     {:tuple, nodes}, {:list, nodes}
+  #     {:cons, nodes}                     [a, b | tail]: the last node is the tail
+  #     {:map, nodes}                      key, value, key, value, ...
+  #     {:update, nodes}                   %{map | key => value}: the map, then as above
+  #     {:field, node, name}               map.name
   #     {:match, pattern, node}            pattern = node
   #     {:seq, nodes}                      nodes is a tuple of at least two
   #     {:if, condition, then, otherwise}
@@ -26,7 +32,27 @@ defmodule Ampule.Compiler do
   #     {:fn, function, arity, kept}       makes a function value that keeps the
   #                                        variables in these slots
   #
-  # A pattern is :pany, {:pvar, slot} or {:plit, value}.
+  # ## Patterns
+  #
+  #     :pany                              _
+  #     {:pvar, slot}                      binds a variable
+  #     {:psame, slot}                     a variable that stands in the pattern before
+  #     {:ppin, slot}                      ^name
+  #     {:plit, value}                     a number, a text, true, false, nil
+  #     {:patom, name}                     becomes {:plit, atom} or {:psym, name}
+  #     {:ptuple, size, patterns}
+  #     {:plist, patterns, tail}           the tail is a pattern, or nil for the end
+  #     {:pmap, [{key, pattern}]}          a key is a value, {:atom, name} or {:pin, slot}
+  #     {:pprefix, text, pattern}          "text" <> rest
+  #     {:pboth, pattern, pattern}         pattern = pattern
+  #
+  # ## Atoms
+  #
+  # What comes out of compile/3 has every atom of the script as its name, so it
+  # is the same for every dialect and holds nothing but tuples, lists, numbers,
+  # text and a fixed set of atoms. That form is what a program is known by.
+  # link/2 gives every name its form in one dialect: the Elixir atom for a name
+  # in the vocabulary, a script atom for any other.
   #
   # ## Variables
   #
@@ -44,6 +70,7 @@ defmodule Ampule.Compiler do
   alias Ampule.Dialect
   alias Ampule.Limits
   alias Ampule.Suggest
+  alias Ampule.Symbol
   alias Ampule.Syntax
 
   defstruct nodes: [],
@@ -64,6 +91,8 @@ defmodule Ampule.Compiler do
             scopes: [],
             visible: %{},
             pending: [],
+            # the variables that the pattern being compiled has bound so far
+            bound: %{},
             statement?: false,
             # the slots that were read, as a set: a function value keeps the
             # variables that its body reads and that were bound outside of it
@@ -121,6 +150,78 @@ defmodule Ampule.Compiler do
     {:ok, script(forms, %__MODULE__{features: dialect.features, limits: limits})}
   catch
     {:compile_error, at, message, hint} -> {:error, {at, message, hint}}
+  end
+
+  @doc ~S"""
+  Gives every atom in the code its form for one dialect, from the names of the
+  vocabulary.
+  """
+  @spec link(tuple, %{String.t() => atom}) :: tuple
+  def link({nodes, functions, main}, names) when is_map(names) do
+    nodes = nodes |> Tuple.to_list() |> Enum.map(&link_node(&1, names)) |> List.to_tuple()
+
+    functions =
+      functions
+      |> Tuple.to_list()
+      |> Enum.map(fn {arity, clauses} -> {arity, Enum.map(clauses, &link_clause(&1, names))} end)
+      |> List.to_tuple()
+
+    {nodes, functions, main}
+  end
+
+  defp link_node({:atom, name}, names), do: {:lit, atom(name, names)}
+  defp link_node({:field, node, name}, names), do: {:field, node, atom(name, names)}
+
+  defp link_node({:match, pattern, node}, names),
+    do: {:match, link_pattern(pattern, names), node}
+
+  defp link_node({:case, subject, clauses}, names),
+    do: {:case, subject, Enum.map(clauses, &link_clause(&1, names))}
+
+  defp link_node(node, _names), do: node
+
+  defp link_clause({patterns, guard, body}, names) when is_list(patterns),
+    do: {Enum.map(patterns, &link_pattern(&1, names)), guard, body}
+
+  defp link_clause({pattern, guard, body}, names),
+    do: {link_pattern(pattern, names), guard, body}
+
+  defp link_pattern({:patom, name}, names) do
+    case atom(name, names) do
+      %Symbol{} -> {:psym, name}
+      atom -> {:plit, atom}
+    end
+  end
+
+  defp link_pattern({:ptuple, size, patterns}, names),
+    do: {:ptuple, size, Enum.map(patterns, &link_pattern(&1, names))}
+
+  defp link_pattern({:plist, patterns, tail}, names) do
+    {:plist, Enum.map(patterns, &link_pattern(&1, names)),
+     if(tail, do: link_pattern(tail, names))}
+  end
+
+  defp link_pattern({:pmap, pairs}, names) do
+    {:pmap,
+     Enum.map(pairs, fn
+       {{:atom, name}, pattern} -> {atom(name, names), link_pattern(pattern, names)}
+       {key, pattern} -> {key, link_pattern(pattern, names)}
+     end)}
+  end
+
+  defp link_pattern({:pprefix, text, pattern}, names),
+    do: {:pprefix, text, link_pattern(pattern, names)}
+
+  defp link_pattern({:pboth, one, other}, names),
+    do: {:pboth, link_pattern(one, names), link_pattern(other, names)}
+
+  defp link_pattern(pattern, _names), do: pattern
+
+  defp atom(name, names) do
+    case names do
+      %{^name => atom} -> atom
+      _script_atom -> %Symbol{name: name}
+    end
   end
 
   @spec fail(Syntax.position() | nil, String.t()) :: no_return
@@ -314,6 +415,37 @@ defmodule Ampule.Compiler do
   defp expr({:literal, at, value}, _tail?, _statement?, st),
     do: emit({:lit, literal(value, at, st)}, at, st)
 
+  defp expr({:atom, at, name}, _tail?, _statement?, st), do: emit({:atom, name}, at, st)
+
+  defp expr({:tuple, at, elements}, _tail?, _statement?, st) do
+    {ids, st} = Enum.map_reduce(elements, st, &expression(&1, false, &2))
+    emit({:tuple, ids}, at, st)
+  end
+
+  defp expr({:list, at, elements, nil}, _tail?, _statement?, st) do
+    {ids, st} = Enum.map_reduce(elements, st, &expression(&1, false, &2))
+    emit({:list, ids}, at, st)
+  end
+
+  defp expr({:list, at, elements, tail}, _tail?, _statement?, st) do
+    {ids, st} = Enum.map_reduce(elements ++ [tail], st, &expression(&1, false, &2))
+    emit({:cons, ids}, at, st)
+  end
+
+  defp expr({:map, at, pairs}, _tail?, _statement?, st) do
+    {ids, st} = pairs(pairs, st)
+    emit({:map, ids}, at, st)
+  end
+
+  defp expr({:map_update, at, map, pairs}, _tail?, _statement?, st) do
+    {map, st} = expression(map, false, st)
+    {ids, st} = pairs(pairs, st)
+    emit({:update, [map | ids]}, at, st)
+  end
+
+  defp expr({:pin, at, _pinned}, _tail?, _statement?, _st),
+    do: fail(at, "^ pins a variable in a pattern, and cannot stand here")
+
   defp expr({:interpolation, at, parts}, _tail?, _statement?, st) do
     {ids, st} =
       Enum.map_reduce(parts, st, fn
@@ -336,7 +468,10 @@ defmodule Ampule.Compiler do
 
   defp expr({:match, at, left, right}, _tail?, statement?, st) do
     {value, st} = expression(right, false, st)
-    {pattern, st} = pattern(left, statement?, st)
+    # A statement that binds one name its own block has bound before uses the
+    # same slot again. Nothing else can still read the old value.
+    reuse? = statement? and match?({:variable, _, _}, left)
+    {pattern, st} = pattern(left, reuse?, st)
     emit({:match, pattern, value}, at, st)
   end
 
@@ -353,7 +488,7 @@ defmodule Ampule.Compiler do
   end
 
   defp expr({:binary, at, operator, left, right}, _tail?, _statement?, st)
-       when operator in @arithmetic or operator in @comparison or operator == :<> do
+       when operator in @arithmetic or operator in @comparison or operator in [:<>, :++] do
     {left, st} = expression(left, false, st)
     {right, st} = expression(right, false, st)
     emit({:op2, operator, left, right}, at, st)
@@ -504,6 +639,22 @@ defmodule Ampule.Compiler do
     emit({:apply, callee, ids, tail? and st.space != 0}, at, st)
   end
 
+  # map.name
+  defp expr({:remote, at, target, name, [], false}, _tail?, _statement?, st)
+       when elem(target, 0) not in [:module, :atom] do
+    {id, st} = expression(target, false, st)
+    emit({:field, id, name}, at, st)
+  end
+
+  defp expr({:remote, at, target, name, _args, true}, _tail?, _statement?, _st)
+       when elem(target, 0) not in [:module, :atom] do
+    fail(
+      at,
+      "#{cut(name)}() cannot be called on a value: " <>
+        "a function is called by its name, and a function value with f.()"
+    )
+  end
+
   defp expr(
          {:remote, at, {:module, _at, names}, _name, _args, _brackets?},
          _tail?,
@@ -529,6 +680,14 @@ defmodule Ampule.Compiler do
     do: fail(at, "an atom cannot be made from text in a script")
 
   defp expr({:invalid, at, message}, _tail?, _statement?, _st), do: fail(at, message)
+
+  defp expr({:other, at, :charlist}, _tail?, _statement?, _st) do
+    fail(
+      at,
+      "single quotes make a list of character numbers in Elixir, which a script does not have: " <>
+        "a text is written in double quotes"
+    )
+  end
 
   defp expr(form, _tail?, _statement?, _st) when is_tuple(form) and tuple_size(form) >= 2,
     do: not_part(elem(form, 1))
@@ -563,6 +722,18 @@ defmodule Ampule.Compiler do
       true ->
         nil
     end
+  end
+
+  # The keys and values of a map, in the order they are written.
+  defp pairs(pairs, st) do
+    {ids, st} =
+      Enum.map_reduce(pairs, st, fn {key, value}, st ->
+        {key, st} = expression(key, false, st)
+        {value, st} = expression(value, false, st)
+        {[key, value], st}
+      end)
+
+    {Enum.concat(ids), st}
   end
 
   # A name of the script inside a message, cut to a size that is safe to show.
@@ -607,49 +778,154 @@ defmodule Ampule.Compiler do
 
   # ------------------------------------------------------------ patterns
 
-  # The patterns of a parameter list. A name can stand in them once.
+  # The patterns of a parameter list. A name that stands in them more than once
+  # must have the same value at each place.
   defp patterns(forms, st) do
-    {patterns, st} = Enum.map_reduce(forms, st, &pattern(&1, false, &2))
+    {patterns, st} = Enum.map_reduce(forms, %{st | bound: %{}}, &pat(&1, false, &2))
+    {patterns, %{st | bound: %{}}}
+  end
 
-    names = for {name, _slot} <- st.pending, do: name
+  # One pattern: the left side of =, or of a clause.
+  defp pattern(form, reuse?, st) do
+    {pattern, st} = pat(form, reuse?, %{st | bound: %{}})
+    {pattern, %{st | bound: %{}}}
+  end
 
-    case names -- Enum.uniq(names) do
-      [] ->
-        {patterns, st}
+  defp pat({:variable, _at, "_"}, _reuse?, st), do: {:pany, st}
 
-      [name | _] ->
-        fail(elem(hd(forms), 1), "the variable #{cut(name)} stands twice in these parameters")
+  defp pat({:variable, _at, name}, reuse?, st) do
+    case st.bound do
+      %{^name => slot} ->
+        {{:psame, slot}, st}
+
+      bound ->
+        reused = if reuse?, do: Map.get(elem(hd(st.scopes), 0), name)
+        slot = reused || st.next_slot
+        next_slot = if reused, do: st.next_slot, else: slot + 1
+
+        st = %{
+          st
+          | next_slot: next_slot,
+            pending: [{name, slot} | st.pending],
+            bound: Map.put(bound, name, slot)
+        }
+
+        {{:pvar, slot}, st}
     end
   end
 
-  defp pattern({:variable, _at, "_"}, _statement?, st), do: {:pany, st}
+  defp pat({:literal, at, value}, _reuse?, st), do: {{:plit, literal(value, at, st)}, st}
+  defp pat({:atom, _at, name}, _reuse?, st), do: {{:patom, name}, st}
 
-  defp pattern({:variable, _at, name}, statement?, st) do
-    # A statement that binds a name its own block has bound before uses the
-    # same slot again. Nothing else can still read the old value.
-    reused = if statement?, do: Map.get(elem(hd(st.scopes), 0), name)
-
-    case reused do
-      nil ->
-        slot = st.next_slot
-        {{:pvar, slot}, %{st | next_slot: slot + 1, pending: [{name, slot} | st.pending]}}
-
-      slot ->
-        {{:pvar, slot}, %{st | pending: [{name, slot} | st.pending]}}
-    end
-  end
-
-  defp pattern({:literal, at, value}, _statement?, st), do: {{:plit, literal(value, at, st)}, st}
-
-  defp pattern({:unary, at, operator, {:literal, _, number}}, _statement?, st)
+  defp pat({:unary, at, operator, {:literal, _, number}}, _reuse?, st)
        when operator in [:-, :+] and is_number(number),
        do: {{:plit, literal(if(operator == :-, do: -number, else: number), at, st)}, st}
 
-  defp pattern({:interpolation, at, _parts}, _statement?, _st),
+  defp pat({:tuple, _at, elements}, _reuse?, st) do
+    {patterns, st} = Enum.map_reduce(elements, st, &pat(&1, false, &2))
+    {{:ptuple, length(patterns), patterns}, st}
+  end
+
+  defp pat({:list, _at, elements, tail}, _reuse?, st) do
+    {patterns, st} = Enum.map_reduce(elements, st, &pat(&1, false, &2))
+
+    {tail, st} =
+      case tail do
+        nil -> {nil, st}
+        tail -> pat(tail, false, st)
+      end
+
+    {{:plist, patterns, tail}, st}
+  end
+
+  defp pat({:map, _at, pairs}, _reuse?, st) do
+    {pairs, st} =
+      Enum.map_reduce(pairs, st, fn {key, value}, st ->
+        {key, st} = pattern_key(key, st)
+        {pattern, st} = pat(value, false, st)
+        {{key, pattern}, st}
+      end)
+
+    {{:pmap, pairs}, st}
+  end
+
+  defp pat({:map_update, at, _map, _pairs}, _reuse?, _st),
+    do: fail(at, "%{map | key => value} makes a map, and cannot stand in a pattern")
+
+  # "text" <> rest
+  defp pat({:binary, at, :<>, left, right}, _reuse?, st) do
+    case left do
+      {:literal, _, text} when is_binary(text) ->
+        {rest, st} = rest_of_text(right, at, st)
+        {{:pprefix, literal(text, at, st), rest}, st}
+
+      _other ->
+        fail(at, "in a pattern, the left side of <> is a text that is written out")
+    end
+  end
+
+  defp pat({:pin, at, {:variable, _, name}}, _reuse?, st) do
+    {slot, st} = pinned(name, at, st)
+    {{:ppin, slot}, st}
+  end
+
+  defp pat({:pin, at, _other}, _reuse?, _st), do: fail(at, "^ pins a variable, as in ^name")
+
+  # pattern = pattern
+  defp pat({:match, _at, left, right}, _reuse?, st) do
+    {one, st} = pat(left, false, st)
+    {other, st} = pat(right, false, st)
+    {{:pboth, one, other}, st}
+  end
+
+  defp pat({:interpolation, at, _parts}, _reuse?, _st),
     do: fail(at, "a text in a pattern cannot have \#{} in it")
 
-  defp pattern({:invalid, at, message}, _statement?, _st), do: fail(at, message)
+  defp pat({:invalid, at, message}, _reuse?, _st), do: fail(at, message)
 
-  defp pattern(form, _statement?, _st) when is_tuple(form) and tuple_size(form) >= 2,
+  defp pat(form, _reuse?, _st) when is_tuple(form) and tuple_size(form) >= 2,
     do: fail(elem(form, 1), "this cannot stand in a pattern")
+
+  # What can stand after <> in a pattern: the rest of the text.
+  defp rest_of_text({kind, _, _} = form, _at, st) when kind in [:variable, :literal, :pin],
+    do: text_pattern(pat(form, false, st), form)
+
+  defp rest_of_text({:binary, _, :<>, _, _} = form, _at, st), do: pat(form, false, st)
+
+  defp rest_of_text(_form, at, _st),
+    do: fail(at, "in a pattern, the right side of <> is a variable or a text")
+
+  defp text_pattern({{:plit, value}, _st}, {:literal, at, _}) when not is_binary(value),
+    do: fail(at, "in a pattern, the right side of <> is a variable or a text")
+
+  defp text_pattern(result, _form), do: result
+
+  # A key in a map pattern is written out, or is a pinned variable.
+  defp pattern_key({:literal, at, value}, st), do: {literal(value, at, st), st}
+  defp pattern_key({:atom, _at, name}, st), do: {{:atom, name}, st}
+
+  defp pattern_key({:unary, at, operator, {:literal, _, number}}, st)
+       when operator in [:-, :+] and is_number(number),
+       do: {literal(if(operator == :-, do: -number, else: number), at, st), st}
+
+  defp pattern_key({:pin, at, {:variable, _, name}}, st) do
+    {slot, st} = pinned(name, at, st)
+    {{:pin, slot}, st}
+  end
+
+  defp pattern_key(form, _st) when is_tuple(form) and tuple_size(form) >= 2 do
+    fail(
+      elem(form, 1),
+      "a key in a pattern is a number, an atom or a text that is written out, " <>
+        "or a pinned variable such as ^key"
+    )
+  end
+
+  # A pinned variable is read as it was before the pattern.
+  defp pinned(name, at, st) do
+    case lookup(name, st) do
+      nil -> fail(at, "undefined variable #{cut(name)}", variable_hint(name, st))
+      slot -> {slot, %{st | reads: Map.put(st.reads, slot, true)}}
+    end
+  end
 end

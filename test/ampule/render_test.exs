@@ -4,6 +4,13 @@ defmodule Ampule.RenderTest do
 
   alias Ampule.Function
   alias Ampule.Render
+  alias Ampule.Symbol
+  alias Ampule.Test.Script
+
+  defp script_atom(name), do: %Symbol{name: name}
+
+  # x = {x, x}, sixty times: small in memory, and 2^60 parts to walk through.
+  defp huge, do: Enum.reduce(1..60, 0, fn _round, x -> {x, x} end)
 
   test "numbers, true, false and nil are shown as they are written" do
     assert Render.text(42) == "42"
@@ -61,33 +68,135 @@ defmodule Ampule.RenderTest do
              inspect(String.duplicate("😀", 15)) <> "... (200 bytes)"
   end
 
+  test "an atom is shown as a script writes it, whichever form it has" do
+    assert Render.text(:ok) == ":ok"
+    assert Render.text(:"two words") == ~S|:"two words"|
+    assert Render.text(script_atom("ringing")) == ":ringing"
+    assert Render.text(script_atom("two words")) == ~S|:"two words"|
+    assert Render.text(script_atom("ok?")) == ":ok?"
+    assert Render.text(script_atom("Ok")) == ":Ok"
+    assert Render.text(script_atom("1a")) == ~S|:"1a"|
+    assert Render.text(script_atom("")) == ~S|:""|
+    assert Render.text(script_atom(String.duplicate("x", 300)), 20) == ":xxxxxxxxxxxxxxxxxxx..."
+  end
+
+  test "lists, tuples and maps are shown as a script writes them" do
+    assert Render.text([]) == "[]"
+    assert Render.text([1, "a", :ok, nil]) == ~S|[1, "a", :ok, nil]|
+    assert Render.text({}) == "{}"
+    assert Render.text({:ok, [1, {2, 3}]}) == "{:ok, [1, {2, 3}]}"
+    assert Render.text(%{}) == "%{}"
+    assert Render.text([[], [[]], {}, %{}]) == "[[], [[]], {}, %{}]"
+  end
+
+  test "a small map is shown in the order of its keys" do
+    assert Render.text(%{ok: 1, error: [2]}) == "%{error: [2], ok: 1}"
+
+    assert Render.text(%{"k" => 1, 2 => :two, script_atom("name") => "x"}) ==
+             ~S|%{2 => :two, name: "x", "k" => 1}|
+
+    assert Render.text(%{script_atom("two words") => 1}) == ~S|%{:"two words" => 1}|
+    assert Render.text(%{true => 1, nil => 2}) == "%{nil => 2, true => 1}"
+  end
+
+  test "a list of names with values is shown as such" do
+    assert Render.text(ok: 1, error: 2) == "[ok: 1, error: 2]"
+    assert Render.text([{script_atom("timeout"), 20}]) == "[timeout: 20]"
+    assert Render.text([{:ok, 1}, {:error, 2}, 3]) == "[{:ok, 1}, {:error, 2}, 3]"
+    assert Render.text([{"a", 1}]) == ~S|[{"a", 1}]|
+  end
+
+  test "what does not fit is left out" do
+    assert Render.text(Enum.to_list(1..100), 20) == "[1, 2, 3, 4, 5, 6, ...]"
+    assert Render.text(List.to_tuple(Enum.to_list(1..100)), 20) == "{1, 2, 3, 4, 5, 6, ...}"
+    assert Render.text([1, 2, 3], 9) == "[1, 2, 3]"
+    assert Render.text([1, 2, 3], 4) == "[1, ...]"
+    assert Render.text([1, 2, 3], 1) == "[...]"
+    assert Render.text(%{1 => 2}, 9) == "%{1 => 2}"
+    assert Render.text(%{1 => 2}, 3) == "%{...}"
+    assert Render.text(%{ok: 2}, 6) == "%{ok: ...}"
+
+    assert Render.text([String.duplicate("a", 500), 2, 3], 30) ==
+             ~S|["aaaaaaaaaaaaaaaaaaaaaaaaaa"... (500 bytes)]|
+
+    assert Render.text(Map.new(1..20, &{script_atom("k#{&1}"), &1}), 30) ==
+             "%{k1: 1, k10: 10, k11: 11, k12: ...}"
+  end
+
+  test "a large map shows some of its entries, and is not put in order for that" do
+    text = Render.text(Map.new(1..10_000, &{&1, &1}), 30)
+
+    assert String.starts_with?(text, "%{")
+    assert String.ends_with?(text, "...}")
+    assert byte_size(text) < 45
+  end
+
+  test "a value that is huge to walk through is shown by its start" do
+    assert Render.text(huge(), 10) == "{{{{{...}}}}}"
+    assert Render.text([huge(), 1], 30) == "[{{{{{{{{{{{{{{...}}}}}}}}}}}}}}]"
+    assert Render.text(%{ok: huge()}, 20) == "%{ok: {{{{{{{...}}}}}}}}"
+    assert Render.text([ok: 1, error: huge()], 30) == "[ok: 1, error: {{{{{{{...}}}}}}}]"
+
+    {micros, text} = :timer.tc(fn -> Render.text(huge(), 70) end)
+    assert byte_size(text) < 80
+    assert micros < 100_000
+  end
+
+  test "a long list is not walked to its end" do
+    long = Enum.to_list(1..2_000_000)
+
+    # Work and not time: see Ampule.Test.Script.work/1.
+    {work, text} = Script.work(fn -> Render.text(long, 40) end)
+    assert String.starts_with?(text, "[1, 2, 3, ")
+    assert work < 5_000
+  end
+
   test "anything else is shown as a value without its content" do
-    assert Render.text({:a, :tuple}) == "#Value"
-    assert Render.text([1, 2, 3]) == "#Value"
-    assert Render.text(%{a: 1}) == "#Value"
-    assert Render.text(:atom) == "#Value"
     assert Render.text(self()) == "#Value"
+    assert Render.text(make_ref()) == "#Value"
+    assert Render.text(%{__struct__: :something, secret: "x"}) == "#Value"
+    assert Render.text([1, self()]) == "[1, #Value]"
   end
 
   property "the text is valid, and never much longer than the budget" do
-    check all value <-
-                one_of([
-                  integer(),
-                  map(integer(1..1000), &Integer.pow(7, &1)),
-                  float(),
-                  boolean(),
-                  constant(nil),
-                  string(:printable),
-                  binary(),
-                  map(string(:printable), &String.duplicate(&1, 50))
-                ]),
+    simple =
+      one_of([
+        integer(),
+        map(integer(1..1000), &Integer.pow(7, &1)),
+        float(),
+        boolean(),
+        constant(nil),
+        member_of([:ok, :error, :"two words"]),
+        map(string(:printable, max_length: 40), &script_atom/1),
+        string(:printable),
+        binary(),
+        map(string(:printable), &String.duplicate(&1, 50))
+      ])
+
+    with_parts =
+      tree(simple, fn inner ->
+        one_of([
+          list_of(inner, max_length: 12),
+          map(list_of(inner, max_length: 6), &List.to_tuple/1),
+          map(
+            list_of(
+              tuple({one_of([integer(), string(:printable), member_of([:ok, :error])]), inner}),
+              max_length: 6
+            ),
+            &Map.new/1
+          ),
+          list_of(tuple({member_of([:ok, :error]), inner}), max_length: 6)
+        ])
+      end)
+
+    check all value <- with_parts,
               budget <- integer(1..200) do
       text = Render.text(value, budget)
 
       assert String.valid?(text)
       # A cut text is followed by its size, and a byte that is shown as a number
       # takes up to five characters.
-      assert byte_size(text) <= 5 * budget + 40
+      assert byte_size(text) <= 5 * budget + 60
     end
   end
 end
