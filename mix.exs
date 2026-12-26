@@ -1,28 +1,133 @@
 defmodule Ampule.MixProject do
   use Mix.Project
 
+  @version "0.1.0-dev"
+  @source_url "https://github.com/oshlabs/ampule"
+
+  @spec project() :: keyword
   def project do
     [
       app: :ampule,
-      version: "0.1.0",
+      version: @version,
       elixir: "~> 1.20",
+      elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
-      deps: deps()
+      deps: deps(),
+      aliases: aliases(),
+      dialyzer: dialyzer(),
+      name: "Ampule",
+      description: description(),
+      package: package(),
+      source_url: @source_url,
+      docs: docs()
     ]
   end
 
-  # Run "mix help compile.app" to learn about applications.
+  @spec application() :: keyword
   def application do
     [
       extra_applications: [:logger]
     ]
   end
 
-  # Run "mix help deps" to learn about dependencies.
+  @spec cli() :: keyword
+  def cli do
+    [
+      preferred_envs: [ci: :test, fuzz: :test]
+    ]
+  end
+
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_env), do: ["lib"]
+
   defp deps do
     [
-      # {:dep_from_hexpm, "~> 0.3.0"},
-      # {:dep_from_git, git: "https://github.com/elixir-lang/my_dep.git", tag: "0.1.0"}
+      {:benchee, "~> 1.5", only: :dev, runtime: false},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+      {:ex_doc, "~> 0.40", only: :dev, runtime: false},
+      {:stream_data, "~> 1.4", only: [:dev, :test]}
     ]
+  end
+
+  defp aliases do
+    [
+      ci: [
+        "format --check-formatted",
+        "deps.unlock --check-unused",
+        "compile --warnings-as-errors",
+        "credo --strict",
+        "test --warnings-as-errors --raise",
+        "dialyzer",
+        &docs_in_dev/1
+      ],
+      fuzz: &fuzz/1,
+      bench: &bench/1
+    ]
+  end
+
+  # ExDoc documents what is compiled. In the test environment that includes the
+  # modules in test/support, so the documentation is built in the dev environment.
+  defp docs_in_dev(_args) do
+    case Mix.shell().cmd("mix docs --warnings-as-errors", env: [{"MIX_ENV", "dev"}]) do
+      0 -> :ok
+      status -> Mix.raise("mix docs failed with status #{status}")
+    end
+  end
+
+  # The fuzz tests also run with "mix test", at a size that takes seconds. This
+  # task runs only them, a hundred times as long unless AMPULE_FUZZ_SCALE says
+  # otherwise.
+  defp fuzz(args) do
+    System.put_env("AMPULE_FUZZ_SCALE", System.get_env("AMPULE_FUZZ_SCALE", "100"))
+    Mix.Task.run("test", ["--only", "fuzz" | args])
+  end
+
+  # Runs the given benchmark files, or every file in bench/ that ends in _bench.exs.
+  defp bench([]), do: bench(Path.wildcard("bench/*_bench.exs"))
+  defp bench(files), do: Enum.each(files, &Mix.Task.rerun("run", [&1]))
+
+  defp dialyzer do
+    [
+      plt_local_path: "_build/plts",
+      plt_core_path: "_build/plts",
+      plt_add_apps: [:ex_unit],
+      flags: [:error_handling, :extra_return, :missing_return, :unmatched_returns, :unknown],
+      list_unused_filters: true
+    ]
+  end
+
+  defp description do
+    "A sandboxed scripting language for Elixir applications. An application defines " <>
+      "a dialect for its own domain; scripts get exact limits on processor time and " <>
+      "memory, and a run can be stored and continued later."
+  end
+
+  defp package do
+    [
+      licenses: ["Apache-2.0"],
+      links: %{"GitHub" => @source_url},
+      files: ~w(lib .formatter.exs mix.exs README.md LICENSE)
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      source_ref: source_ref(),
+      formatters: ["html"],
+      extras: [
+        "README.md",
+        "docs/design.md": [title: "Design"],
+        "docs/plan.md": [title: "Plan"],
+        LICENSE: [title: "Licence"]
+      ],
+      # The design describes modules and functions before they exist.
+      skip_undefined_reference_warnings_on: ["docs/design.md", "docs/plan.md"]
+    ]
+  end
+
+  defp source_ref do
+    if String.ends_with?(@version, "-dev"), do: "master", else: "v#{@version}"
   end
 end

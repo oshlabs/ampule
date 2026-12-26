@@ -5,23 +5,54 @@ The application defines a small language for its own domain, on top of a base la
 like Elixir. A script can use only what that language offers, gets exact limits on processor time
 and memory, and can be stopped wherever it waits, stored, and continued later.
 
-**Status:** design stage. Nothing is built yet. See the [design](docs/design.md) and the
-[plan](docs/plan.md).
+**Status:** under construction, and not usable yet. The [design](docs/design.md) says what is
+being built, and the [plan](docs/plan.md) lists the milestones and how far they are.
 
-## Installation
+## Development
 
-If [available in Hex](https://hex.pm/docs/publish), the package can be installed
-by adding `ampule` to your list of dependencies in `mix.exs`:
+Ampule is developed on Elixir 1.20 and Erlang/OTP 29.
 
-```elixir
-def deps do
-  [
-    {:ampule, "~> 0.1.0"}
-  ]
-end
-```
+    mix deps.get
+    mix ci
 
-Documentation can be generated with [ExDoc](https://github.com/elixir-lang/ex_doc)
-and published on [HexDocs](https://hexdocs.pm). Once published, the docs can
-be found at <https://hexdocs.pm/ampule>.
+`mix ci` is the build. It checks the formatting, compiles without warnings, runs Credo, the tests
+and Dialyzer, and builds the documentation. It has to pass before a change is pushed. The first
+run takes about a minute, because Dialyzer builds its tables.
 
+| Command | What it does |
+|---|---|
+| `mix ci` | Everything the build checks. |
+| `mix test` | The tests, with the fuzz tests at a size that takes seconds. |
+| `mix fuzz` | Only the fuzz tests, a hundred times as long. |
+| `mix bench` | The benchmarks in `bench/`, or the files that are named. |
+| `mix docs` | The documentation, in `doc/`. |
+
+The same build runs on GitHub Actions from `.github/workflows/ci.yml`. For now that workflow
+starts only by hand. The comment at its top says how to make it run for every push.
+
+### Where things are
+
+| Path | Content |
+|---|---|
+| `lib/` | The library. |
+| `test/` | Unit tests, doctests and property tests, laid out like `lib/`. |
+| `test/fuzz/` | Fuzz tests. Each is a property that runs once for each seed and is tagged `:fuzz`. |
+| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. |
+| `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
+| `docs/` | The design and the plan. |
+
+### Fuzz tests
+
+A fuzz test that fails names its seed. To run that seed again:
+
+    AMPULE_FUZZ_SEEDS=421337 mix test test/fuzz
+
+`AMPULE_FUZZ_SCALE` sets how many times longer than their base size the fuzz tests run. Every fuzz
+test bounds the sizes it asks for. A long run should still have a memory limit of the operating
+system around it, as a second net:
+
+    (ulimit -v 16000000; mix fuzz)
+
+## Licence
+
+Ampule is released under the Apache License, Version 2.0. See [LICENSE](LICENSE).

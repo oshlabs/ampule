@@ -1,8 +1,5 @@
 defmodule AmpuleTest do
-  use ExUnit.Case
-  doctest Ampule
+  use ExUnit.Case, async: true
 
-  test "greets the world" do
-    assert Ampule.hello() == :world
-  end
+  doctest Ampule
 end
