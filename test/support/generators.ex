@@ -476,6 +476,10 @@ defmodule Ampule.Test.Generators do
 
   defp any_kind(depth, context), do: bind(member_of(@kinds), &exactly(&1, depth, context))
 
+  # An expression of a kind that is data: of any kind but a function.
+  defp any_data(depth, context),
+    do: bind(member_of(@kinds_of_data), &of_kind(&1, depth, context))
+
   # An expression of the kind, or with a mistake in it: of any kind.
   @spec of_kind(kind, non_neg_integer, context) :: StreamData.t(String.t())
   defp of_kind(kind, depth, %{sloppy: nil} = context), do: exactly(kind, depth, context)
@@ -569,9 +573,24 @@ defmodule Ampule.Test.Generators do
       [:unless, :cond, :with_pair, :with_guard, :with_plain, :case_guard, :guard_in] ++
       [:guard_alternatives, :guard_field, :fn_clauses] ++
       shapes_of(kind, context) ++
+      structs_of(kind) ++
       library_of(kind) ++
       commands_of(kind) ++ effects_of(kind, context) ++ context_of(kind, context)
   end
+
+  # What a script does with the structs of the dialect. Elixir has the same
+  # structs, and the check of a parcel is about kinds alone, so Elixir can run
+  # these as well.
+  defp structs_of(:fun), do: []
+
+  defp structs_of(:int) do
+    [:parcel_count, :parcel_changed, :parcel_matched, :parcel_guarded, :parcel_weighed] ++
+      [:parcel_of_host, :ticket_number, :parcel_inside, :parcel_handed]
+  end
+
+  defp structs_of(:text), do: [:parcel_name, :parcel_text, :parcel_inside, :parcel_handed]
+  defp structs_of(:bool), do: [:parcel_is, :parcel_same, :parcel_inside, :parcel_handed]
+  defp structs_of(_kind), do: [:parcel_inside, :parcel_handed]
 
   # Calls into the library.
   defp library_of(:int), do: [:lib_count, :lib_fold, :lib_number]
@@ -762,7 +781,8 @@ defmodule Ampule.Test.Generators do
     failing_anywhere() ++
       [:match_literal, :one_too_many, :only_for_true, :missing_key, :range_down] ++
       [:head_of_any, :elem_outside, :length_of_number, :access_of_number, :bits_of_text] ++
-      [:bits_odd_size, :lib_failing_int]
+      [:bits_odd_size, :lib_failing_int] ++
+      [:parcel_of_wrong_kind, :parcel_from_pair, :parcel_without_field, :ticket_changed]
   end
 
   defp shapes_that_can_fail(:bool, _context) do
@@ -771,10 +791,14 @@ defmodule Ampule.Test.Generators do
       [:member_of_nest, :guard_on_nest, :lib_failing_bool]
   end
 
-  defp shapes_that_can_fail(:text, _context),
-    do:
-      failing_anywhere() ++
-        [:join_with_atom, :text_of_list, :bits_odd, :bits_huge, :lib_failing_text]
+  defp shapes_that_can_fail(:text, _context) do
+    failing_anywhere() ++
+      [:join_with_atom, :text_of_list, :bits_odd, :bits_huge, :lib_failing_text] ++
+      [:ticket_owner, :parcel_of_wrong_kind]
+  end
+
+  defp shapes_that_can_fail(:fun, _context), do: [:parcel_with_function | failing_anywhere()]
+  defp shapes_that_can_fail(:pair, _context), do: [:parcel_with_nest | failing_anywhere()]
 
   defp shapes_that_can_fail(:list, _context) do
     failing_anywhere() ++
@@ -1134,6 +1158,138 @@ defmodule Ampule.Test.Generators do
   defp shape(:command_keep_nest, _kind, depth, context) do
     map(fixed_list([of_kind(:pair, depth, context), integer(1..40)]), fn [pair, rounds] ->
       "keep(nest(#{pair}, #{rounds}))"
+    end)
+  end
+
+  # ---- structs
+
+  defp shape(:parcel_count, _kind, depth, context),
+    do: map(of_kind(:int, depth, context), &"%Parcel{count: #{&1}}.count")
+
+  defp shape(:parcel_name, _kind, depth, context) do
+    one_of([
+      map(of_kind(:text, depth, context), &"%Parcel{name: #{&1}}.name"),
+      map(of_kind(:text, depth, context), &"parcel(#{&1}).name")
+    ])
+  end
+
+  # Both ways to change a struct: as a map is changed, and with its name.
+  defp shape(:parcel_changed, _kind, depth, context) do
+    two(:text, :int, depth, context, fn name, count ->
+      "%Parcel{%{%Parcel{name: #{name}} | count: #{count}} | name: \"changed\"}.count"
+    end)
+  end
+
+  defp shape(:parcel_matched, _kind, depth, context) do
+    two(:int, :text, depth, context, fn count, name ->
+      "(fn %Parcel{count: c#{depth}, name: _} -> c#{depth} end)" <>
+        ".(%Parcel{count: #{count}, name: #{name}})"
+    end)
+  end
+
+  defp shape(:parcel_guarded, _kind, depth, context) do
+    parcel = map(of_kind(:int, depth, context), &"%Parcel{count: #{&1}}")
+    name = "p#{depth}"
+
+    map(
+      fixed_list([one_of([parcel, any_kind(depth, context)]), of_kind(:int, depth, context)]),
+      fn [value, otherwise] ->
+        "(case #{value} do\n" <>
+          "%Parcel{} = #{name} when is_struct(#{name}, Parcel) and #{name}.count > 0 -> " <>
+          "#{name}.count\n" <>
+          "#{name} when is_struct(#{name}) -> 0\n" <>
+          "_ -> #{otherwise}\nend)"
+      end
+    )
+  end
+
+  defp shape(:parcel_weighed, _kind, depth, context) do
+    map(
+      fixed_list([of_kind(:int, depth, context), any_data(depth, context)]),
+      fn [count, inside] -> "weigh(%Parcel{count: #{count}, inside: #{inside}})" end
+    )
+  end
+
+  defp shape(:parcel_of_host, _kind, depth, context) do
+    two(:text, :text, depth, context, fn first, name ->
+      "%{parcel(#{first}) | name: #{name}}.count"
+    end)
+  end
+
+  defp shape(:ticket_number, _kind, depth, context),
+    do: map(of_kind(:text, depth, context), &"ticket(#{&1}).serial")
+
+  defp shape(:parcel_text, _kind, depth, context) do
+    two(:int, :text, depth, context, fn count, name ->
+      "(\"\#{%Parcel{count: #{count}, name: #{name}}}\" <> to_string(parcel(#{name})))"
+    end)
+  end
+
+  defp shape(:parcel_is, _kind, depth, context) do
+    map(
+      fixed_list([
+        member_of(["is_struct(VALUE)", "is_struct(VALUE, Parcel)", "is_struct(VALUE, Ticket)"]),
+        one_of([
+          any_kind(depth, context),
+          map(of_kind(:int, depth, context), &"%Parcel{count: #{&1}}"),
+          map(of_kind(:text, depth, context), &"ticket(#{&1})")
+        ])
+      ]),
+      fn [test, value] -> String.replace(test, "VALUE", value) end
+    )
+  end
+
+  defp shape(:parcel_same, _kind, depth, context) do
+    two(:int, :int, depth, context, fn one, other ->
+      "(%Parcel{count: #{one}} == %Parcel{count: #{other}} or " <>
+        "parcel(\"parcel\") != %Parcel{count: #{one}})"
+    end)
+  end
+
+  # A parcel holds a value of any kind but a function, and gives it back.
+  defp shape(:parcel_inside, kind, depth, context),
+    do: map(of_kind(kind, depth, context), &"%Parcel{inside: #{&1}}.inside")
+
+  # The host is handed a parcel, by a command and by an effect, and hands it back.
+  defp shape(:parcel_handed, kind, depth, context) do
+    map(
+      fixed_list([member_of(["keep", "fetch"]), of_kind(kind, depth, context)]),
+      fn [through, inside] -> "#{through}(%Parcel{inside: #{inside}}).inside" end
+    )
+  end
+
+  defp shape(:parcel_of_wrong_kind, :int, depth, context),
+    do: map(of_kind(:text, depth, context), &"%Parcel{count: #{&1}}.count")
+
+  defp shape(:parcel_of_wrong_kind, :text, depth, context),
+    do: map(of_kind(:int, depth, context), &"%Parcel{name: #{&1}}.name")
+
+  defp shape(:parcel_from_pair, _kind, depth, context) do
+    two(:pair, :int, depth, context, fn pair, count ->
+      "%Parcel{#{pair} | count: #{count}}.count"
+    end)
+  end
+
+  defp shape(:parcel_without_field, _kind, depth, context),
+    do: map(of_kind(:int, depth, context), &"%{%Parcel{} | size: #{&1}}.count")
+
+  defp shape(:ticket_changed, _kind, depth, context) do
+    two(:text, :int, depth, context, fn owner, number ->
+      "%{ticket(#{owner}) | serial: #{number}}.serial"
+    end)
+  end
+
+  defp shape(:ticket_owner, _kind, depth, context),
+    do: map(of_kind(:text, depth, context), &"ticket(#{&1}).owner")
+
+  defp shape(:parcel_with_function, _kind, depth, context),
+    do: map(of_kind(:fun, depth, context), &"%Parcel{inside: #{&1}}.inside")
+
+  # A value that holds itself twice with every round is soon too large for a
+  # struct to hold.
+  defp shape(:parcel_with_nest, _kind, depth, context) do
+    map(fixed_list([of_kind(:pair, depth, context), integer(1..40)]), fn [pair, rounds] ->
+      "%Parcel{inside: nest(#{pair}, #{rounds})}.inside"
     end)
   end
 

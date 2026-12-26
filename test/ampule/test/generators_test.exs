@@ -56,6 +56,7 @@ defmodule Ampule.Test.GeneratorsTest do
     "a pattern for a list with a tail",
     "a pattern for a map",
     "a pattern for a map with a pinned key",
+    "a pattern for a struct",
     "a pattern for a text with a start",
     "a pattern for a tuple",
     "a pattern for bits",
@@ -71,6 +72,8 @@ defmodule Ampule.Test.GeneratorsTest do
     "a range in a guard",
     "a range with a step",
     "a script atom",
+    "a struct",
+    "a struct with changes",
     "a text",
     "a text with values in it",
     "a tuple",
@@ -107,6 +110,8 @@ defmodule Ampule.Test.GeneratorsTest do
     "is_map_key",
     "is_nil",
     "is_number",
+    "is_struct",
+    "is_struct with a name",
     "is_tuple",
     "length",
     "map_size",
@@ -136,11 +141,13 @@ defmodule Ampule.Test.GeneratorsTest do
     :bad_argument,
     :bad_result,
     :call_depth,
+    :cannot_build,
     :command_failed,
     :comparison_too_large,
     :division_by_zero,
     :float_overflow,
     :improper_list,
+    :invalid_struct,
     :list_too_large,
     :no_clause,
     :no_cond_clause,
@@ -153,6 +160,7 @@ defmodule Ampule.Test.GeneratorsTest do
     :not_a_key,
     :not_a_map,
     :not_a_number,
+    :not_a_struct,
     :not_boolean,
     :not_for_text,
     :not_lists,
@@ -167,6 +175,8 @@ defmodule Ampule.Test.GeneratorsTest do
     :result_cannot_leave,
     :result_too_large,
     :state_too_large,
+    :struct_cannot_hold,
+    :struct_too_large,
     :too_much_work,
     :value_too_large,
     :wrong_arity
@@ -397,6 +407,9 @@ defmodule Ampule.Test.GeneratorsTest do
   defp words({:cons, _nodes}), do: ["a list with a tail"]
   defp words({:map, _nodes}), do: ["a map"]
   defp words({:update, _nodes}), do: ["a map with changes"]
+  defp words({:struct, _nodes, _fields}), do: ["a struct"]
+  defp words({:restruct, _nodes, _fields}), do: ["a struct with changes"]
+  defp words({:op1, {:is_struct, _module}, _operand}), do: ["is_struct with a name"]
   defp words({:field, _map, _key}), do: ["the value of a key"]
   defp words({:var, _slot}), do: ["a variable"]
   defp words({:match, pattern, _value}), do: ["pattern = value" | patterns(pattern)]
@@ -470,6 +483,13 @@ defmodule Ampule.Test.GeneratorsTest do
 
     ["a pattern for a map" | pinned] ++
       Enum.flat_map(pairs, fn {_key, pattern} -> patterns(pattern) end)
+  end
+
+  defp patterns({:pstruct, _module, pairs}) do
+    [
+      "a pattern for a struct"
+      | Enum.flat_map(pairs, fn {_field, pattern} -> patterns(pattern) end)
+    ]
   end
 
   defp patterns({:pbits, segments}) do

@@ -71,8 +71,9 @@ defmodule Ampule.Program do
   @typedoc ~S"""
   What a program uses of its dialect: the features of the language whose constructs
   are in it, the modules of the library that it calls, the commands and the effects
-  that it calls, each with the number of arguments of a call, and the names of the
-  context that it reads.
+  that it calls, each with the number of arguments of a call, the names of the
+  context that it reads, and the structs that it names, each with the fields that
+  it names of it and whether it builds or changes one.
 
   A program runs in any dialect that has all of these.
   """
@@ -81,14 +82,16 @@ defmodule Ampule.Program do
           library: [String.t()],
           commands: [{String.t(), non_neg_integer}],
           effects: [{String.t(), non_neg_integer}],
-          context: [String.t()]
+          context: [String.t()],
+          structs: [{String.t(), [String.t()], boolean}]
         }
 
   @typedoc ~S"""
   Something that a stored program uses and the dialect does not have: a feature of
   the language, a module of the library, a command or an effect with the number of
-  arguments of a call, a name of the context, or, in a dialect whose scripts cannot
-  make up atoms, an atom.
+  arguments of a call, a name of the context, a struct, a field of a struct that a
+  script can read, the leave to build a struct, or, in a dialect whose scripts
+  cannot make up atoms, an atom.
   """
   @type missing ::
           {:feature, Dialect.feature()}
@@ -96,6 +99,9 @@ defmodule Ampule.Program do
           | {:command, String.t(), non_neg_integer}
           | {:effect, String.t(), non_neg_integer}
           | {:context, String.t()}
+          | {:struct, String.t()}
+          | {:field, String.t(), String.t()}
+          | {:build, String.t()}
           | {:atom, String.t()}
 
   @typedoc ~S"""
@@ -150,7 +156,7 @@ defmodule Ampule.Program do
     # same program in every dialect that has what it uses. What runs has each
     # name in its form for this dialect.
     linked =
-      Compiler.link(code, Dialect.names(dialect), Dialect.calls(dialect), Dialect.asks(dialect))
+      Compiler.link(code, Dialect.shared(dialect), Dialect.calls(dialect), Dialect.asks(dialect))
 
     %__MODULE__{
       hash: hash(code),
@@ -201,9 +207,64 @@ defmodule Ampule.Program do
       library: modules(nodes, script_functions, names),
       commands: called(all, :command),
       effects: called(all, :effect),
-      context: Enum.sort(Enum.uniq(for({:context, name} <- all, do: name) ++ in_guards))
+      context: Enum.sort(Enum.uniq(for({:context, name} <- all, do: name) ++ in_guards)),
+      structs: structs(nodes, patterns, for({_patterns, guard, _body} <- clauses, do: guard))
     }
   end
+
+  # The structs that the code names, each with the fields that it names of it
+  # and whether it builds or changes one. A field that is read with value.name
+  # is not among them: what the value is shows only when the script runs.
+  defp structs(nodes, patterns, guards) do
+    built =
+      for {kind, _ids, {name, fields}} <- nodes,
+          kind in [:struct, :restruct],
+          do: {name, fields, true}
+
+    tested = for {:op1, {:is_struct, name}, _operand} <- nodes, do: {name, [], false}
+
+    (built ++ tested ++ Enum.flat_map(patterns, &matched/1) ++ Enum.flat_map(guards, &guarded/1))
+    |> Enum.group_by(&elem(&1, 0))
+    |> Enum.map(fn {name, uses} ->
+      fields = uses |> Enum.flat_map(&elem(&1, 1)) |> Enum.uniq() |> Enum.sort()
+      {name, fields, Enum.any?(uses, &elem(&1, 2))}
+    end)
+    |> Enum.sort()
+  end
+
+  # The structs that a pattern names.
+  defp matched({:pstruct, name, pairs}) do
+    [
+      {name, Enum.map(pairs, &elem(&1, 0)), false}
+      | Enum.flat_map(pairs, fn {_field, pattern} -> matched(pattern) end)
+    ]
+  end
+
+  defp matched({:ptuple, _size, patterns}), do: Enum.flat_map(patterns, &matched/1)
+  defp matched({:plist, patterns, nil}), do: Enum.flat_map(patterns, &matched/1)
+  defp matched({:plist, patterns, tail}), do: Enum.flat_map([tail | patterns], &matched/1)
+
+  defp matched({:pmap, pairs}),
+    do: Enum.flat_map(pairs, fn {_key, pattern} -> matched(pattern) end)
+
+  defp matched({:pprefix, _text, rest}), do: matched(rest)
+  defp matched({:pboth, one, other}), do: matched(one) ++ matched(other)
+  defp matched(_other), do: []
+
+  # The structs that a guard names.
+  defp guarded({:op1, {:is_struct, name}, operand}), do: [{name, [], false} | guarded(operand)]
+  defp guarded({:op1, _operator, operand}), do: guarded(operand)
+  defp guarded({:field, operand, _name}), do: guarded(operand)
+
+  defp guarded({kind, parts}) when kind in [:tuple, :list, :range] and is_list(parts),
+    do: Enum.flat_map(parts, &guarded/1)
+
+  defp guarded({:op2, _operator, left, right}), do: guarded(left) ++ guarded(right)
+
+  defp guarded({kind, left, right}) when kind in [:and, :or, :when],
+    do: guarded(left) ++ guarded(right)
+
+  defp guarded(_other), do: []
 
   # The modules of the library that the code of the script calls. The functions
   # without a module are not in a module that a dialect could leave out.
@@ -248,6 +309,7 @@ defmodule Ampule.Program do
   defp bits?({:ptuple, _size, patterns}), do: Enum.any?(patterns, &bits?/1)
   defp bits?({:plist, patterns, tail}), do: Enum.any?(patterns, &bits?/1) or bits?(tail)
   defp bits?({:pmap, pairs}), do: Enum.any?(pairs, fn {_key, pattern} -> bits?(pattern) end)
+  defp bits?({:pstruct, _name, pairs}), do: bits?({:pmap, pairs})
   defp bits?({:pprefix, _text, rest}), do: bits?(rest)
   defp bits?({:pboth, one, other}), do: bits?(one) or bits?(other)
   defp bits?(_other), do: false
@@ -310,8 +372,8 @@ defmodule Ampule.Program do
   `load/3` does not raise and makes no atom. The code is checked in full before it is
   used: it is code that the compiler could have made, and it is the code that its hash
   was made of. Then what it uses is looked up in the dialect: the features of the
-  language, the commands and the effects, the names of the context, and its atoms in a
-  dialect whose scripts cannot make up atoms.
+  language, the commands and the effects, the names of the context, the structs with
+  their fields, and its atoms in a dialect whose scripts cannot make up atoms.
 
   ## Options
 
@@ -410,9 +472,30 @@ defmodule Ampule.Program do
           do: {:effect, name, arity}
         ) ++
         for(name <- needs.context, not is_map_key(context, name), do: {:context, name}) ++
+        without(needs.structs, dialect) ++
         undeclared(code, dialect)
 
     if missing == [], do: :ok, else: {:error, {:missing, missing}}
+  end
+
+  # What the code names of structs that the dialect does not have: a struct, a
+  # field that a script can read, or the leave to build one.
+  defp without(structs, dialect) do
+    exposed = Map.new(dialect.structs, &{&1.name, &1})
+
+    Enum.flat_map(structs, fn {name, fields, builds?} ->
+      case exposed do
+        %{^name => entry} -> lacking(entry, name, fields, builds?)
+        _none -> [{:struct, name}]
+      end
+    end)
+  end
+
+  defp lacking(%{readable: readable, build: build}, name, fields, builds?) do
+    readable = Enum.map(readable, &Atom.to_string/1)
+
+    for(field <- fields, field not in readable, do: {:field, name, field}) ++
+      if(builds? and not build, do: [{:build, name}], else: [])
   end
 
   # The atoms of the code that a dialect with declared atoms does not have.

@@ -47,9 +47,10 @@ This plan builds the library described in [design.md](design.md), in milestones 
    - Builds: the functions of design 5.10. Those that take a function are written in the script language; the others are priced and size-checked.
    - Done when: each agrees with the Elixir function of the same name on random ordinary values, and no call exceeds its time limit.
    - Open: the choices made while building it are choices 58 to 72 at the end of design section 13 and have not been reviewed. The ones to look at first: one call of the library does the work of one step at most and makes 65,536 elements at most (60), so a map of more than about 35,000 entries cannot be listed in one call; the library puts in order what `<` puts in order (62), so `Enum.sort_by/2` with a key that is `true` or `false` is a script error; a map hands out atoms in the order of their names (61). One call can need 28 MB of memory for a moment, so a process of a run should have 64 MB (72), which the runner of milestone 12 has to count in. `Regex` comes with milestone 11.
-8. **Structs**
+8. **Structs** (done)
    - Builds: `expose`, with reading, matching, building, the host's check, handles, and `upgrade:` for stored structs.
    - Done when: the fuzz test for atoms and structs passes: the host is never handed a broken value.
+   - Open: the choices made while building it are choices 73 to 84 at the end of design section 13 and have not been reviewed. The ones to look at first: inside a struct that the host hands over, an atom that the vocabulary does not have is now refused (choice 76); the door names the struct that it refuses, so its reason `:struct` became `{:struct, name}` (choice 77); a script names a struct by the full name of its module, and a shorter name with `as:` is left for later (choice 74). The structs of the tests are modules without a prefix, `SIP.URI`, `PBX.Call`, `Parcel` and `Ticket`, in `test/support`.
 9. **Events and entries**
    - Builds: `defevent`, handlers that take over, `signal`, `entry` blocks.
    - Done when: the dialplan of design section 4 runs as a test.

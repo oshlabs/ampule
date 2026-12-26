@@ -16,9 +16,10 @@ defmodule Ampule.Type do
   #     [name: type, ...]      options: only these keys, each at most once
   #     {type, type}           a tuple
   #     map, %{name: type}     any map, or a map that has at least these keys
+  #     Module.t()             a struct that the dialect exposes
   #     a | b                  a value that either type accepts
   #
-  # parse/1 takes the quoted form of what was written and gives the type as plain
+  # parse/2 takes the quoted form of what was written and gives the type as plain
   # data. The rest of this module works on that data: check/2 says whether a
   # value of a script is of a type, format/1 writes a type as it was written,
   # words/1 says it in words for a message, atoms/1 lists the atoms written in
@@ -29,7 +30,7 @@ defmodule Ampule.Type do
   # atom of Elixir and a script atom, and a name that is written in a type is
   # compared as the Elixir atom, which it is in every dialect that has the type.
 
-  import Ampule.Walk, only: [is_plain_map: 1]
+  import Ampule.Walk, only: [is_exposed: 1, is_plain_map: 1]
 
   alias Ampule.Symbol
 
@@ -47,6 +48,7 @@ defmodule Ampule.Type do
           | {:tuple, [t]}
           | :map
           | {:map, [{atom, t}, ...]}
+          | {:struct, module}
           | {:union, [t, ...]}
 
   @named %{
@@ -79,23 +81,36 @@ defmodule Ampule.Type do
 
   @the_types "any, integer, a range such as 0..100, float, boolean, atom, text, text(max: n), " <>
                "nil, an atom such as :ok, [type], [name: type], {type, type}, map, " <>
-               "%{name: type}, and type | type"
+               "%{name: type}, Module.t() for a struct, and type | type"
 
   # ------------------------------------------------------------ from what is written
 
   @doc ~S"""
   The type that a quoted piece of a signature stands for, or what is wrong with
   it, in words.
+
+  The name of a module in it, as in `SIP.URI.t()`, is read where the signature
+  stands: `env` says what its aliases mean.
   """
-  @spec parse(Macro.t()) :: {:ok, t} | {:error, String.t()}
-  def parse(quoted) do
-    {:ok, type(quoted)}
+  @spec parse(Macro.t(), Macro.Env.t() | nil) :: {:ok, t} | {:error, String.t()}
+  def parse(quoted, env \\ nil) do
+    {:ok, quoted |> modules(env) |> type()}
   catch
     {:not_a_type, message} -> {:error, message}
   end
 
   @spec no(String.t()) :: no_return
   defp no(message), do: throw({:not_a_type, message})
+
+  # Every name of a module as the module that it is.
+  defp modules(quoted, nil), do: quoted
+
+  defp modules(quoted, env) do
+    Macro.prewalk(quoted, fn
+      {:__aliases__, _meta, _parts} = name -> Macro.expand(name, env)
+      other -> other
+    end)
+  end
 
   defp type({:text, _meta, args}) when is_atom(args) or args == [], do: {:text, nil}
   defp type({:text, _meta, [[max: max]]}) when is_integer(max) and max > 0, do: {:text, max}
@@ -138,10 +153,16 @@ defmodule Ampule.Type do
 
   defp type({{:., _, [{:__aliases__, _, parts}, :t]}, _meta, []}) when is_list(parts) do
     no(
-      "#{Enum.map_join(parts, ".", &to_string/1)}.t() is a struct, and a dialect cannot share " <>
-        "structs with its scripts yet"
+      "#{Enum.map_join(parts, ".", &to_string/1)}.t() is the type of a struct, " <>
+        "and stands in a signature of a dialect module"
     )
   end
+
+  defp type({{:., _, [String, :t]}, _meta, []}), do: no("String.t() is written as text")
+
+  defp type({{:., _, [module, :t]}, _meta, []})
+       when is_atom(module) and module not in [nil, true, false],
+       do: {:struct, module}
 
   defp type({name, _meta, args}) when is_atom(name) and (is_atom(args) or is_list(args)) do
     case @other_names do
@@ -211,6 +232,7 @@ defmodule Ampule.Type do
   def valid?({:list, type}), do: valid?(type)
   def valid?({:tuple, types}), do: is_list(types) and Enum.all?(types, &valid?/1)
   def valid?({:union, types}), do: is_list(types) and types != [] and Enum.all?(types, &valid?/1)
+  def valid?({:struct, module}), do: is_atom(module) and module not in [nil, true, false]
 
   def valid?({kind, pairs}) when kind in [:options, :map] do
     is_list(pairs) and pairs != [] and
@@ -251,6 +273,12 @@ defmodule Ampule.Type do
 
   def check(:map, value), do: is_plain_map(value)
   def check({:map, fields}, value), do: is_plain_map(value) and fields?(fields, value)
+
+  # What a script holds as a struct has the shape of that struct: the door and
+  # the struct syntax make no other.
+  def check({:struct, module}, value),
+    do: is_exposed(value) and :erlang.map_get(:__struct__, value) == module
+
   def check({:union, types}, value), do: Enum.any?(types, &check(&1, value))
   def check(_type, _value), do: false
 
@@ -305,6 +333,7 @@ defmodule Ampule.Type do
   def format({:options, pairs}), do: "[#{pairs(pairs)}]"
   def format({:tuple, types}), do: "{#{Enum.map_join(types, ", ", &format/1)}}"
   def format({:map, fields}), do: "%{#{pairs(fields)}}"
+  def format({:struct, module}), do: inspect(module) <> ".t()"
   def format({:union, types}), do: Enum.map_join(types, " | ", &format/1)
 
   defp pairs(pairs),
@@ -333,6 +362,7 @@ defmodule Ampule.Type do
   def words({:text, nil}), do: "a text"
   def words({:text, max}), do: "a text of at most #{max} bytes"
   def words(:map), do: "a map"
+  def words({:struct, module}), do: "a struct " <> inspect(module)
 
   def words({:union, types} = union) do
     if Enum.all?(types, &simple?/1) do
@@ -363,6 +393,14 @@ defmodule Ampule.Type do
     do: Enum.flat_map(pairs, fn {name, type} -> [name | atoms(type)] end)
 
   def atoms(_type), do: []
+
+  @doc ~S"""
+  The structs that are written in a type. A dialect that has the type exposes
+  them.
+  """
+  @spec structs(t) :: [module]
+  def structs({:struct, module}), do: [module]
+  def structs(type), do: Enum.flat_map(inner(type), &structs/1)
 
   @doc ~S"""
   Whether the type shows a whole number without a range.
@@ -407,6 +445,7 @@ defmodule Ampule.Type do
   def spec({:list, type}, from), do: [spec(type, from)]
   def spec({:tuple, types}, from), do: {:{}, [], Enum.map(types, &spec(&1, from))}
   def spec(:map, _from), do: quote(do: map())
+  def spec({:struct, module}, _from), do: quote(do: unquote(module).t())
   def spec({:union, types}, from), do: either(Enum.map(types, &spec(&1, from)))
 
   def spec({:options, pairs}, from),

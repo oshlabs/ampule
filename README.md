@@ -18,8 +18,9 @@ it. An application declares the commands, the effects and the context of its own
 script that calls an effect hands the host a request and waits, and a run that waits can be
 stored as a small binary and finished later, in another VM. A script has a library under the
 names of Elixir: `String`, `Integer`, `Float`, `List`, `Tuple`, `Map`, `Keyword` and `Enum`, each
-function priced by the size of its work. Structs, events and script modules come with the next
-milestones.
+function priced by the size of its work. A dialect can share structs of the application with its
+scripts: a script reads, matches, builds and changes them, and the application is handed real
+structs that its own rule has checked. Events and script modules come with the next milestones.
 
 ```elixir
 defmodule MyApp.Dialplan do
@@ -96,6 +97,74 @@ end
 A snapshot comes back from wherever the host kept it, so `Ampule.load/3` checks all of it and
 refuses what is damaged or changed, with a reason and without raising.
 
+A dialect can share structs of the application with its scripts. The fields, their defaults and
+the keys that must be given are read from the `defstruct`, so nothing is written twice.
+
+```elixir
+defmodule MyApp.URI do
+  @enforce_keys [:host]
+  defstruct user: nil, host: nil, port: 5060
+
+  def validate(%__MODULE__{user: user, host: host, port: port}) do
+    cond do
+      not (is_nil(user) or is_binary(user)) -> {:error, "user is a text or nil"}
+      not is_binary(host) -> {:error, "host is a text"}
+      port not in 1..65_535 -> {:error, "port is from 1 to 65535"}
+      true -> :ok
+    end
+  end
+
+  def to_string(uri), do: "sip:#{uri.user}@#{uri.host}:#{uri.port}"
+end
+
+defmodule MyApp.Call do
+  defstruct [:id]
+end
+
+defmodule MyApp.Phones do
+  use Ampule.Dialect
+
+  @doc "The address of a phone."
+  expose MyApp.URI, build: true, check: &MyApp.URI.validate/1, text: &MyApp.URI.to_string/1
+
+  @doc "A call. A script holds it, and can neither look into it nor make one."
+  expose MyApp.Call, fields: []
+
+  context call: MyApp.Call.t(), caller: MyApp.URI.t()
+
+  @doc "Rings a phone, and says how that ended."
+  defeffect ring(call :: MyApp.Call.t(), phone :: MyApp.URI.t()) :: :answered | :busy
+end
+
+source = ~S"""
+desk = %MyApp.URI{user: "desk", host: @caller.host}
+
+case ring(@call, desk) do
+  :answered -> "answered at #{desk}"
+  :busy -> ring(@call, %{desk | user: "voicemail"})
+end
+"""
+
+{:ok, program} = Ampule.compile(source, MyApp.Phones)
+context = %{call: %MyApp.Call{id: 7}, caller: %MyApp.URI{user: "alice", host: "example.com"}}
+
+# The host is handed its own structs, and the URI has passed MyApp.URI.validate/1.
+{:waiting, request, run} = Ampule.run(program, context: context)
+[%MyApp.Call{id: 7}, %MyApp.URI{user: "desk", host: "example.com", port: 5060}] = request.args
+
+{:done, "answered at sip:desk@example.com:5060", _run} = Ampule.resume(run, :answered)
+```
+
+In a script a struct is not a map, and the rule of the application is asked about every struct
+that a script makes. So the code of the application can use what it is handed as it is:
+
+| A script writes | and gets |
+|---|---|
+| `%{@caller \| port: "5060"}` | `this is not a valid MyApp.URI: port is from 1 to 65535` |
+| `Map.put(@caller, :port, 0)` | `Map.put needs a map as its first argument, but this is %MyApp.URI{...}` |
+| `@call.id` | `a script cannot look into a MyApp.Call` |
+| `%MyApp.Call{id: 1}` | `a script cannot build or change a MyApp.Call in this dialect`, when it is compiled |
+
 ## Development
 
 Ampule is developed on Elixir 1.20 and Erlang/OTP 29.
@@ -125,7 +194,7 @@ starts only by hand. The comment at its top says how to make it run for every pu
 | `lib/` | The library. |
 | `test/` | Unit tests, doctests and property tests, laid out like `lib/`. |
 | `test/fuzz/` | Fuzz tests. Each is a property that runs once for each seed and is tagged `:fuzz`. |
-| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. |
+| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. `Ampule.Test.Dialplan` is a dialect with structs, `Ampule.Test.StructGenerators` makes scripts and terms of a host for it, and `Ampule.Test.Intact` says whether what a script handed to the host is something the host could have made. |
 | `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
 | `docs/` | The design and the plan. |
 

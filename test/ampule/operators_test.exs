@@ -401,7 +401,7 @@ defmodule Ampule.OperatorsTest do
     end
 
     test "the tests that Elixir has for what a script does not have are not there" do
-      for name <- ~w(is_pid is_reference is_port is_bitstring is_exception is_struct) do
+      for name <- ~w(is_pid is_reference is_port is_bitstring is_exception) do
         assert diagnostic!("#{name}(1)").message == "undefined function #{name}/1", name
       end
     end
@@ -414,7 +414,9 @@ defmodule Ampule.OperatorsTest do
       assert {"is_function", 2} in functions
       assert {"elem", 2} in functions
       assert functions == Enum.sort(functions)
-      assert length(functions) == 23
+      assert {"is_struct", 1} in functions
+      assert {"is_struct", 2} in functions
+      assert length(functions) == 25
     end
 
     test "have names that a function of a script and a command cannot take" do

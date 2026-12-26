@@ -180,7 +180,8 @@ defmodule Ampule.ContextTest do
             {[make_ref()], "it holds a reference"},
             {[&is_atom/1], "it holds a function"},
             {[1 | 2], "it holds a list that does not end in a list"},
-            {[Date.new!(2026, 12, 26)], "it holds a struct"},
+            {[Date.new!(2026, 12, 26)],
+             "it holds a struct Date, which the dialect does not expose"},
             {Enum.map(1..60_000, fn _ -> :gold end), "it is larger than the limits allow"}
           ] do
         assert {:error, error, _run} = start(%{@context | tags: value})

@@ -34,8 +34,8 @@ defmodule Ampule.Test.DoorCheckerTest do
           {%Symbol{name: String.duplicate("é", 256)}, [:invalid_symbol]},
           {Map.put(%Symbol{name: "a"}, :more, 1), [:invalid_symbol]},
           {%{__struct__: Symbol}, [:invalid_symbol]},
-          {~D[2026-12-26], [:struct]},
-          {%{__struct__: 1}, [:struct]},
+          {~D[2026-12-26], [{:struct, "Date"}]},
+          {%{__struct__: 1}, [{:struct, nil}]},
           {1..65_536, [:invalid_range]},
           {%Range{first: 1, last: 2, step: 0}, [:invalid_range]},
           {%Range{first: 1.0, last: 2, step: 1}, [:invalid_range]},
@@ -85,5 +85,80 @@ defmodule Ampule.Test.DoorCheckerTest do
     assert DoorChecker.check([long], %{}, Limits.new(value_parts: 4)) == {:refused, [:too_large]}
     assert {:ok, _value, 5} = DoorChecker.check([long], %{}, Limits.new(value_parts: 5))
     assert {:ok, [^long], 3} = DoorChecker.check([long], names, Limits.new(value_parts: 3))
+  end
+
+  describe "with the structs of a dialect" do
+    defp structs do
+      %{
+        SIP.URI => &SIP.URI.validate/1,
+        SIP.Params => &SIP.Params.validate/1,
+        PBX.Account => nil,
+        PBX.Note => &PBX.Note.validate/1
+      }
+    end
+
+    defp names do
+      for atom <- [nil, :sip, :sips, :udp, :tcp, :paid],
+          into: %{},
+          do: {Atom.to_string(atom), atom}
+    end
+
+    test "lets a struct in as the map that it is" do
+      uri = %SIP.URI{host: "example.com"}
+
+      # 3 for the struct, a part for each of its 5 fields, 3 values of one part,
+      # a text of 11 bytes, which is 2, and the parameters, which are 3 + 3 + 3.
+      assert DoorChecker.check(uri, names(), Limits.new(), structs()) == {:ok, uri, 22}
+      assert {:refused, [:too_large]} = DoorChecker.check(uri, names(), limits(21), structs())
+      assert {:ok, ^uri, 22} = DoorChecker.check(uri, names(), limits(22), structs())
+    end
+
+    test "gives a name of the vocabulary in its one form" do
+      uri = %SIP.URI{host: "example.com", scheme: %Symbol{name: "sips"}}
+
+      assert {:ok, %SIP.URI{scheme: :sips}, 22} =
+               DoorChecker.check(uri, names(), Limits.new(), structs())
+    end
+
+    test "names every reason that a struct has" do
+      uri = %SIP.URI{host: "example.com"}
+      account = %PBX.Account{name: "alice", plan: :paid, password: "x"}
+
+      for {term, reasons} <- [
+            {%{uri | port: 0}, [{:invalid_struct, "SIP.URI"}]},
+            {%{uri | params: %SIP.Params{ttl: 0}}, [{:invalid_struct, "SIP.Params"}]},
+            {Map.delete(uri, :port), [{:invalid_struct, "SIP.URI"}]},
+            {Map.put(uri, :extra, 1), [{:invalid_struct, "SIP.URI"}]},
+            {Map.put(uri, :extra, self()), [:process_identifier, {:invalid_struct, "SIP.URI"}]},
+            {%{account | plan: :platinum}, [{:unknown_atom, "PBX.Account", ":platinum"}]},
+            {%{account | name: %{free: [:"two words"]}},
+             [
+               {:unknown_atom, "PBX.Account", ":\"two words\""},
+               {:unknown_atom, "PBX.Account", ":free"}
+             ]},
+            {%PBX.Note{tags: [%{uri | user: :somebody}]},
+             [{:unknown_atom, "SIP.URI", ":somebody"}]},
+            {%PBX.Note{text: "raise"}, [{:check_failed, "PBX.Note"}]},
+            {%PBX.Note{text: "throw"}, [{:check_failed, "PBX.Note"}]},
+            {%PBX.Note{text: "exit"}, [{:check_failed, "PBX.Note"}]},
+            {%PBX.Note{text: "other"}, [{:check_failed, "PBX.Note"}]},
+            {%PBX.Note{text: "long"}, [{:invalid_struct, "PBX.Note"}]},
+            {%PBX.Note{tags: [~D[2026-12-26]]}, [{:struct, "Date"}]},
+            {%PBX.Call{id: 7, secret: "x"}, [{:struct, "PBX.Call"}]},
+            {[%{uri | port: 0}, %PBX.Note{tags: [make_ref()]}],
+             [:reference, {:invalid_struct, "SIP.URI"}]}
+          ] do
+        assert DoorChecker.check(term, names(), Limits.new(), structs()) == {:refused, reasons}
+      end
+    end
+
+    test "lets an atom outside of the vocabulary be a script atom where no struct is around it" do
+      account = %PBX.Account{name: "alice", plan: :paid, password: "x"}
+
+      assert {:ok, [%Symbol{name: "platinum"}, ^account], _parts} =
+               DoorChecker.check([:platinum, account], names(), Limits.new(), structs())
+    end
+
+    defp limits(parts), do: Limits.new(value_parts: parts)
   end
 end

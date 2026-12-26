@@ -14,7 +14,8 @@ defmodule Ampule.Test.Mutate do
     in the term and nothing else.
   - `{:drop, at}` takes the last element from a tuple or a list, and `{:twice, at}`
     gives it its first element twice. Here the number counts the tuples and lists
-    that have an element.
+    that have an element. A list that does not end in a list is one part and has no
+    elements, so it is neither.
 
   ## Examples
 
@@ -29,6 +30,9 @@ defmodule Ampule.Test.Mutate do
 
       iex> Ampule.Test.Mutate.change({:a, [1, 2]}, [{:twice, 1}])
       {:a, [1, 1, 2]}
+
+      iex> Ampule.Test.Mutate.change({[1 | 2], [3]}, [{:drop, 1}])
+      {[1 | 2], []}
 
   """
 
@@ -139,7 +143,7 @@ defmodule Ampule.Test.Mutate do
   defp any?(_part), do: true
 
   defp filled?(part) when is_tuple(part), do: tuple_size(part) > 0
-  defp filled?([_first | _rest]), do: true
+  defp filled?([_first | _rest] = part), do: proper?(part)
   defp filled?(_part), do: false
 
   @doc """

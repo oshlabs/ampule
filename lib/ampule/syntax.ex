@@ -30,6 +30,9 @@ defmodule Ampule.Syntax do
   - `{:tuple, position, elements}`
   - `{:map, position, pairs}` and `{:map_update, position, map, pairs}`:
     `%{key => value}` and `%{map | key => value}`. A pair is `{key, value}`.
+  - `{:struct, position, names, pairs}` and
+    `{:struct_update, position, names, struct, pairs}`: `%Name{field: value}` and
+    `%Name{struct | field: value}`. The names are the parts of the name of the struct.
   - `{:pin, position, form}`: `^name`
   - `{:variable, position, name}`
   - `{:context, position, name}`: `@name`
@@ -493,7 +496,32 @@ defmodule Ampule.Syntax do
       else: {:invalid, at, "a map is written as %{key => value}"}
   end
 
-  defp form({:%, meta, _}, at), do: {:other, position(meta, at), :struct}
+  # %Name{struct | field: value}
+  defp form(
+         {:%, meta, [{:__aliases__, _, _} = module, {:%{}, _, [{:|, _, [struct, pairs]}]}]},
+         at
+       )
+       when is_list(pairs) do
+    at = position(meta, at)
+
+    if Enum.all?(pairs, &match?({_key, _value}, &1)),
+      do: {:struct_update, at, module_names(module), form(struct, at), pairs(pairs, at)},
+      else: {:invalid, at, "a struct is changed with %Name{struct | field: value}"}
+  end
+
+  # %Name{field: value}
+  defp form({:%, meta, [{:__aliases__, _, _} = module, {:%{}, _, pairs}]}, at)
+       when is_list(pairs) do
+    at = position(meta, at)
+
+    if Enum.all?(pairs, &match?({_key, _value}, &1)),
+      do: {:struct, at, module_names(module), pairs(pairs, at)},
+      else: {:invalid, at, "a struct is written as %Name{field: value}"}
+  end
+
+  defp form({:%, meta, _}, at) do
+    {:invalid, position(meta, at), "a struct is written with its name, as in %Name{field: value}"}
+  end
 
   defp form({:{}, meta, elements}, at) when is_list(elements) do
     at = position(meta, at)

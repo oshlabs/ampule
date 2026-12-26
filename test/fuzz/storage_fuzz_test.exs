@@ -149,6 +149,12 @@ defmodule Ampule.StorageFuzzTest do
   defp refusal_of_a_run?({:format, version}), do: is_integer(version)
   defp refusal_of_a_run?({:unknown_program, hash}), do: is_binary(hash) and byte_size(hash) == 32
   defp refusal_of_a_run?({:damaged, why}), do: words?(why)
+
+  # A struct that the host does not take as it is now. The text names the
+  # struct, and can have what a function of the host said in it.
+  defp refusal_of_a_run?({:invalid_struct, why}),
+    do: is_binary(why) and String.valid?(why) and byte_size(why) < 2_000
+
   defp refusal_of_a_run?(_other), do: false
 
   # A reason in words is a short text.
@@ -260,7 +266,10 @@ defmodule Ampule.StorageFuzzTest do
   defp missing?({kind, name, arity}) when kind in [:command, :effect],
     do: is_binary(name) and is_integer(arity)
 
-  defp missing?({kind, name}) when kind in [:context, :atom], do: is_binary(name)
+  defp missing?({kind, name}) when kind in [:context, :atom, :struct, :build],
+    do: is_binary(name)
+
+  defp missing?({:field, name, field}), do: is_binary(name) and is_binary(field)
   defp missing?(_other), do: false
 
   defp a_program(program) do

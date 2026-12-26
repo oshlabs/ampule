@@ -19,9 +19,11 @@ defmodule Ampule.DoorFuzzTest do
   alias Ampule.Door
   alias Ampule.Limits
   alias Ampule.Symbol
+  alias Ampule.Test.Dialplan
   alias Ampule.Test.DoorChecker
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
+  alias Ampule.Test.StructGenerators
 
   @moduletag :fuzz
   @moduletag timeout: :infinity
@@ -46,15 +48,71 @@ defmodule Ampule.DoorFuzzTest do
         names = Dialect.names(%Dialect{vocabulary: vocabulary})
         limits = Limits.new(limits)
 
-        assert agreement(term, names, limits) == :kept,
+        assert agreement(term, {names, names, %{}}, limits) == :kept,
                "with the vocabulary #{inspect(vocabulary)} and #{inspect(limits)}, " <>
                  "this term:\n\n#{inspect(term, limit: 200)}"
       end
     end
   end
 
-  defp agreement(term, names, limits) do
-    case {Door.admit(term, names, limits), DoorChecker.check(term, names, limits)} do
+  # A dialect with structs. The door has them in the table that it is given,
+  # and the checker is told which they are and what the host checks them with.
+  @struct_limits [
+    [],
+    [value_parts: 40],
+    [value_parts: 14, value_bytes: 16],
+    [value_parts: 9, integer_bits: 16]
+  ]
+
+  defp structs do
+    %{
+      SIP.URI => &SIP.URI.validate/1,
+      SIP.Params => &SIP.Params.validate/1,
+      PBX.Call => &PBX.Call.validate/1,
+      PBX.Account => nil,
+      PBX.Note => &PBX.Note.validate/1
+    }
+  end
+
+  for seed <- Fuzz.seeds() do
+    property "the door agrees with the checker about structs (seed #{seed})" do
+      dialect = Dialplan.__dialect__()
+      tables = {Dialect.shared(dialect), Dialect.names(dialect), structs()}
+
+      check all {term, kind} <- StructGenerators.host_term(),
+                limits <- member_of(@struct_limits),
+                initial_seed: unquote(seed),
+                max_runs: Fuzz.runs(500) do
+        limits = Limits.new(limits)
+
+        assert agreement(term, tables, limits) == :kept,
+               "with #{inspect(limits)}, this term:\n\n#{inspect(term, limit: 200)}"
+
+        # The generator says of each term whether it is sound.
+        assert as_the_generator_says(kind, Door.admit(term, elem(tables, 0), limits)) == :kept,
+               "with #{inspect(limits)}, this #{kind} term:\n\n#{inspect(term, limit: 200)}"
+      end
+    end
+  end
+
+  # A broken term is never let in. A sound term is refused for a limit alone.
+  defp as_the_generator_says(:broken, {:ok, _value, _parts}), do: "a broken term is let in"
+  defp as_the_generator_says(:broken, {:error, _reason}), do: :kept
+  defp as_the_generator_says(:sound, {:ok, _value, _parts}), do: :kept
+
+  defp as_the_generator_says(:sound, {:error, reason}) do
+    if reason in [:too_large, :whole_number_too_large],
+      do: :kept,
+      else: "a sound term is refused as #{inspect(reason, limit: 5, printable_limit: 200)}"
+  end
+
+  # What the door says about a struct that is not valid, without its words.
+  defp short({:invalid_struct, name, _what}), do: {:invalid_struct, name}
+  defp short({:check_failed, name, _host}), do: {:check_failed, name}
+  defp short(reason), do: reason
+
+  defp agreement(term, {shared, names, structs}, limits) do
+    case {Door.admit(term, shared, limits), DoorChecker.check(term, names, limits, structs)} do
       {{:ok, value, parts}, {:ok, expected, expected_parts}} ->
         Fuzz.first_broken([
           {"the value is another than the checker's", fn -> value !== expected end},
@@ -63,21 +121,21 @@ defmodule Ampule.DoorFuzzTest do
           {"the parts on the way out are others",
            fn -> Door.out(value, limits.value_parts) != {:ok, parts} end},
           {"the value does not go in again as it is",
-           fn -> Door.admit(value, names, limits) != {:ok, value, parts} end},
+           fn -> Door.admit(value, shared, limits) != {:ok, value, parts} end},
           {"an atom outside of the vocabulary is in the value",
            fn -> not atoms_in_one_form?(value, Map.values(names)) end}
         ])
 
       {{:error, reason}, {:refused, reasons}} ->
-        if reason in reasons,
+        if short(reason) in reasons,
           do: :kept,
-          else: "refused as #{inspect(reason)}, and the checker has #{inspect(reasons)}"
+          else: "refused as #{inspect(short(reason))}, and the checker has #{inspect(reasons)}"
 
       {{:ok, _value, _parts}, {:refused, reasons}} ->
         "let in, and the checker has #{inspect(reasons)}"
 
       {{:error, reason}, {:ok, _value, _parts}} ->
-        "refused as #{inspect(reason)}, and the checker lets it in"
+        "refused as #{inspect(short(reason))}, and the checker lets it in"
     end
   end
 
@@ -96,6 +154,10 @@ defmodule Ampule.DoorFuzzTest do
 
   defp atoms_in_one_form?(%Range{}, _vocabulary), do: true
 
+  # The fields of a struct of the dialect have the names that the host gave them.
+  defp atoms_in_one_form?(%{__struct__: _module} = value, vocabulary),
+    do: value |> Map.delete(:__struct__) |> Map.values() |> atoms_in_one_form?(vocabulary)
+
   defp atoms_in_one_form?(value, vocabulary) when is_map(value),
     do: value |> Map.to_list() |> atoms_in_one_form?(vocabulary)
 
@@ -111,6 +173,7 @@ defmodule Ampule.DoorFuzzTest do
           limits <- @limits do
         case Door.admit(term, names, Limits.new(limits)) do
           {:ok, _value, _parts} -> :ok
+          {:error, {:struct, _name}} -> :struct
           {:error, reason} -> reason
         end
       end

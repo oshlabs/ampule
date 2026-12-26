@@ -41,7 +41,10 @@ defmodule Ampule.Report do
   ```
   """
 
+  import Ampule.Walk, only: [is_exposed: 1]
+
   alias Ampule.Door
+  alias Ampule.Exposed
   alias Ampule.Limits
   alias Ampule.Program
   alias Ampule.Render
@@ -305,7 +308,7 @@ defmodule Ampule.Report do
   def build(%Program{file: file} = program, kind, message, hint, place) do
     debug = Program.debug(program)
 
-    {_nodes, _functions, {script_nodes, _script_functions, _names}, _vocabulary} =
+    {_nodes, _functions, {script_nodes, _script_functions, _names}, shared} =
       Program.code(program)
 
     case outside(place, script_nodes) do
@@ -322,7 +325,7 @@ defmodule Ampule.Report do
           at: place(id, debug, file),
           stack: calls,
           more_calls: more,
-          variables: variables(id, env, debug)
+          variables: variables(id, env, debug, shared)
         }
     end
   end
@@ -385,7 +388,7 @@ defmodule Ampule.Report do
     [%{call | times: 1 + length(same)} | fold(rest)]
   end
 
-  defp variables(id, env, debug) when is_map(env) do
+  defp variables(id, env, debug, shared) when is_map(env) do
     space = elem(debug.spaces, elem(debug.owners, id))
 
     debug.slots
@@ -399,7 +402,7 @@ defmodule Ampule.Report do
     |> Enum.sort_by(fn {_name, slot} -> slot end)
     |> Enum.take(@max_variables)
     |> Enum.map(fn {name, slot} ->
-      {String.slice(name, 0, 40), Render.text(Map.fetch!(env, slot), 70)}
+      {String.slice(name, 0, 40), Render.text(Map.fetch!(env, slot), 70, shared)}
     end)
   end
 
@@ -408,51 +411,57 @@ defmodule Ampule.Report do
   @doc false
   # What went wrong, as a sentence about the script. The values are those the
   # interpreter gave with the reason, and they become text of limited length.
-  @spec words(atom, [term], Limits.t()) :: String.t()
-  def words(reason, values, %Limits{} = limits), do: sentence(reason, values, limits)
+  @spec words(atom, [term], Limits.t(), Exposed.shared()) :: String.t()
+  def words(reason, values, %Limits{} = limits, shared \\ %{}) when is_map(shared),
+    do: sentence(reason, values, limits, shared)
 
-  defp sentence(:not_numbers, [a, b], _limits),
-    do: "arithmetic needs numbers, but this is #{show(a)} and #{show(b)}"
+  defp sentence(:not_numbers, [a, b], _limits, shared),
+    do: "arithmetic needs numbers, but this is #{show(a, shared)} and #{show(b, shared)}"
 
-  defp sentence(:not_a_number, [operator, a], _limits) when is_atom(operator),
-    do: "#{operator} needs a number, but this is #{show(a)}"
+  defp sentence(:not_a_number, [operator, a], _limits, shared) when is_atom(operator),
+    do: "#{operator} needs a number, but this is #{show(a, shared)}"
 
-  defp sentence(:not_whole_numbers, [a, b], _limits),
-    do: "div and rem need whole numbers, but this is #{show(a)} and #{show(b)}"
+  defp sentence(:not_whole_numbers, [a, b], _limits, shared),
+    do: "div and rem need whole numbers, but this is #{show(a, shared)} and #{show(b, shared)}"
 
-  defp sentence(:division_by_zero, [a], _limits), do: "#{show(a)} cannot be divided by zero"
+  defp sentence(:division_by_zero, [a], _limits, shared),
+    do: "#{show(a, shared)} cannot be divided by zero"
 
-  defp sentence(:number_too_large, [], limits),
+  defp sentence(:number_too_large, [], limits, _shared),
     do: "the result is a whole number of more than #{limits.integer_bits} bits"
 
-  defp sentence(:float_overflow, [], _limits), do: "the result is too large for a float"
+  defp sentence(:float_overflow, [], _limits, _shared), do: "the result is too large for a float"
 
-  defp sentence(:not_text, [a, b], _limits),
-    do: "<> joins two pieces of text, but this is #{show(a)} and #{show(b)}"
+  defp sentence(:not_text, [a, b], _limits, shared),
+    do: "<> joins two pieces of text, but this is #{show(a, shared)} and #{show(b, shared)}"
 
-  defp sentence(:not_for_text, [a], _limits),
-    do: "#{show(a)} cannot be put into a text with \#{}"
+  defp sentence(:not_for_text, [a], _limits, shared),
+    do: "#{show(a, shared)} cannot be put into a text with \#{}"
 
-  defp sentence(:not_ordered, [a, b], _limits) do
+  defp sentence(:not_ordered, [a, b], _limits, shared) do
     "only two numbers or two pieces of text can be ordered, " <>
-      "but this is #{show(a)} and #{show(b)}"
+      "but this is #{show(a, shared)} and #{show(b, shared)}"
   end
 
-  defp sentence(:not_boolean, [:not, a], _limits),
-    do: "not needs true or false, but this is #{show(a)}"
+  defp sentence(:not_boolean, [:not, a], _limits, shared),
+    do: "not needs true or false, but this is #{show(a, shared)}"
 
-  defp sentence(:not_boolean, [word, a], _limits) when word in [:and, :or],
-    do: "#{word} needs true or false on its left, but this is #{show(a)}"
+  defp sentence(:not_boolean, [word, a], _limits, shared) when word in [:and, :or],
+    do: "#{word} needs true or false on its left, but this is #{show(a, shared)}"
 
-  defp sentence(:no_match, [a], _limits), do: "the pattern on the left does not match #{show(a)}"
-  defp sentence(:no_clause, [a], _limits), do: "no clause of this case matches #{show(a)}"
+  defp sentence(:no_match, [a], _limits, shared),
+    do: "the pattern on the left does not match #{show(a, shared)}"
+
+  defp sentence(:no_clause, [a], _limits, shared),
+    do: "no clause of this case matches #{show(a, shared)}"
 
   # The first value is the name of the function, or nil for a function value.
   # The more arguments there are, the less of each is shown.
-  defp sentence(:no_function_clause, [name | arguments], _limits) when is_list(arguments) do
+  defp sentence(:no_function_clause, [name | arguments], _limits, shared)
+       when is_list(arguments) do
     function = if is_binary(name), do: name, else: "the function"
     width = arguments |> length() |> max(1) |> then(&div(180, &1)) |> max(20) |> min(60)
-    shown = arguments |> Enum.take(@max_arguments) |> Enum.map(&Render.text(&1, width))
+    shown = arguments |> Enum.take(@max_arguments) |> Enum.map(&Render.text(&1, width, shared))
 
     case shown do
       [] ->
@@ -474,15 +483,15 @@ defmodule Ampule.Report do
     end
   end
 
-  defp sentence(:no_cond_clause, [], _limits),
+  defp sentence(:no_cond_clause, [], _limits, _shared),
     do: "none of the conditions of this cond is true"
 
-  defp sentence(:no_with_clause, [a], _limits),
-    do: "no clause of the else of this with matches #{show(a)}"
+  defp sentence(:no_with_clause, [a], _limits, shared),
+    do: "no clause of the else of this with matches #{show(a, shared)}"
 
   # raise "text": the text is the message, as one line of limited length. A
   # script could otherwise write lines of its own into the log of the host.
-  defp sentence(:raised, [text], _limits) when is_binary(text) do
+  defp sentence(:raised, [text], _limits, _shared) when is_binary(text) do
     cut? = byte_size(text) > @raised_bytes
     start = binary_part(text, 0, min(byte_size(text), @raised_bytes))
     shown = start |> whole_characters(cut?) |> String.replace_invalid() |> one_line()
@@ -494,140 +503,177 @@ defmodule Ampule.Report do
     end
   end
 
-  defp sentence(:not_whole_bytes, [bits], _limits) when is_integer(bits),
+  defp sentence(:not_whole_bytes, [bits], _limits, _shared) when is_integer(bits),
     do: "this would be #{bits} bits, and a text is made of whole bytes"
 
-  defp sentence(:range_without_step, [first, last], _limits)
+  defp sentence(:range_without_step, [first, last], _limits, shared)
        when is_integer(first) and is_integer(last) do
-    "#{show(first)}..#{show(last)} would count down, and a range that counts down " <>
-      "is written with its step, as in #{show(first)}..#{show(last)}//-1"
+    "#{show(first, shared)}..#{show(last, shared)} would count down, and a range that counts down " <>
+      "is written with its step, as in #{show(first, shared)}..#{show(last, shared)}//-1"
   end
 
   # A function or an operator of the language that was given a value it cannot
   # work on.
-  defp sentence(:bad_argument, [name, needs, value], _limits)
+  defp sentence(:bad_argument, [name, needs, value], _limits, shared)
        when (is_atom(name) or is_binary(name)) and is_binary(needs),
-       do: "#{name} needs #{needs}, but this is #{show(value)}"
+       do: "#{name} needs #{needs}, but this is #{show(value, shared)}"
 
   # A function of the library that is one step, and was given more than one
   # step may do.
-  defp sentence(:too_much_work, [name, cost, most], _limits)
+  defp sentence(:too_much_work, [name, cost, most], _limits, _shared)
        when is_binary(name) and is_integer(cost) and is_integer(most) do
     "#{name} is given more than it can work on in one call: " <>
       "that would be the work of #{cost} steps, and one call can do the work of #{most}"
   end
 
-  defp sentence(:not_a_function, [a], _limits),
-    do: "#{show(a)} is not a function, so it cannot be called"
+  defp sentence(:not_a_function, [a], _limits, shared),
+    do: "#{show(a, shared)} is not a function, so it cannot be called"
 
-  defp sentence(:wrong_arity, [a, 1], _limits), do: "#{show(a)} cannot be called with 1 argument"
+  defp sentence(:wrong_arity, [a, 1], _limits, shared),
+    do: "#{show(a, shared)} cannot be called with 1 argument"
 
-  defp sentence(:wrong_arity, [a, count], _limits) when is_integer(count),
-    do: "#{show(a)} cannot be called with #{count} arguments"
+  defp sentence(:wrong_arity, [a, count], _limits, shared) when is_integer(count),
+    do: "#{show(a, shared)} cannot be called with #{count} arguments"
 
-  defp sentence(:call_depth, [depth], _limits) when is_integer(depth),
+  defp sentence(:call_depth, [depth], _limits, _shared) when is_integer(depth),
     do: "calls are nested more than #{depth} deep (a function that keeps calling itself?)"
 
-  defp sentence(:value_too_large, [size, limit], _limits)
+  defp sentence(:value_too_large, [size, limit], _limits, _shared)
        when is_integer(size) and is_integer(limit),
        do: "this text would have #{size} bytes, and a value can have #{limit} at most"
 
-  defp sentence(:comparison_too_large, [parts], _limits) when is_integer(parts),
+  defp sentence(:comparison_too_large, [parts], _limits, _shared) when is_integer(parts),
     do: "this comparison goes through more than #{parts} parts"
 
-  defp sentence(:comparison_too_large, [parts, :choice], _limits) when is_integer(parts),
+  defp sentence(:comparison_too_large, [parts, :choice], _limits, _shared) when is_integer(parts),
     do: "the patterns and the guards that are tried here go through more than #{parts} parts"
 
-  defp sentence(:comparison_too_large, [parts, :keys], _limits) when is_integer(parts),
+  defp sentence(:comparison_too_large, [parts, :keys], _limits, _shared) when is_integer(parts),
     do: "the keys that are written here are too long to be looked up in one step"
 
-  defp sentence(:improper_list, [tail], _limits),
-    do: "the tail of a list must be a list, but this is #{show(tail)}"
+  defp sentence(:improper_list, [tail], _limits, shared),
+    do: "the tail of a list must be a list, but this is #{show(tail, shared)}"
 
-  defp sentence(:not_lists, [a, b], _limits),
-    do: "++ and -- work on two lists, but this is #{show(a)} and #{show(b)}"
+  defp sentence(:not_lists, [a, b], _limits, shared),
+    do: "++ and -- work on two lists, but this is #{show(a, shared)} and #{show(b, shared)}"
 
-  defp sentence(:list_too_large, [most], _limits) when is_integer(most),
+  defp sentence(:list_too_large, [most], _limits, _shared) when is_integer(most),
     do: "the list on the left of ++ has more than #{most} elements"
 
   # A function of the library makes or copies no more than that in one step.
-  defp sentence(:list_too_large, [most, name], _limits) when is_integer(most) and is_binary(name),
-    do: "#{name} makes or copies #{most} elements at most in one call, and this would be more"
+  defp sentence(:list_too_large, [most, name], _limits, _shared)
+       when is_integer(most) and is_binary(name),
+       do: "#{name} makes or copies #{most} elements at most in one call, and this would be more"
 
-  defp sentence(:not_a_key, [key], _limits),
-    do: "a key of a map is a number, an atom or a text, but this is #{show(key)}"
+  defp sentence(:not_a_key, [key], _limits, shared),
+    do: "a key of a map is a number, an atom or a text, but this is #{show(key, shared)}"
 
-  defp sentence(:not_a_map, [value], _limits),
-    do: "%{map | key => value} changes a map, but this is #{show(value)}"
+  defp sentence(:not_a_map, [value], _limits, shared),
+    do: "%{map | key => value} changes a map, but this is #{show(value, shared)}"
 
-  defp sentence(:no_key, [key, map], _limits),
-    do: "the map #{Render.text(map, 40)} has no key #{show(key)}"
+  defp sentence(:no_key, [key, map], _limits, shared),
+    do: "the map #{Render.text(map, 40, shared)} has no key #{show(key, shared)}"
 
-  defp sentence(:no_field, [%Range{}, key], _limits),
-    do: "a range has first, last and step, and no #{show(key)}"
+  defp sentence(:no_field, [%Range{}, key], _limits, shared),
+    do: "a range has first, last and step, and no #{show(key, shared)}"
 
-  defp sentence(:no_field, [value, key], _limits),
-    do: "#{show(value)} is not a map, so it has no key #{show(key)}"
+  # A struct of the host has the fields that its dialect lets a script read.
+  defp sentence(:no_field, [value, key], _limits, shared) when is_exposed(value) do
+    case Exposed.entry(shared, value) do
+      %{readable: [], name: name} -> "a script cannot look into a #{name}"
+      %{name: name} -> "#{name} has no field #{show(key, shared)}"
+      nil -> "#{show(value, shared)} has no field #{show(key, shared)}"
+    end
+  end
 
-  defp sentence(:result_too_large, [parts], _limits) when is_integer(parts),
+  defp sentence(:no_field, [value, key], _limits, shared),
+    do: "#{show(value, shared)} is not a map, so it has no key #{show(key, shared)}"
+
+  defp sentence(:invalid_struct, [name, message], _limits, _shared)
+       when is_binary(name) and is_binary(message),
+       do: "this is not a valid #{name}: #{message}"
+
+  defp sentence(:cannot_build, [name], _limits, _shared) when is_binary(name),
+    do: "a script cannot build or change a #{name} in this dialect"
+
+  defp sentence(:not_a_struct, [module, value], _limits, shared) when is_atom(module) do
+    name = inspect(module)
+    "%#{name}{struct | field: value} changes a #{name}, but this is #{show(value, shared)}"
+  end
+
+  defp sentence(:struct_too_large, [name, parts], _limits, _shared)
+       when is_binary(name) and is_integer(parts),
+       do:
+         "this #{name} would have more than #{parts} parts, and a struct can have that many at most"
+
+  defp sentence(:struct_cannot_hold, [name], _limits, _shared) when is_binary(name),
+    do: "a #{name} cannot hold a function"
+
+  defp sentence(:check_failed, [name, _host], _limits, _shared) when is_binary(name),
+    do: "the check of #{name} failed inside the host application"
+
+  defp sentence(:text_failed, [name, _host], _limits, _shared) when is_binary(name),
+    do: "the text form of #{name} failed inside the host application"
+
+  defp sentence(:result_too_large, [parts], _limits, _shared) when is_integer(parts),
     do: "the script ends with a value of more than #{parts} parts"
 
-  defp sentence(:result_cannot_leave, [a], _limits),
-    do: "the script ends with #{show(a)}, and a function cannot leave a script"
+  defp sentence(:result_cannot_leave, [a], _limits, shared),
+    do: "the script ends with #{show(a, shared)}, and a function cannot leave a script"
 
-  defp sentence(:bad_argument, [label, name, type, value], _limits)
+  defp sentence(:bad_argument, [label, name, type, value], _limits, shared)
        when is_binary(label) and is_atom(name),
-       do: "#{label}: #{name} must be #{Type.words(type)}, but this is #{show(value)}"
+       do: "#{label}: #{name} must be #{Type.words(type)}, but this is #{show(value, shared)}"
 
-  defp sentence(:argument_too_large, [label, name], limits)
+  defp sentence(:argument_too_large, [label, name], limits, _shared)
        when is_binary(label) and is_atom(name) do
     "#{label}: up to #{name}, the arguments have more than #{limits.value_parts} parts, " <>
       "and a command cannot be handed that much"
   end
 
-  defp sentence(:argument_cannot_leave, [label, name, value], _limits)
+  defp sentence(:argument_cannot_leave, [label, name, value], _limits, shared)
        when is_binary(label) and is_atom(name) do
-    "#{label}: #{name} is #{show(value)}, and a function cannot be handed to a command"
+    "#{label}: #{name} is #{show(value, shared)}, and a function cannot be handed to a command"
   end
 
-  defp sentence(:argument_too_large, [label, name, :effect], limits)
+  defp sentence(:argument_too_large, [label, name, :effect], limits, _shared)
        when is_binary(label) and is_atom(name) do
     "#{label}: up to #{name}, the arguments have more than #{limits.value_parts} parts, " <>
       "and the host cannot be handed that much"
   end
 
-  defp sentence(:argument_cannot_leave, [label, name, value, :effect], _limits)
+  defp sentence(:argument_cannot_leave, [label, name, value, :effect], _limits, shared)
        when is_binary(label) and is_atom(name) do
-    "#{label}: #{name} is #{show(value)}, and a function cannot be handed to the host"
+    "#{label}: #{name} is #{show(value, shared)}, and a function cannot be handed to the host"
   end
 
-  defp sentence(:bad_argument, [label, name, type, value, :effect], limits),
-    do: sentence(:bad_argument, [label, name, type, value], limits)
+  defp sentence(:bad_argument, [label, name, type, value, :effect], limits, shared),
+    do: sentence(:bad_argument, [label, name, type, value], limits, shared)
 
-  defp sentence(:state_too_large, [parts], _limits) when is_integer(parts) do
+  defp sentence(:state_too_large, [parts], _limits, _shared) when is_integer(parts) do
     "the script holds more than #{parts} parts in its variables and its calls, " <>
       "which is more than a run can wait with"
   end
 
-  defp sentence(:bad_answer, [label, :type, _host], _limits) when is_binary(label),
+  defp sentence(:bad_answer, [label, :type, _host], _limits, _shared) when is_binary(label),
     do: "the host answered #{label} with a value that is not what the dialect declares"
 
-  defp sentence(:bad_answer, [label, refusal, _host], _limits) when is_binary(label),
+  defp sentence(:bad_answer, [label, refusal, _host], _limits, _shared) when is_binary(label),
     do: "the answer of the host to #{label} cannot be handed to a script: #{Door.words(refusal)}"
 
-  defp sentence(:command_failed, [_label, _host], _limits),
+  defp sentence(:command_failed, [_label, _host], _limits, _shared),
     do: "the command failed inside the host application"
 
-  defp sentence(:bad_result, [label, :type, _host], _limits) when is_binary(label),
+  defp sentence(:bad_result, [label, :type, _host], _limits, _shared) when is_binary(label),
     do: "the command #{label} gave a result that is not what its dialect declares"
 
-  defp sentence(:bad_result, [label, refusal, _host], _limits) when is_binary(label),
+  defp sentence(:bad_result, [label, refusal, _host], _limits, _shared) when is_binary(label),
     do: "the result of #{label} cannot be handed to a script: #{Door.words(refusal)}"
 
-  defp sentence(_reason, _values, _limits),
+  defp sentence(_reason, _values, _limits, _shared),
     do: "the interpreter failed. That is a mistake in Ampule, not in the script"
 
-  defp show(value), do: Render.text(value, 60)
+  defp show(value, shared), do: Render.text(value, 60, shared)
 
   # A text that was cut after a number of bytes, without the bytes of a
   # character that the cut went through.
@@ -655,25 +701,49 @@ defmodule Ampule.Report do
   # have, that is the key it does have that is most like it: the same name in
   # the other kind, as in "name" for :name, or a name that differs by a letter.
   # Only the keys of a small map are looked at.
-  @spec hint(atom, [term]) :: String.t() | nil
-  def hint(:no_key, [key, map]) when is_map(map) and map_size(map) <= @max_keys_for_a_hint do
+  @spec hint(atom, [term], Exposed.shared()) :: String.t() | nil
+  def hint(reason, values, shared \\ %{})
+
+  def hint(:no_key, [key, map], shared)
+      when is_map(map) and map_size(map) <= @max_keys_for_a_hint do
     name = name_of(key)
     named = for other <- Map.keys(map), text = name_of(other), text != nil, do: {text, other}
 
     with true <- is_binary(name),
          {_name, other} <- List.keyfind(named, name, 0) || closest(name, named) do
-      "did you mean #{show(other)}?"
+      "did you mean #{show(other, shared)}?"
     else
       _nothing -> nil
     end
   end
 
-  def hint(_reason, _values), do: nil
+  # For a field that a struct does not have: the field that is most like it, or
+  # the fields that it has.
+  def hint(:no_field, [value, key], shared) when is_exposed(value) do
+    name = name_of(key)
+
+    case Exposed.entry(shared, value) do
+      %{readable: [_ | _] = readable} ->
+        best = is_binary(name) && Suggest.closest(name, Enum.map(readable, &Atom.to_string/1))
+
+        if best,
+          do: "did you mean :#{best}?",
+          else: "its fields are " <> Enum.map_join(readable, ", ", &inspect/1)
+
+      _other ->
+        nil
+    end
+  end
+
+  def hint(_reason, _values, _shared), do: nil
 
   @doc false
   # The part for the host developer, for the reasons that have one.
   @spec host(atom, [term]) :: host | nil
-  def host(:command_failed, [_label, %{message: _, stack: _} = host]), do: host
+  def host(reason, [_name, %{message: _, stack: _} = host])
+      when reason in [:command_failed, :check_failed, :text_failed],
+      do: host
+
   def host(:bad_result, [_label, _why, %{message: _, stack: _} = host]), do: host
   def host(:bad_answer, [_label, _why, %{message: _, stack: _} = host]), do: host
   def host(_reason, _values), do: nil

@@ -165,7 +165,14 @@ defmodule Ampule.WalkTest do
 
       assert Walk.size(function, 100) == :sealed
       assert Walk.size([1, {2, %{ok: function}}], 100) == :sealed
-      assert Walk.size(%{__struct__: :other}, 100) == :sealed
+      assert Walk.size(%{__struct__: Other, value: function}, 100) == :sealed
+    end
+
+    test "counts a struct of the host as the map that it is" do
+      assert Walk.size(%{__struct__: Other}, 100) == {:ok, 3}
+
+      assert Walk.size(%{__struct__: Other, a: 1, b: "two"}, 100) ==
+               Walk.size(%{0 => 0, a: 1, b: "two"}, 100)
     end
 
     test "gives up on a value that is huge to walk through" do

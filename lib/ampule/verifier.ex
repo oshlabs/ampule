@@ -28,7 +28,7 @@ defmodule Ampule.Verifier do
   # are a part of them: a guard cannot join, take apart or raise.
   @functions1 [:abs, :length, :hd, :tl, :tuple_size, :map_size, :byte_size] ++
                 [:is_integer, :is_float, :is_number, :is_binary, :is_atom, :is_boolean] ++
-                [:is_nil, :is_list, :is_tuple, :is_map, :is_function]
+                [:is_nil, :is_list, :is_tuple, :is_map, :is_struct, :is_function]
   @tests1 [:-, :+, :not] ++ @functions1
   @operators1 [:!, :raise] ++ @tests1
   @tests2 [:+, :-, :*, :/, :div, :rem, :==, :!=, :===, :!==, :<, :<=, :>, :>=] ++
@@ -235,6 +235,22 @@ defmodule Ampule.Verifier do
     if Symbol.name?(name), do: :ok, else: wrong("a name is not a name")
   end
 
+  # The name of a struct is written like the name of a module: SIP.URI.
+  defp struct_name!(name) do
+    name!(name)
+
+    if not Enum.all?(String.split(name, "."), &module_part?/1),
+      do: wrong("the name of a struct is not one")
+  end
+
+  defp module_part?(<<first, rest::binary>>) when first in ?A..?Z do
+    for <<char <- rest>>, reduce: true do
+      plain? -> plain? and (char in ?a..?z or char in ?A..?Z or char in ?0..?9 or char == ?_)
+    end
+  end
+
+  defp module_part?(_other), do: false
+
   # nil, true and false are values that are written out, and the compiler never
   # gives them as the name of an atom. With one form for each, the code can be
   # stored again exactly as it was read.
@@ -292,6 +308,23 @@ defmodule Ampule.Verifier do
   defp node!({:field, id, name}, v) do
     id!(id, v)
     name!(name)
+  end
+
+  # %Name{field: value} and %Name{struct | field: value}: every field stands
+  # once and has a value.
+  defp node!({kind, ids, {name, fields}}, v) when kind in [:struct, :restruct] do
+    ids!(ids, v)
+    struct_name!(name)
+    if not is_list(fields), do: wrong("the fields of a struct are not a list")
+    Enum.each(fields, &atom!/1)
+    if fields != Enum.uniq(fields), do: wrong("a struct has a field twice")
+    values = if kind == :struct, do: length(ids), else: length(ids) - 1
+    if values != length(fields), do: wrong("a struct has a field without a value")
+  end
+
+  defp node!({:op1, {:is_struct, name}, id}, v) do
+    struct_name!(name)
+    id!(id, v)
   end
 
   defp node!({:match, pattern, id}, v) do
@@ -427,6 +460,11 @@ defmodule Ampule.Verifier do
 
   defp test!({:op1, operator, operand}, v) when operator in @tests1, do: test!(operand, v)
 
+  defp test!({:op1, {:is_struct, name}, operand}, v) do
+    struct_name!(name)
+    test!(operand, v)
+  end
+
   defp test!({:field, operand, name}, v) do
     atom!(name)
     test!(operand, v)
@@ -473,6 +511,19 @@ defmodule Ampule.Verifier do
 
       _other ->
         wrong("a pattern of a map has something that is not an entry")
+    end)
+  end
+
+  defp pattern!({:pstruct, name, pairs}, v) when is_list(pairs) do
+    struct_name!(name)
+
+    Enum.each(pairs, fn
+      {field, pattern} ->
+        atom!(field)
+        pattern!(pattern, v)
+
+      _other ->
+        wrong("a pattern of a struct has something that is not a field")
     end)
   end
 

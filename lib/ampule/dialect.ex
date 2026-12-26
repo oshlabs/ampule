@@ -34,9 +34,10 @@ defmodule Ampule.Dialect do
   | `defcommand/3` | a function of the host that scripts can call |
   | `defeffect/2` | something the host does for a script while the script waits |
   | `context/1` | the values a script can read with `@name` |
+  | `expose/2` | a struct of the host that scripts can see |
   | `vocabulary/1` | atoms of the host that appear in none of the above |
 
-  Events, entries and structs are not built yet.
+  Events and entries are not built yet.
 
   A command and an effect look alike in a script: both are called like a function.
   They differ in who does the work. A command is a function that runs inside the
@@ -64,6 +65,7 @@ defmodule Ampule.Dialect do
   | `[name: type, ...]` | options: a keyword list with only these keys, each at most once, each optional |
   | `{type, type}` | a tuple |
   | `map`, `%{name: type}` | any map, or a map that has at least these keys |
+  | `Module.t()` | a struct that the dialect exposes |
   | `a \| b` | a value that either type accepts |
 
   A list written with names, such as `[retry: 0..5]`, is always read as options. Elixir
@@ -79,6 +81,55 @@ defmodule Ampule.Dialect do
   A value of type `atom` reaches host code as an Elixir atom when its name is in the
   vocabulary, and as an `Ampule.Symbol` when the script made the name up.
 
+  ## Structs
+
+  A dialect shares structs of the host with `expose/2`:
+
+      expose SIP.URI, build: true, check: &SIP.URI.validate/1, text: &SIP.URI.to_string/1
+      expose SIP.URI.Params, build: true, check: &SIP.URI.Params.validate/1
+      expose MyPBX.Call, fields: []
+
+  A script of that dialect reads the fields of a struct, matches on it, and, where
+  the dialect says `build: true`, builds one and changes one:
+
+      %SIP.URI{host: host, params: %SIP.URI.Params{transport: transport}} = uri
+      secure = %{uri | scheme: :sips, port: 5061}
+      voicemail = %SIP.URI{user: "voicemail", host: host}
+
+  The host is handed real structs of its own modules, usable by its code as they
+  are. What makes that safe:
+
+  - **In a script a struct is not a map.** Only the fields that the dialect lets a
+    script read exist for it. `Map.put/3` and the other functions for maps do not
+    take a struct, a pattern for a map does not match one, and `:__struct__` is not a
+    key that a script can write. So a struct always has the shape of its `defstruct`.
+  - **The content is checked by the host's own rule.** A struct of the right shape
+    can still hold a port that is a text. The function named with `check:` runs
+    wherever a struct comes into being or comes in: when a script builds or changes
+    one, when the host hands one to a script, and when a stored run is loaded.
+  - **Only plain data is inside.** A struct that holds a process identifier, a
+    reference or a function is refused, like any other value that holds one.
+
+  **A handle** is a struct with `fields: []` and without `build`. A script can
+  receive one, keep it, compare it and hand it back, and can neither look into it
+  nor make one. That is how a script refers to something that lives in the host,
+  such as a call, a document or a row of a database.
+
+  The names of the fields that a script can read are atoms of the vocabulary, and so
+  are the atoms among the defaults. An atom that a check compares with, such as
+  `:tls` in `transport in [:udp, :tcp, :tls]`, is listed with `vocabulary/1`: without
+  that it reaches the check as an `Ampule.Symbol`. The name of a field that the
+  dialect keeps to itself is not in the vocabulary, unless it is there for another
+  reason.
+
+  **Inside a struct, every atom is one of the vocabulary.** When the host hands a
+  struct to a script, an atom in it that the vocabulary does not have would become a
+  script atom, and the struct would come back with an `Ampule.Symbol` where the code
+  of the host expects an atom. Such a struct is refused instead, and the message for
+  the host developer names the atom, which is then listed with `vocabulary/1`.
+
+  A type of a signature names a struct as a typespec does, with `SIP.URI.t()`.
+
   ## Vocabulary
 
   The vocabulary is the list of the atoms that the host code of a dialect uses. A name
@@ -87,8 +138,9 @@ defmodule Ampule.Dialect do
   has `nil`, `true`, `false`, `:ok` and `:error`.
 
   The vocabulary is derived, so that nothing is typed twice: it has the atoms that are
-  written in the types of the commands, the effects and the context, and those that
-  the dialect lists with `vocabulary/1`.
+  written in the types of the commands, the effects and the context, the names of the
+  fields of the structs and the atoms among their defaults, and those that the
+  dialect lists with `vocabulary/1`.
 
   ## Options
 
@@ -119,7 +171,7 @@ defmodule Ampule.Dialect do
   which a guard can use as well: `abs`, `div`, `rem`, `length`, `hd`, `tl`, `elem`,
   `tuple_size`, `map_size`, `byte_size`, `is_map_key`, and the tests `is_integer`,
   `is_float`, `is_number`, `is_binary`, `is_atom`, `is_boolean`, `is_nil`, `is_list`,
-  `is_tuple`, `is_map` and `is_function`. A command cannot have one of their names. Of
+  `is_tuple`, `is_map`, `is_struct` and `is_function`. A command cannot have one of their names. Of
   the features in the table, `:import` and `:regex` have nothing behind them yet.
 
   The bit syntax is for dialects whose scripts take bytes apart, such as the frames of
@@ -186,9 +238,11 @@ defmodule Ampule.Dialect do
 
   alias Ampule.Compiler
   alias Ampule.Door
+  alias Ampule.Exposed
   alias Ampule.Library
   alias Ampule.Library.Tools
   alias Ampule.Limits
+  alias Ampule.Render
   alias Ampule.Type
 
   @default_features [:if, :case, :with, :pipe, :fn, :def, :import, :raise]
@@ -216,6 +270,7 @@ defmodule Ampule.Dialect do
             limits: %Limits{},
             vocabulary: [],
             context: [],
+            structs: [],
             commands: [],
             effects: []
 
@@ -259,6 +314,26 @@ defmodule Ampule.Dialect do
         }
 
   @typedoc ~S"""
+  A struct that scripts can see: its module, its name as a script writes it, its
+  fields with their defaults in the order of `defstruct`, the fields that must be
+  given when one is built, the fields that a script can read, whether a script can
+  build and change one, the functions of the host that check one, give its text form
+  and bring a stored one up to date, and its `@doc`.
+  """
+  @type exposed :: %{
+          module: module,
+          name: String.t(),
+          fields: [{atom, term}],
+          required: [atom],
+          readable: [atom],
+          build: boolean,
+          check: (term -> term) | nil,
+          text: (term -> term) | nil,
+          upgrade: (term -> term) | nil,
+          doc: String.t() | nil
+        }
+
+  @typedoc ~S"""
   The description of a dialect.
 
   - `:module`: the module that declares it, or `nil` for a description written by hand.
@@ -271,6 +346,7 @@ defmodule Ampule.Dialect do
   - `:vocabulary`: the atoms of the host. A dialect module lists all of them here, those
     of its types included.
   - `:context`: the names a script can read with `@name`, each with its type.
+  - `:structs`: the structs of the host that a script can see.
   - `:commands`: the functions of the host that a script can call.
   - `:effects`: what the host does for a script while the script waits.
   """
@@ -282,6 +358,7 @@ defmodule Ampule.Dialect do
           limits: Limits.t(),
           vocabulary: [atom],
           context: [{atom, type}],
+          structs: [exposed],
           commands: [command],
           effects: [effect]
         }
@@ -302,12 +379,15 @@ defmodule Ampule.Dialect do
           defeffect: 1,
           defeffect: 2,
           context: 1,
+          expose: 1,
+          expose: 2,
           vocabulary: 1
         ]
 
       Module.register_attribute(__MODULE__, :ampule_commands, accumulate: true)
       Module.register_attribute(__MODULE__, :ampule_effects, accumulate: true)
       Module.register_attribute(__MODULE__, :ampule_context, accumulate: true)
+      Module.register_attribute(__MODULE__, :ampule_structs, accumulate: true)
       Module.register_attribute(__MODULE__, :ampule_vocabulary, accumulate: true)
 
       @ampule_options unquote(options)
@@ -535,6 +615,91 @@ defmodule Ampule.Dialect do
     end
   end
 
+  @doc ~S"""
+  Shares a struct of the host with scripts.
+
+      expose SIP.URI, build: true, check: &SIP.URI.validate/1, text: &SIP.URI.to_string/1
+      expose MyPBX.Call, fields: []
+
+  The fields, their defaults and the keys that must be given are read from the
+  `defstruct` of the module, so nothing is written twice. A script names the struct
+  as Elixir code does, and the host is handed real structs of its own module.
+
+  Without options, a script can read the fields of such a struct and match on it,
+  and cannot make one. The section Structs of the module documentation says what a
+  struct is in a script.
+
+  ## Options
+
+  - `:build`: `true` lets scripts build the struct with `%SIP.URI{host: "example.com"}`
+    and change one with `%{uri | port: 5061}`. It needs `:check`.
+  - `:check`: a function of the host that is given a struct and says `:ok` or
+    `{:error, message}`. It runs when a script builds or changes the struct, and also
+    when the host hands one to a script. The message is shown to the author of the
+    script. The struct that the function is given has the fields of its `defstruct`,
+    holds plain data, and is of limited size. What is in the fields is for the
+    function to judge.
+  - `:fields`: the fields that a script can read, match on and set. Without the
+    option, all of them. `fields: []` makes a handle. A field that is not listed is
+    never shown to a script, not by `inspect/1` and not in a report either, and its
+    default is what a script builds the struct with. A field that must be given, by
+    `@enforce_keys`, is listed when scripts build the struct.
+  - `:text`: a function of the host that gives the text form of the struct, for
+    `"#{uri}"` and `to_string(uri)`.
+  - `:upgrade`: a function of the host that brings a stored struct of an older shape
+    up to date. See `Ampule.load/3`.
+
+  The functions are written as `&Module.name/1`. They are code of the host: what
+  they raise ends the run, and is kept for the host developer in the `:host` part
+  of the `Ampule.Report`.
+
+  ## Examples
+
+  Elixir's own `Date` is a struct with the fields `year`, `month`, `day` and
+  `calendar`, of which the first three must be given. This dialect shares it, and
+  keeps the calendar to itself:
+
+      iex> defmodule MyApp.Agenda do
+      ...>   use Ampule.Dialect
+      ...>
+      ...>   expose Date, build: true, check: &MyApp.Agenda.real/1, fields: [:year, :month, :day]
+      ...>
+      ...>   def real(%Date{year: year, month: month, day: day}) do
+      ...>     if is_integer(year) and is_integer(month) and is_integer(day) and
+      ...>          Calendar.ISO.valid_date?(year, month, day),
+      ...>        do: :ok,
+      ...>        else: {:error, "there is no such day"}
+      ...>   end
+      ...> end
+      iex> script = "day = %Date{year: 2026, month: 2, day: 27}\n%{day | day: day.day + 1}"
+      iex> Ampule.eval(script, dialect: MyApp.Agenda)
+      {:ok, ~D[2026-02-28]}
+      iex> {:error, error} = Ampule.eval("%Date{year: 2026, month: 2, day: 30}", dialect: MyApp.Agenda)
+      iex> error.message
+      "this is not a valid Date: there is no such day"
+      iex> {:error, [diagnostic]} = Ampule.eval("%Date{year: 2026, month: 2}", dialect: MyApp.Agenda)
+      iex> diagnostic.message
+      "a Date is built with its field :day"
+      iex> script = "%Date{year: 2026, month: 2, day: 27}.calendar"
+      iex> {:error, error} = Ampule.eval(script, dialect: MyApp.Agenda)
+      iex> error.message
+      "Date has no field :calendar"
+      iex> error.report.hint
+      "its fields are :year, :month, :day"
+
+  """
+  defmacro expose(module, options \\ []) do
+    quote do
+      # The dialect is compiled anew when the struct changes.
+      require unquote(module)
+
+      @ampule_structs {unquote(module), unquote(options), Ampule.Dialect.__doc__(__MODULE__),
+                       unquote(__CALLER__.line)}
+
+      Module.delete_attribute(__MODULE__, :doc)
+    end
+  end
+
   @doc false
   defmacro __before_compile__(env) do
     module = env.module
@@ -546,6 +711,7 @@ defmodule Ampule.Dialect do
         module |> Module.get_attribute(:ampule_commands) |> Enum.reverse(),
         module |> Module.get_attribute(:ampule_effects) |> Enum.reverse(),
         module |> Module.get_attribute(:ampule_context) |> Enum.reverse() |> Enum.concat(),
+        module |> Module.get_attribute(:ampule_structs) |> Enum.reverse(),
         module |> Module.get_attribute(:ampule_vocabulary) |> Enum.reverse(),
         env
       )
@@ -685,7 +851,7 @@ defmodule Ampule.Dialect do
     do: fail!(env, "#{label}: a parameter is written as name :: type")
 
   defp type!(quoted, what, env) do
-    case Type.parse(quoted) do
+    case Type.parse(quoted, env) do
       {:ok, type} -> type
       {:error, message} -> fail!(env, "#{what}: #{message}")
     end
@@ -771,11 +937,17 @@ defmodule Ampule.Dialect do
 
   @doc false
   # The description of a dialect module, from what its declarations left behind.
-  @spec build!(module, term, [tuple], [tuple], [{atom, type}], [term], Macro.Env.t()) :: t
-  def build!(module, options, commands, effects, context, vocabulary, %Macro.Env{} = env) do
+  @spec build!(module, term, [tuple], [tuple], [{atom, type}], [tuple], [term], Macro.Env.t()) ::
+          t
+  def build!(module, options, commands, effects, context, structs, vocabulary, %Macro.Env{} = env) do
     options = options!(options, env)
     once!(commands, effects, context, env)
     listed = listed!(vocabulary, env)
+    structs = Enum.map(structs, &exposed!(&1, env))
+
+    twice!(for({exposed, line} <- structs, do: {exposed.name, line}), env, fn name ->
+      "the struct #{name} is exposed twice"
+    end)
 
     dialect = %__MODULE__{
       module: module,
@@ -784,6 +956,7 @@ defmodule Ampule.Dialect do
       atoms: options.atoms,
       limits: options.limits,
       context: context,
+      structs: Enum.map(structs, &elem(&1, 0)),
       commands:
         for {name, params, result, cost, doc, _line} <- commands do
           %{name: name, params: params, result: result, cost: cost, doc: doc, module: module}
@@ -802,11 +975,264 @@ defmodule Ampule.Dialect do
         end
     }
 
-    known = Enum.uniq(listed ++ type_atoms(dialect)) -- @base_vocabulary
+    known = Enum.uniq(listed ++ type_atoms(dialect) ++ struct_atoms(dialect)) -- @base_vocabulary
     dialect = %{dialect | vocabulary: Enum.sort(known)}
+
+    case problem(dialect) do
+      nil -> :ok
+      message -> fail!(env, message)
+    end
+
     defaults!(effects, dialect, env)
     dialect
   end
+
+  # ------------------------------------------------------------ structs
+
+  @struct_options [:build, :check, :fields, :text, :upgrade]
+
+  # What an expose declaration says, as the description of the struct.
+  defp exposed!({module, options, doc, line}, env) do
+    case exposed(module, options, doc) do
+      {:ok, exposed} -> {exposed, line}
+      {:error, message} -> fail!(env.file, line, message)
+    end
+  end
+
+  defp exposed(module, options, doc) do
+    with {:ok, name} <- struct_name(module),
+         {:ok, fields, required} <- shape(module, name),
+         :ok <- struct_options(options, name),
+         {:ok, readable} <- readable(Keyword.fetch(options, :fields), fields, name) do
+      exposed = %{
+        module: module,
+        name: name,
+        fields: fields,
+        required: required,
+        readable: readable,
+        build: Keyword.get(options, :build, false),
+        check: Keyword.get(options, :check),
+        text: Keyword.get(options, :text),
+        upgrade: Keyword.get(options, :upgrade),
+        doc: doc
+      }
+
+      with :ok <- buildable(exposed), do: {:ok, exposed}
+    end
+  end
+
+  # A script writes the name of a struct as Elixir writes the name of a module.
+  defp struct_name(module) when is_atom(module) and module not in [nil, true, false] do
+    name = inspect(module)
+
+    if Enum.all?(String.split(name, "."), &module_part?/1),
+      do: {:ok, name},
+      else: {:error, "expose takes a struct with a name like SIP.URI, got: #{name}"}
+  end
+
+  defp struct_name(other),
+    do:
+      {:error, "expose takes the module of a struct, as in expose SIP.URI, got: #{short(other)}"}
+
+  defp module_part?(<<first, rest::binary>>) when first in ?A..?Z do
+    for <<char <- rest>>, reduce: true do
+      plain? -> plain? and (char in ?a..?z or char in ?A..?Z or char in ?0..?9 or char == ?_)
+    end
+  end
+
+  defp module_part?(_other), do: false
+
+  # The fields of a struct with their defaults, and the keys that must be given,
+  # as its defstruct has them.
+  defp shape(module, name) do
+    fields =
+      Code.ensure_loaded?(module) and function_exported?(module, :__info__, 1) and
+        module.__info__(:struct)
+
+    if is_list(fields) do
+      {:ok, for(%{field: field, default: default} <- fields, do: {field, default}),
+       for(%{field: field, required: true} <- fields, do: field)}
+    else
+      {:error, "#{name} is not a struct: the module has no defstruct"}
+    end
+  end
+
+  defp struct_options(options, name) do
+    cond do
+      not Keyword.keyword?(options) ->
+        {:error, "#{name}: the options of expose are a keyword list, as in build: true"}
+
+      Keyword.keys(options) -- @struct_options != [] ->
+        [unknown | _] = Keyword.keys(options) -- @struct_options
+
+        {:error,
+         "#{name}: expose has no option #{inspect(unknown)}. " <>
+           "Its options are :build, :check, :fields, :text and :upgrade"}
+
+      not is_boolean(Keyword.get(options, :build, false)) ->
+        {:error, "#{name}: build: takes true or false"}
+
+      true ->
+        function_options(options, name)
+    end
+  end
+
+  # check:, text: and upgrade: each take a function of a module.
+  defp function_options(options, name) do
+    Enum.find_value([:check, :text, :upgrade], :ok, fn option ->
+      function = Keyword.get(options, option)
+
+      if not (is_nil(function) or host_function?(function)) do
+        {:error,
+         "#{name}: #{option}: takes a function of a module with one parameter, " <>
+           "as in #{option}: &#{name}.#{example(option)}/1"}
+      end
+    end)
+  end
+
+  defp example(:check), do: "validate"
+  defp example(:text), do: "to_string"
+  defp example(:upgrade), do: "upgrade"
+
+  # &Module.name/1. Such a function can be written into the code of a module, and
+  # it is the same function after its module is loaded anew.
+  defp host_function?(function),
+    do: is_function(function, 1) and Function.info(function, :type) == {:type, :external}
+
+  defp readable(:error, fields, _name), do: {:ok, Keyword.keys(fields)}
+
+  defp readable({:ok, listed}, fields, name) do
+    cond do
+      not (is_list(listed) and Enum.all?(listed, &is_atom/1)) ->
+        {:error, "#{name}: fields: takes a list of the fields that a script can read"}
+
+      listed -- Keyword.keys(fields) != [] ->
+        [unknown | _] = listed -- Keyword.keys(fields)
+        {:error, "#{name}: fields: lists #{inspect(unknown)}, which is no field of the struct"}
+
+      true ->
+        {:ok, for({field, _default} <- fields, field in listed, do: field)}
+    end
+  end
+
+  defp buildable(%{build: false}), do: :ok
+
+  defp buildable(%{check: nil, name: name}) do
+    {:error,
+     "#{name}: a struct that scripts can build needs check:, a function of the host that " <>
+       "says whether a struct is valid, as in check: &#{name}.validate/1"}
+  end
+
+  defp buildable(%{required: required, readable: readable, name: name}) do
+    case required -- readable do
+      [] ->
+        :ok
+
+      [hidden | _] ->
+        {:error,
+         "#{name}: a script could not build one, because #{inspect(hidden)} must be given " <>
+           "and is not among fields:"}
+    end
+  end
+
+  # What is wrong with the structs of a description and with the types that
+  # name a struct, in words, or nil.
+  defp problem(%__MODULE__{structs: structs} = dialect) do
+    modules = Enum.map(structs, & &1.module)
+
+    case Enum.find(type_structs(dialect), &(&1 not in modules)) do
+      nil -> default_problem(dialect)
+      module -> "#{inspect(module)}.t() is a struct that this dialect does not expose"
+    end
+  end
+
+  # A default is a value of the host that goes into a script.
+  defp default_problem(%__MODULE__{structs: structs} = dialect) do
+    shared =
+      for exposed <- structs, into: names(dialect), do: {exposed.module, entry(exposed, nil)}
+
+    defaults =
+      for exposed <- structs, {field, default} <- exposed.fields do
+        {exposed.name, field, default}
+      end
+
+    Enum.find_value(defaults, fn {name, field, default} ->
+      case Door.admit(default, shared, dialect.limits, name) do
+        {:ok, _value, _parts} ->
+          nil
+
+        {:error, refusal} ->
+          "the default of #{name}.#{field} cannot be handed to a script: " <> Door.words(refusal)
+      end
+    end)
+  end
+
+  defp type_structs(%__MODULE__{context: context, commands: commands, effects: effects}) do
+    Enum.flat_map(context, fn {_name, type} -> Type.structs(type) end) ++
+      Enum.flat_map(commands ++ effects, fn called ->
+        Type.structs(called.result) ++
+          Enum.flat_map(called.params, fn {_name, type} -> Type.structs(type) end)
+      end)
+  end
+
+  # The atoms that the structs bring into the vocabulary: the names of the
+  # fields that a script can read, and the atoms among the defaults. With
+  # :readable, only what a script gets to see: the reference lists those.
+  defp struct_atoms(%__MODULE__{structs: structs}, which \\ :all) do
+    for %{fields: fields, readable: readable} <- structs,
+        {field, default} <- fields,
+        reduce: [] do
+      atoms ->
+        cond do
+          field in readable -> default_atoms(default, [field | atoms], 1_000) |> elem(0)
+          which == :all -> default_atoms(default, atoms, 1_000) |> elem(0)
+          true -> atoms
+        end
+    end
+  end
+
+  # No more of a default is looked at than a thousand parts.
+  defp default_atoms(_term, atoms, 0), do: {atoms, 0}
+
+  defp default_atoms(term, atoms, left) when is_atom(term), do: {[term | atoms], left - 1}
+
+  defp default_atoms([head | tail], atoms, left) do
+    {atoms, left} = default_atoms(head, atoms, left - 1)
+    default_atoms(tail, atoms, left)
+  end
+
+  defp default_atoms(term, atoms, left) when is_tuple(term),
+    do: default_atoms(Tuple.to_list(term), atoms, left)
+
+  # The name of a struct inside a default is the name of a module, and no atom
+  # of a script. Its fields are in the vocabulary where its own dialect exposes
+  # them.
+  defp default_atoms(term, atoms, left) when is_map(term) and is_map_key(term, :__struct__),
+    do: term |> Map.delete(:__struct__) |> Map.values() |> default_atoms(atoms, left)
+
+  defp default_atoms(term, atoms, left) when is_map(term),
+    do: term |> Map.to_list() |> default_atoms(atoms, left)
+
+  defp default_atoms(_term, atoms, left), do: {atoms, left - 1}
+
+  # What a run knows about a struct. The template is the struct with its
+  # defaults, in the form a script holds them in.
+  defp entry(exposed, template) do
+    %{
+      module: exposed.module,
+      name: exposed.name,
+      keys: Keyword.keys(exposed.fields),
+      readable: exposed.readable,
+      required: exposed.required,
+      template: template,
+      build: exposed.build,
+      check: exposed.check,
+      text: exposed.text,
+      upgrade: exposed.upgrade
+    }
+  end
+
+  defp short(term), do: inspect(term, limit: 5, printable_limit: 40)
 
   # Every command, effect and name of the context is declared once.
   defp once!(commands, effects, context, env) do
@@ -847,7 +1273,7 @@ defmodule Ampule.Dialect do
 
   # A default is a value of the host that goes into a script, like an answer.
   defp defaults!(effects, dialect, env) do
-    names = names(dialect)
+    names = shared(dialect)
 
     for {name, params, defaults, _result, _quota, _savepoint, _doc, line} <- effects,
         {param, value} <- defaults do
@@ -1014,6 +1440,7 @@ defmodule Ampule.Dialect do
     settings!(dialect.atoms, dialect.limits)
     vocabulary!(dialect.vocabulary)
     declarations!(dialect.context, dialect.commands)
+    structs!(dialect.structs)
     effects!(dialect)
     dialect
   end
@@ -1090,6 +1517,87 @@ defmodule Ampule.Dialect do
     raise ArgumentError, "a vocabulary is a list of atoms, got: #{inspect(other, limit: 5)}"
   end
 
+  # The structs of a description are held against their modules as those are
+  # now: a struct that got another field since the dialect was compiled is no
+  # longer what the description says.
+  defp structs!(structs) do
+    if not (is_list(structs) and Enum.all?(structs, &exposed?/1)) do
+      raise ArgumentError, "structs: is a list of structs, as the declaration expose makes them"
+    end
+
+    Enum.each(structs, &current!/1)
+    names = Enum.map(structs, & &1.name)
+
+    case names -- Enum.uniq(names) do
+      [] -> :ok
+      [name | _] -> raise ArgumentError, "the struct #{name} is exposed twice"
+    end
+  end
+
+  defp exposed?(%{
+         module: module,
+         name: name,
+         fields: fields,
+         required: required,
+         readable: readable,
+         build: _,
+         check: _,
+         text: _,
+         upgrade: _
+       }) do
+    is_atom(module) and is_binary(name) and Keyword.keyword?(fields) and is_list(required) and
+      is_list(readable)
+  end
+
+  defp exposed?(_other), do: false
+
+  defp current!(exposed) do
+    options =
+      Enum.reject(
+        [
+          build: exposed.build,
+          check: exposed.check,
+          text: exposed.text,
+          upgrade: exposed.upgrade,
+          fields: exposed.readable
+        ],
+        fn {_option, value} -> is_nil(value) end
+      )
+
+    case exposed(exposed.module, options, nil) do
+      {:ok, now} ->
+        cond do
+          now.fields != exposed.fields or now.required != exposed.required ->
+            raise ArgumentError,
+                  "the struct #{exposed.name} is not what it was when its dialect was " <>
+                    "compiled. Compile the dialect again"
+
+          Map.delete(now, :doc) != Map.delete(exposed, :doc) ->
+            raise ArgumentError,
+                  "#{exposed.name}: this is not a struct as the declaration expose makes it"
+
+          true ->
+            Enum.each([:check, :text, :upgrade], &defined!(exposed, &1))
+        end
+
+      {:error, message} ->
+        raise ArgumentError, message
+    end
+  end
+
+  # A function that a struct names exists.
+  defp defined!(exposed, option) do
+    with function when function != nil <- Map.fetch!(exposed, option),
+         {:module, module} = Function.info(function, :module),
+         {:name, name} = Function.info(function, :name),
+         false <- Code.ensure_loaded?(module) and function_exported?(module, name, 1) do
+      raise ArgumentError,
+            "#{exposed.name}: #{option}: names #{inspect(function)}, and there is no such function"
+    end
+
+    :ok
+  end
+
   defp declarations!(context, commands) do
     if not (is_list(context) and Enum.all?(context, &context?/1)) do
       raise ArgumentError,
@@ -1120,7 +1628,14 @@ defmodule Ampule.Dialect do
             "effects: is a list of effects, as the declaration defeffect makes them"
     end
 
-    names = names(dialect)
+    # Every declaration has its shape now, so the types and the defaults of the
+    # structs can be looked at.
+    case problem(dialect) do
+      nil -> :ok
+      message -> raise ArgumentError, message
+    end
+
+    names = shared(dialect)
 
     for effect <- effects, {param, value} <- effect.defaults do
       case default(value, Keyword.fetch!(effect.params, param), names, dialect.limits) do
@@ -1163,10 +1678,38 @@ defmodule Ampule.Dialect do
   @doc false
   # The vocabulary by name: the Elixir atom for every name that has one in this
   # dialect. Those are the atoms of every vocabulary, the ones the dialect lists,
-  # and the ones that are written in its types.
+  # the ones that are written in its types, and the ones that its structs bring:
+  # the names of their fields and the atoms among their defaults.
   @spec names(t) :: %{String.t() => atom}
   def names(%__MODULE__{vocabulary: vocabulary} = dialect) do
-    Map.new(@base_vocabulary ++ vocabulary ++ type_atoms(dialect), &{Atom.to_string(&1), &1})
+    Map.new(
+      @base_vocabulary ++ vocabulary ++ type_atoms(dialect) ++ struct_atoms(dialect),
+      &{Atom.to_string(&1), &1}
+    )
+  end
+
+  @doc false
+  # What a dialect shares with its scripts: its vocabulary by name, as names/1
+  # gives it, and its structs by their modules. A name is a text and a module is
+  # an atom, so one map holds both. Everything that takes a value of the host
+  # into a script works with this.
+  @spec shared(t) :: Exposed.shared()
+  def shared(%__MODULE__{structs: []} = dialect), do: names(dialect)
+
+  def shared(%__MODULE__{structs: structs, limits: limits} = dialect) do
+    plain =
+      for exposed <- structs, into: names(dialect), do: {exposed.module, entry(exposed, nil)}
+
+    for exposed <- structs, into: plain do
+      defaults =
+        for {field, default} <- exposed.fields do
+          {:ok, value, _parts} = Door.admit(default, plain, limits, exposed.name)
+          {field, value}
+        end
+
+      {exposed.module,
+       entry(exposed, :maps.from_list([{:__struct__, exposed.module} | defaults]))}
+    end
   end
 
   @doc false
@@ -1193,7 +1736,7 @@ defmodule Ampule.Dialect do
   def asks(%__MODULE__{effects: []}), do: %{}
 
   def asks(%__MODULE__{effects: effects} = dialect) do
-    names = names(dialect)
+    names = shared(dialect)
 
     for effect <- effects, left_out <- 0..length(effect.defaults), into: %{} do
       values =
@@ -1254,10 +1797,10 @@ defmodule Ampule.Dialect do
   @doc ~S"""
   A reference of a dialect for the people who write scripts in it, as Markdown.
 
-  It lists the context, the commands with their types and their `@doc`, the parts of
-  the base language that are switched on, the atoms of the host, the modules of the
-  library, and the limits. A
-  dialect module has the same text in its documentation.
+  It lists the context, the structs, the commands and the effects with their types and
+  their `@doc`, the parts of the base language that are switched on, the atoms of the
+  host, the modules of the library, and the limits. A dialect module has the same text
+  in its documentation.
 
   ## Examples
 
@@ -1291,6 +1834,7 @@ defmodule Ampule.Dialect do
   defp reference(%__MODULE__{} = dialect, level) do
     [
       context_section(dialect, level),
+      structs_section(dialect, level),
       commands_section(dialect, level),
       effects_section(dialect, level),
       language_section(dialect, level),
@@ -1316,6 +1860,62 @@ defmodule Ampule.Dialect do
       ],
       "\n\n"
     )
+  end
+
+  defp structs_section(%__MODULE__{structs: []}, _level), do: nil
+
+  defp structs_section(%__MODULE__{structs: structs} = dialect, level) do
+    shared = shared(dialect)
+
+    Enum.join(
+      [heading(level, "Structs") | Enum.map(structs, &struct_entry(&1, shared, level + 1))],
+      "\n\n"
+    )
+  end
+
+  defp struct_entry(exposed, shared, level) do
+    fields = struct_fields(exposed, shared)
+
+    [
+      heading(level, "`%#{exposed.name}{}`"),
+      exposed.doc && String.trim(exposed.doc),
+      struct_use(exposed.name, fields != [], exposed.build),
+      fields != [] && Enum.join(fields, "\n"),
+      exposed.text && "It has a text form, for `\"\#{value}\"` and `to_string/1`."
+    ]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join("\n\n")
+  end
+
+  # The fields that a script can read, each with its default as a script sees it.
+  defp struct_fields(exposed, shared) do
+    %{template: template} = Map.fetch!(shared, exposed.module)
+
+    for field <- exposed.readable do
+      default = Map.fetch!(template, field)
+
+      cond do
+        field in exposed.required -> "- `#{field}`, which must be given"
+        is_nil(default) -> "- `#{field}`"
+        true -> "- `#{field}`, by default `#{Render.text(default, 60, shared)}`"
+      end
+    end
+  end
+
+  # What a script can do with a struct: by whether it reads fields, and whether
+  # it builds one.
+  defp struct_use(_name, false, false),
+    do: "A script can keep one, compare it and hand it on, and cannot look into it or make one."
+
+  defp struct_use(name, false, true),
+    do: "A script can build one with `%#{name}{}`, and cannot look into it."
+
+  defp struct_use(_name, true, false),
+    do: "A script can read its fields and match on it, and cannot make or change one."
+
+  defp struct_use(name, true, true) do
+    "A script can read its fields, match on it, build one with " <>
+      "`%#{name}{field: value}` and change one with `%{value | field: value}`."
   end
 
   defp commands_section(%__MODULE__{commands: []}, _level), do: nil
@@ -1398,8 +1998,12 @@ defmodule Ampule.Dialect do
           feature not in dialect.features,
           do: Map.fetch!(@constructs, feature)
 
+    # Where a script can make up atoms, the list is of those that mean something
+    # to it: not of those inside what the dialect keeps to itself.
+    shown = dialect.vocabulary ++ type_atoms(dialect) ++ struct_atoms(dialect, :readable)
+
     atoms =
-      case {dialect.atoms, Map.values(names(dialect)) -- @base_vocabulary} do
+      case {dialect.atoms, Enum.uniq(shown) -- @base_vocabulary} do
         {:any, []} ->
           "A script can make up atoms of its own."
 
@@ -1407,7 +2011,8 @@ defmodule Ampule.Dialect do
           "The host application knows the atoms #{atom_list(known)}. " <>
             "A script can make up others of its own."
 
-        {:declared, known} ->
+        {:declared, _known} ->
+          known = Map.values(names(dialect)) -- @base_vocabulary
           "A script can use the atoms #{atom_list(@base_vocabulary ++ known)}, and no others."
       end
 

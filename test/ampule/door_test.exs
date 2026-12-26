@@ -138,13 +138,22 @@ defmodule Ampule.DoorTest do
     end
 
     test "a struct, also one of Ampule" do
-      assert admit(%URI{}) == {:error, :struct}
-      assert admit(~D[2026-12-26]) == {:error, :struct}
-      assert admit(MapSet.new([1])) == {:error, :struct}
-      assert admit(%Function{index: 0, arity: 0, env: %{}}) == {:error, :struct}
-      assert admit(%{__struct__: :anything}) == {:error, :struct}
-      assert admit(%{__struct__: 1}) == {:error, :struct}
-      assert admit([%{ok: ~D[2026-12-26]}]) == {:error, :struct}
+      assert admit(%URI{}) == {:error, {:struct, "URI"}}
+      assert admit(~D[2026-12-26]) == {:error, {:struct, "Date"}}
+      assert admit(MapSet.new([1])) == {:error, {:struct, "MapSet"}}
+
+      assert admit(%Function{index: 0, arity: 0, env: %{}}) ==
+               {:error, {:struct, "Ampule.Function"}}
+
+      assert admit(%{__struct__: :anything}) == {:error, {:struct, nil}}
+      assert admit(%{__struct__: 1}) == {:error, {:struct, nil}}
+      assert admit(%{__struct__: nil}) == {:error, {:struct, nil}}
+      assert admit([%{ok: ~D[2026-12-26]}]) == {:error, {:struct, "Date"}}
+
+      assert Door.words({:struct, "Date"}) ==
+               "it holds a struct Date, which the dialect does not expose"
+
+      assert Door.words({:struct, nil}) == "it holds a struct"
     end
 
     test "a script atom that the host made wrongly" do

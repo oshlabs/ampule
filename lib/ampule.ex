@@ -18,7 +18,8 @@ defmodule Ampule do
   > effects and the context of its own dialect, and a run that waits for the host can
   > be stored and finished later, in another VM. A script has a library under the names
   > of Elixir, `String`, `Enum`, `Map` and others, which `Ampule.Library` describes.
-  > Structs, events and script modules come with the next milestones.
+  > A dialect can share structs of the host with its scripts. Events and script modules
+  > come with the next milestones.
 
   ## Compiling and running
 
@@ -182,6 +183,38 @@ defmodule Ampule do
   call. `Ampule.Dialect` describes the declarations, the types and the options of a
   dialect.
 
+  A dialect can share structs of the host with its scripts as well. A script reads the
+  fields of such a struct and matches on it, and builds and changes one where the
+  dialect allows that. The host is handed real structs of its own modules, and its own
+  rule is asked about every struct that a script makes:
+
+      iex> defmodule MyApp.Diary do
+      ...>   use Ampule.Dialect
+      ...>
+      ...>   expose Date, build: true, check: &MyApp.Diary.real/1, fields: [:year, :month, :day]
+      ...>
+      ...>   def real(%Date{year: year, month: month, day: day})
+      ...>       when is_integer(year) and is_integer(month) and is_integer(day) do
+      ...>     if Calendar.ISO.valid_date?(year, month, day),
+      ...>       do: :ok,
+      ...>       else: {:error, "there is no such day"}
+      ...>   end
+      ...>
+      ...>   def real(_date), do: {:error, "year, month and day are whole numbers"}
+      ...> end
+      iex> source = ~S\"""
+      ...> christmas = %Date{year: 2026, month: 12, day: 25}
+      ...> %{christmas | day: christmas.day + 1}
+      ...> \"""
+      iex> Ampule.eval(source, dialect: MyApp.Diary)
+      {:ok, ~D[2026-12-26]}
+      iex> {:error, error} = Ampule.eval("%Date{year: 2026, month: 2, day: 30}", dialect: MyApp.Diary)
+      iex> error.message
+      "this is not a valid Date: there is no such day"
+
+  The section Structs of `Ampule.Dialect` says what a struct is in a script, and what
+  keeps a script from handing the host one that its code could not use.
+
   ## Effects
 
   A command is worked off inside the interpreter. An effect is not: a dialect declares
@@ -333,6 +366,11 @@ defmodule Ampule do
     the program that was given, or which the function that was given does not have.
   - `{:damaged, why}`: what is inside is not the state of a run of that program. The
     text says what is wrong, for the host developer.
+  - `{:invalid_struct, why}`: the run holds a struct of the host that is not one that
+    the host has now: the dialect does not expose it, it was stored with other fields
+    and the dialect names no function to bring it up to date, or the check of the
+    host refuses it. The text names the struct and says what is wrong, for the host
+    developer.
   """
   @type load_error ::
           :not_a_snapshot
@@ -340,6 +378,7 @@ defmodule Ampule do
           | :bad_signature
           | {:unknown_program, binary}
           | {:damaged, String.t()}
+          | {:invalid_struct, String.t()}
 
   @doc ~S"""
   Compiles the text of a script for a dialect.
@@ -498,7 +537,7 @@ defmodule Ampule do
         else
           {:error,
            "the run cannot start: @#{name} must be #{Type.words(type)}, " <>
-             "and the host gave #{Render.text(value, 60)}"}
+             "and the host gave #{Render.text(value, 60, names)}"}
         end
 
       {:error, refusal} ->
@@ -694,7 +733,7 @@ defmodule Ampule do
           host = %{
             message:
               "#{label} is declared to be answered with #{Type.format(type)}, " <>
-                "and the host answered #{Render.text(value, 100)}",
+                "and the host answered #{Render.text(value, 100, names)}",
             stack: []
           }
 
@@ -702,12 +741,7 @@ defmodule Ampule do
         end
 
       {:error, refusal} ->
-        host = %{
-          message:
-            "the answer to #{label} is a value that a script cannot hold: " <>
-              Door.words(refusal),
-          stack: []
-        }
+        host = Door.host(refusal, "the answer to #{label} is a value that a script cannot hold")
 
         walked = if refusal == :too_large, do: run.limits.value_parts, else: 0
         failed(:bad_answer, [label, refusal, host], {id, env, k}, run, run.steps + walked)
@@ -970,6 +1004,18 @@ defmodule Ampule do
   Whoever can change a stored snapshot can change its counters, its limits and its
   values, within those rules. A host that keeps snapshots where others can write
   signs them.
+
+  **A struct of the host** is stored by the name of its module and the names of its
+  fields, and is loaded as the struct that the host has now. The dialect must still
+  expose it, and the function that the dialect names as its `:check` is asked again,
+  because the rules of the host may have changed while the run was stored. A struct
+  that was stored with other fields than its `defstruct` has now is handed to the
+  function that the dialect names as `:upgrade`, as a map of the fields that were
+  stored. What that function gives must be the struct as it is now, and goes to the
+  script like any value that the host hands over. Without such a function, and for a
+  struct that the host does not take, `load/3` gives `{:error, {:invalid_struct, why}}`.
+  The name of a field that was stored becomes an atom only when the VM has that atom
+  already, so a snapshot cannot make atoms with the names of fields.
 
   Raises `ArgumentError` for a mistake of the host, such as a function that returns
   something other than a program or `nil`.
@@ -1234,8 +1280,9 @@ defmodule Ampule do
 
   defp failed(reason, values, place, run, steps) do
     {reason, values} = named(reason, values, run.program, place)
-    message = words(reason, values, run.limits)
-    report = report(run.program, :error, message, hint(reason, values), place)
+    shared = elem(Program.code(run.program), 3)
+    message = words(reason, values, run.limits, shared)
+    report = report(run.program, :error, message, hint(reason, values, shared), place)
     report = %{report | host: Report.host(reason, values)}
     error = %Error{reason: reason, message: message, report: report}
     {:error, error, Run.keep(run, :failed, {:failed, report}, steps)}
@@ -1284,16 +1331,16 @@ defmodule Ampule do
 
   defp callee(_program, _place), do: {nil, false}
 
-  defp words(reason, values, limits) do
-    Report.words(reason, values, limits)
+  defp words(reason, values, limits, shared) do
+    Report.words(reason, values, limits, shared)
   rescue
     _exception -> Report.words(:internal, [], limits)
   catch
     _kind, _reason -> Report.words(:internal, [], limits)
   end
 
-  defp hint(reason, values) do
-    Report.hint(reason, values)
+  defp hint(reason, values, shared) do
+    Report.hint(reason, values, shared)
   rescue
     _exception -> nil
   catch

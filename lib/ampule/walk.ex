@@ -19,6 +19,8 @@ defmodule Ampule.Walk do
   #   - a map: 1, and the parts of its keys and its values
   #   - a function value: 1, and the parts of the variables it keeps
   #   - a range: 4
+  #   - a struct of the host: what the map has that it is, which is 3 and, for
+  #     every field, 1 and the parts of its value
 
   import Bitwise, only: [bsr: 2]
 
@@ -41,6 +43,20 @@ defmodule Ampule.Walk do
   maps underneath.
   """
   defguard is_plain_map(value) when is_map(value) and not is_map_key(value, :__struct__)
+
+  @doc ~S"""
+  Whether a value is a struct of the host that a dialect shares with its scripts.
+
+  A script holds four kinds of maps that have the key `:__struct__`: a script
+  atom, a range, a function value, and the structs of the host. Only the door
+  and the struct syntax make one of the last kind, and both make it of a struct
+  that the dialect exposes.
+  """
+  defguard is_exposed(value)
+           when is_map(value) and is_map_key(value, :__struct__) and
+                  :erlang.map_get(:__struct__, value) != Symbol and
+                  :erlang.map_get(:__struct__, value) != Range and
+                  :erlang.map_get(:__struct__, value) != Function
 
   @doc ~S"""
   What looking a key up in a map costs beyond a step: the map compares or hashes
@@ -100,7 +116,10 @@ defmodule Ampule.Walk do
       ),
       do: {first == other_first and last == other_last and step == other_step, left - 1}
 
-  def equal(a, b, left, mode) when is_plain_map(a) and is_plain_map(b) do
+  # Two structs of the host are equal when they are of the same struct and
+  # their fields are equal: the name of the struct is one of the entries.
+  def equal(a, b, left, mode)
+      when (is_plain_map(a) and is_plain_map(b)) or (is_exposed(a) and is_exposed(b)) do
     if map_size(a) == map_size(b),
       do: equal_entries(:maps.next(:maps.iterator(a)), b, left - 1, mode),
       else: {false, left - 1}
@@ -186,7 +205,7 @@ defmodule Ampule.Walk do
 
   defp measure(%Range{}, left), do: left - 4
 
-  defp measure(value, left) when is_plain_map(value),
+  defp measure(value, left) when is_plain_map(value) or is_exposed(value),
     do: measure_entries(:maps.next(:maps.iterator(value)), left - 1)
 
   defp measure(value, _left) when is_map(value), do: :sealed

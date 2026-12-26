@@ -20,7 +20,11 @@ defmodule Ampule.Error do
   | `:not_boolean` | gave `and`, `or` or `not` something other than `true` or `false` |
   | `:not_lists`, `:improper_list` | used `++` or `--` on two values that are not both lists, or gave a list a tail that is no list |
   | `:not_a_map`, `:not_a_key` | changed a key of something that is no map, or used a key that cannot be one |
-  | `:no_key`, `:no_field` | asked for a key that the map does not have, or for a key of something that is no map |
+  | `:no_key`, `:no_field` | asked for a key that the map does not have, for a key of something that is no map, or for a field that a struct does not have or that its dialect keeps to itself |
+  | `:invalid_struct` | built or changed a struct into one that the host says is not valid. The message has the reason that the host gives. |
+  | `:cannot_build` | built or changed a struct that its dialect lets a script only read or hold |
+  | `:not_a_struct` | wrote `%Name{value \| field: 1}` with a value that is not that struct |
+  | `:struct_too_large`, `:struct_cannot_hold` | made a struct of more parts than the limit `:value_parts`, or put a function into one |
   | `:no_match` | had a pattern on the left of `=` that did not match |
   | `:no_clause`, `:no_function_clause`, `:no_with_clause` | had no clause that matched: in a `case`, in a function, in the `else` of a `with` |
   | `:no_cond_clause` | had a `cond` of which no condition was true |
@@ -42,12 +46,18 @@ defmodule Ampule.Error do
   | Reason | What happened |
   |---|---|
   | `:command_failed` | A command raised, threw or exited. The field `:host` of the report says what, for the host developer. |
+  | `:check_failed`, `:text_failed` | A function that the dialect names for a struct, as its `:check` or its `:text`, raised, threw or exited, or gave something that it must not give. The field `:host` of the report says what, for the host developer. |
   | `:bad_result` | A command gave back a value that a script cannot hold, or one that is not of the type it declares. |
   | `:bad_context` | The host started the run with a value of the context that is not of its type. Nothing of the script ran. |
   | `:bad_answer` | The host answered a request with a value that a script cannot hold, or one that is not of the type that the effect declares. |
   | `:no_host` | The script asked for an effect, and nobody answers. Only `Ampule.eval/2` gives this error: a run waits instead. |
   | `:out_of_steps` | The script used up the steps of its run. Only `Ampule.eval/2` gives this error: a run pauses instead. |
   | `:internal` | The interpreter failed. That is a mistake in Ampule. |
+
+  A struct of the host is a value that a script cannot hold when the dialect does not
+  expose it, when it is not as its `defstruct` has it, when the check of the host
+  refuses it, and when it has an atom in it that the vocabulary of the dialect does not
+  have.
 
   ## Examples
 

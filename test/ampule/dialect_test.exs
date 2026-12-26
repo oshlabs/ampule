@@ -57,13 +57,16 @@ defmodule Ampule.DialectTest do
                [
                  :age,
                  :approved,
+                 :count,
                  :gold,
+                 :inside,
                  :name,
                  :off,
                  :on,
                  :rejected,
                  :retries,
                  :secure,
+                 :serial,
                  :silver,
                  :timeout
                ]
@@ -73,7 +76,7 @@ defmodule Ampule.DialectTest do
       assert names["gold"] == :gold
       assert names["ok"] == :ok
       assert names["approved"] == :approved
-      assert map_size(names) == 11 + 5
+      assert map_size(names) == 14 + 5
       refute is_map_key(names, "host")
     end
 
@@ -623,7 +626,7 @@ vocabulary [:a, "b"]|)
 
                Values, variables, patterns, guards, ranges, the operators, the commands, the effects and the context are always there.
 
-               Functions of the language: `abs`, `byte_size`, `div`, `elem`, `hd`, `is_atom`, `is_binary`, `is_boolean`, `is_float`, `is_function`, `is_integer`, `is_list`, `is_map`, `is_map_key`, `is_nil`, `is_number`, `is_tuple`, `length`, `map_size`, `rem`, `tl`, `tuple_size`.
+               Functions of the language: `abs`, `byte_size`, `div`, `elem`, `hd`, `is_atom`, `is_binary`, `is_boolean`, `is_float`, `is_function`, `is_integer`, `is_list`, `is_map`, `is_map_key`, `is_nil`, `is_number`, `is_struct`, `is_tuple`, `length`, `map_size`, `rem`, `tl`, `tuple_size`.
 
                Switched on: `if`, `unless`, `cond`, `case`.
 

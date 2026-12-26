@@ -159,6 +159,7 @@ defmodule Ampule.RenderTest do
     assert Render.text(self()) == "#Value"
     assert Render.text(make_ref()) == "#Value"
     assert Render.text(%{__struct__: :something, secret: "x"}) == "#Value"
+    assert Render.text(%{__struct__: "Name", secret: "x"}) == "#Value"
     assert Render.text([1, self()]) == "[1, #Value]"
   end
 

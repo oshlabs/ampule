@@ -17,6 +17,10 @@ defmodule Ampule.Compiler do
   #     {:cons, nodes}                     [a, b | tail]: the last node is the tail
   #     {:map, nodes}                      key, value, key, value, ...
   #     {:update, nodes}                   %{map | key => value}: the map, then as above
+  #     {:struct, nodes, {name, fields}}   %Name{field: value}: the values of the
+  #                                        fields, in the order of their names
+  #     {:restruct, nodes, {name, fields}} %Name{struct | field: value}: the struct,
+  #                                        then as above
   #     {:field, node, name}               map.name
   #     {:match, pattern, node}            pattern = node
   #     {:seq, nodes}                      nodes is a tuple of at least two
@@ -54,6 +58,7 @@ defmodule Ampule.Compiler do
   #     {:ptuple, size, patterns}
   #     {:plist, patterns, tail}           the tail is a pattern, or nil for the end
   #     {:pmap, [{key, pattern}]}          a key is a value, {:atom, name} or {:pin, slot}
+  #     {:pstruct, name, [{field, pattern}]}   %Name{field: pattern}
   #     {:pprefix, text, pattern}          "text" <> rest
   #     {:pboth, pattern, pattern}         pattern = pattern
   #
@@ -129,6 +134,8 @@ defmodule Ampule.Compiler do
             effects: %{},
             context: %{},
             vocabulary: nil,
+            # the structs of the dialect, by the names that a script writes
+            structs: %{},
             # of the function that is being compiled
             owner: 0,
             space: 0,
@@ -176,6 +183,8 @@ defmodule Ampule.Compiler do
     {"is_list", 1} => :is_list,
     {"is_tuple", 1} => :is_tuple,
     {"is_map", 1} => :is_map,
+    {"is_struct", 1} => :is_struct,
+    {"is_struct", 2} => :is_struct,
     {"is_function", 1} => :is_function,
     {"is_function", 2} => :is_function
   }
@@ -232,6 +241,7 @@ defmodule Ampule.Compiler do
       effects: Dialect.asks(dialect),
       context: Map.new(dialect.context, fn {name, _type} -> {Atom.to_string(name), true} end),
       vocabulary: if(dialect.atoms == :declared, do: Dialect.names(dialect)),
+      structs: Map.new(dialect.structs, &{&1.name, &1}),
       allowed: dialect.library
     }
 
@@ -260,18 +270,28 @@ defmodule Ampule.Compiler do
   Makes the code ready to run in one dialect.
 
   Every atom gets its form, from the names of the vocabulary, every call of a
-  command gets what the machine needs to make it, and every call of an effect
-  what a run needs to make the request. The vocabulary comes along with the
-  code, for the values that the host hands to the script.
+  command gets what the machine needs to make it, every call of an effect what
+  a run needs to make the request, and every name of a struct becomes its
+  module. What the dialect shares comes along with the code, for the values
+  that the host hands to the script.
   """
   @spec link(
           tuple,
-          %{String.t() => atom},
+          Ampule.Exposed.shared(),
           %{{String.t(), non_neg_integer} => Dialect.command()},
           %{{String.t(), non_neg_integer} => tuple}
         ) :: tuple
   def link({nodes, functions, library}, names, commands, effects)
       when is_map(names) and is_map(commands) and is_map(effects) do
+    # While the code is linked, the structs are found by the names that the
+    # code has for them.
+    shared = names
+
+    names =
+      for {module, %{name: name}} <- shared, is_atom(module), into: shared do
+        {{:struct, name}, module}
+      end
+
     nodes =
       nodes
       |> Tuple.to_list()
@@ -284,7 +304,7 @@ defmodule Ampule.Compiler do
       |> Enum.map(fn {arity, clauses} -> {arity, Enum.map(clauses, &link_clause(&1, names))} end)
       |> List.to_tuple()
 
-    {nodes, functions, library, names}
+    {nodes, functions, library, shared}
   end
 
   defp link_call({:lib, name, arguments}, _commands, _effects),
@@ -302,6 +322,13 @@ defmodule Ampule.Compiler do
 
   defp link_node({:atom, name}, names), do: {:lit, atom(name, names)}
   defp link_node({:field, node, name}, names), do: {:field, node, atom(name, names)}
+
+  defp link_node({kind, ids, {name, fields}}, names) when kind in [:struct, :restruct] do
+    {kind, ids, {Map.fetch!(names, {:struct, name}), Enum.map(fields, &Map.fetch!(names, &1))}}
+  end
+
+  defp link_node({:op1, {:is_struct, name}, operand}, names),
+    do: {:op1, {:is_struct, Map.fetch!(names, {:struct, name})}, operand}
 
   defp link_node({:match, pattern, node}, names),
     do: {:match, link_pattern(pattern, names), node}
@@ -326,6 +353,9 @@ defmodule Ampule.Compiler do
 
   defp link_guard({kind, parts}, names) when kind in [:tuple, :list, :range],
     do: {kind, Enum.map(parts, &link_guard(&1, names))}
+
+  defp link_guard({:op1, {:is_struct, name}, operand}, names),
+    do: {:op1, {:is_struct, Map.fetch!(names, {:struct, name})}, link_guard(operand, names)}
 
   defp link_guard({:op1, operator, operand}, names),
     do: {:op1, operator, link_guard(operand, names)}
@@ -361,6 +391,13 @@ defmodule Ampule.Compiler do
      Enum.map(pairs, fn
        {{:atom, name}, pattern} -> {atom(name, names), link_pattern(pattern, names)}
        {key, pattern} -> {key, link_pattern(pattern, names)}
+     end)}
+  end
+
+  defp link_pattern({:pstruct, name, pairs}, names) do
+    {:pstruct, Map.fetch!(names, {:struct, name}),
+     Enum.map(pairs, fn {field, pattern} ->
+       {Map.fetch!(names, field), link_pattern(pattern, names)}
      end)}
   end
 
@@ -403,6 +440,13 @@ defmodule Ampule.Compiler do
   defp unlink_node({:lit, atom}) when is_named(atom), do: {:atom, Atom.to_string(atom)}
   defp unlink_node({:lit, %Symbol{name: name}}), do: {:atom, name}
   defp unlink_node({:field, node, key}), do: {:field, node, name(key)}
+
+  defp unlink_node({kind, ids, {module, fields}}) when kind in [:struct, :restruct],
+    do: {kind, ids, {inspect(module), Enum.map(fields, &Atom.to_string/1)}}
+
+  defp unlink_node({:op1, {:is_struct, module}, operand}),
+    do: {:op1, {:is_struct, inspect(module)}, operand}
+
   defp unlink_node({:match, pattern, node}), do: {:match, unlink_pattern(pattern), node}
 
   defp unlink_node({:case, subject, clauses}),
@@ -434,6 +478,9 @@ defmodule Ampule.Compiler do
 
   defp unlink_guard({kind, parts}) when kind in [:tuple, :list, :range],
     do: {kind, Enum.map(parts, &unlink_guard/1)}
+
+  defp unlink_guard({:op1, {:is_struct, module}, operand}),
+    do: {:op1, {:is_struct, inspect(module)}, unlink_guard(operand)}
 
   defp unlink_guard({:op1, operator, operand}), do: {:op1, operator, unlink_guard(operand)}
   defp unlink_guard({:field, operand, key}), do: {:field, unlink_guard(operand), name(key)}
@@ -467,6 +514,11 @@ defmodule Ampule.Compiler do
        {key, pattern} ->
          {key, unlink_pattern(pattern)}
      end)}
+  end
+
+  defp unlink_pattern({:pstruct, module, pairs}) do
+    {:pstruct, inspect(module),
+     Enum.map(pairs, fn {field, pattern} -> {Atom.to_string(field), unlink_pattern(pattern)} end)}
   end
 
   defp unlink_pattern({:pprefix, text, pattern}), do: {:pprefix, text, unlink_pattern(pattern)}
@@ -870,6 +922,13 @@ defmodule Ampule.Compiler do
     {{operator, left, right}, st}
   end
 
+  # is_struct(value, Name)
+  defp test({:call, at, "is_struct", [value, module], nil}, st) do
+    name = struct_named(module, at, st)
+    {operand, st} = test(value, st)
+    {{:op1, {:is_struct, name}, operand}, st}
+  end
+
   defp test({:call, _at, name, arguments, nil}, st)
        when is_map_key(@operator_calls, {name, length(arguments)}) do
     operator = Map.fetch!(@operator_calls, {name, length(arguments)})
@@ -1055,6 +1114,41 @@ defmodule Ampule.Compiler do
     {map, st} = expression(map, false, st)
     {ids, st} = pairs(pairs, st)
     emit({:update, [map | ids]}, at, st)
+  end
+
+  # %Name{field: value}
+  defp expr({:struct, at, names, pairs}, _tail?, _statement?, st) do
+    exposed = exposed(names, at, st)
+    fields = built_fields(pairs, exposed, at)
+    given = Enum.map(fields, &elem(&1, 0))
+
+    case for key <- exposed.required, Atom.to_string(key) not in given, do: inspect(key) do
+      [] ->
+        :ok
+
+      [one] ->
+        fail(at, "a #{exposed.name} is built with its field #{one}")
+
+      several ->
+        fail(at, "a #{exposed.name} is built with its fields #{Enum.join(several, ", ")}")
+    end
+
+    {ids, st} =
+      Enum.map_reduce(fields, st, fn {_field, value}, st -> expression(value, false, st) end)
+
+    emit({:struct, ids, {exposed.name, given}}, at, st)
+  end
+
+  # %Name{struct | field: value}
+  defp expr({:struct_update, at, names, struct, pairs}, _tail?, _statement?, st) do
+    exposed = exposed(names, at, st)
+    fields = built_fields(pairs, exposed, at)
+    {struct, st} = expression(struct, false, st)
+
+    {ids, st} =
+      Enum.map_reduce(fields, st, fn {_field, value}, st -> expression(value, false, st) end)
+
+    emit({:restruct, [struct | ids], {exposed.name, Enum.map(fields, &elem(&1, 0))}}, at, st)
   end
 
   defp expr({:pin, at, _pinned}, _tail?, _statement?, _st),
@@ -1405,8 +1499,26 @@ defmodule Ampule.Compiler do
     )
   end
 
+  # The name of a module where a value stands.
+  defp expr({:other, at, {:module, names}}, _tail?, _statement?, st) do
+    name = Enum.join(names, ".")
+
+    fail(
+      at,
+      "#{cut(name)} is the name of a module, and a module is not a value",
+      if(is_map_key(st.structs, name), do: "a struct is written with %, as in %#{name}{}")
+    )
+  end
+
   defp expr(form, _tail?, _statement?, _st) when is_tuple(form) and tuple_size(form) >= 2,
     do: not_part(elem(form, 1))
+
+  # is_struct(value, Name)
+  defp operator_call(:is_struct, [value, module], at, st) do
+    name = struct_named(module, at, st)
+    {value, st} = expression(value, false, st)
+    emit({:op1, {:is_struct, name}, value}, at, st)
+  end
 
   # An operator that is written as a call, such as rem(a, b).
   defp operator_call(operator, args, at, st) do
@@ -1784,6 +1896,86 @@ defmodule Ampule.Compiler do
     end
   end
 
+  # ------------------------------------------------------------ structs
+
+  # The struct of the dialect that a script names.
+  defp exposed(names, at, st) do
+    name = Enum.join(names, ".")
+
+    case st.structs do
+      %{^name => exposed} ->
+        exposed
+
+      structs ->
+        best = Suggest.closest(name, structs |> Map.keys() |> Enum.sort())
+
+        fail(
+          at,
+          "struct #{cut(name)} is not part of this dialect",
+          best && "did you mean #{best}?"
+        )
+    end
+  end
+
+  # The name of a struct, written as the second argument of is_struct.
+  defp struct_named({:other, at, {:module, names}}, _call_at, st), do: exposed(names, at, st).name
+
+  defp struct_named(_other, at, _st) do
+    fail(
+      at,
+      "is_struct takes the name of a struct as its second argument, as in is_struct(value, Name)"
+    )
+  end
+
+  # The fields that are written for a struct that a script builds or changes:
+  # the dialect lets scripts do that, and each is a field of the struct that
+  # stands once.
+  defp built_fields(pairs, exposed, at) do
+    if not exposed.build,
+      do: fail(at, "a script cannot build or change a #{exposed.name} in this dialect")
+
+    fields = fields(pairs, exposed)
+    names = Enum.map(fields, &elem(&1, 0))
+
+    case names -- Enum.uniq(names) do
+      [] -> fields
+      [twice | _] -> fail(at, "the field #{written(twice)} stands twice")
+    end
+  end
+
+  # The fields that are written for a struct, each with what stands after it. A
+  # script names the fields that its dialect lets it read, and no others.
+  defp fields(pairs, exposed) do
+    known = Enum.map(exposed.readable, &Atom.to_string/1)
+
+    Enum.map(pairs, fn
+      {{:atom, at, field}, value} ->
+        cond do
+          field in known ->
+            {field, value}
+
+          known == [] ->
+            fail(at, "a script cannot look into a #{exposed.name}")
+
+          true ->
+            fail(at, "#{exposed.name} has no field #{written(field)}", field_hint(field, known))
+        end
+
+      {key, _value} ->
+        fail(
+          elem(key, 1),
+          "a field of a struct is written as its name, as in %#{exposed.name}{name: value}"
+        )
+    end)
+  end
+
+  defp field_hint(field, known) do
+    case Suggest.closest(field, known) do
+      nil -> "its fields are " <> Enum.map_join(known, ", ", &written/1)
+      best -> "did you mean #{written(best)}?"
+    end
+  end
+
   # The keys and values of a map, in the order they are written.
   defp pairs(pairs, st) do
     {ids, st} =
@@ -1919,6 +2111,22 @@ defmodule Ampule.Compiler do
 
     {{:pmap, pairs}, st}
   end
+
+  # %Name{field: pattern}
+  defp pat({:struct, at, names, pairs}, _reuse?, st) do
+    exposed = exposed(names, at, st)
+
+    {pairs, st} =
+      Enum.map_reduce(fields(pairs, exposed), st, fn {field, value}, st ->
+        {pattern, st} = pat(value, false, st)
+        {{field, pattern}, st}
+      end)
+
+    {{:pstruct, exposed.name, pairs}, st}
+  end
+
+  defp pat({:struct_update, at, _names, _struct, _pairs}, _reuse?, _st),
+    do: fail(at, "a pattern cannot change a struct")
 
   defp pat({:map_update, at, _map, _pairs}, _reuse?, _st),
     do: fail(at, "%{map | key => value} makes a map, and cannot stand in a pattern")

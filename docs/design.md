@@ -278,7 +278,7 @@ Values are immutable, as in Elixir. There are no process identifiers, references
 
 Text in single quotes, `'abc'`, is refused when a script is compiled, with a message that says to use double quotes. In Elixir it is a list of character numbers, which a script has no use for, and a script author who writes it means a text. **(B17)**
 
-Functions, regular expressions, script atoms and structs are **sealed**. Inside the interpreter each is a struct of Ampule's own, and no operation of the language can look inside one or build one, apart from the struct syntax for exposed structs. A script that writes `%{__struct__: ...}` gets an ordinary map whose key is a script atom with that name.
+Functions, regular expressions, script atoms and structs are **sealed**. Inside the interpreter a function, a regular expression and a script atom are each a struct of Ampule's own, and a struct that the dialect exposes is the struct of the host itself **(B73)**. No operation of the language can look inside one of them or build one, apart from the struct syntax for exposed structs. A script that writes `%{__struct__: ...}` gets an ordinary map whose key is a script atom with that name.
 
 **Measured.** Sealing closed two real holes. In an earlier trial version a tuple written by a script ran as a function, and in the next one a script took a function value apart with a tuple pattern and built a changed one.
 
@@ -322,6 +322,10 @@ Building a struct and changing one are possible only if the dialect allows it fo
 In a script a struct is not a map. Only its declared fields can be read or changed, `Map.put/3` does not accept it, and `:__struct__` is not a key. A wrong field name is a compile error where the struct is built or matched, and a script error where a field is read from a value whose kind is known only at run time.
 
 **Measured.** A script of this shape ran in the trial, and the host received `sips:alice@example.com:5061;transport=tls` for `ring`. Fourteen attempts to break a struct from a script (through map functions, `__struct__`, a wrong shape) all failed.
+
+**As it is built. (B73, B74, B79)** A struct in a script is the host's own struct, with the values of its fields in the form that a script has them. Nothing is converted when it is handed to the host. A script names a struct by the full name of its module. `%Name{field: value}` builds one, `%Name{struct | field: value}` and `%{struct | field: value}` change one, `struct.field` reads a field, also in a guard, and `%Name{field: pattern}` matches one, as `%Name{}` does for any struct of that module. `is_struct/1` and `is_struct/2` are functions of the language, and `is_map/1` is false for a struct. Two structs are equal when they are of one module and hold equal values. A struct has no order and is no key of a map. `inspect/1` shows the fields that a script can read, and `"#{struct}"` and `to_string/1` give the text form that the dialect names for the struct, and are an error for a struct without one **(B80)**.
+
+Building or changing a struct is charged with the parts of the struct (section 9.4), because it is measured before the check of the host is handed it. A struct of more parts than the limit `value_parts` is the error `:struct_too_large`, and one with a function value in it is `:struct_cannot_hold`: what a struct holds goes to code of the host. **(B78)**
 
 Structs defined by scripts themselves are left for later. The same machinery would carry them.
 
@@ -378,7 +382,7 @@ A `case` or `cond` in which no clause applies is a script error that shows the v
 
 A `with` without `else` gives the value that did not match, as in Elixir. With `else`, a value that none of its clauses matches is a script error, and so is a `cond` in which no condition holds.
 
-Guards can use: values that are written out, variables, `@name` of the context, tuples, lists and ranges of these, `map.field`, the comparison operators with `===` and `!==`, `and`, `or` and `not`, arithmetic, `in` and `not in`, and these functions: `is_integer`, `is_float`, `is_number`, `is_binary`, `is_atom`, `is_boolean`, `is_nil`, `is_list`, `is_tuple`, `is_map`, `is_function` with one and with two arguments, `abs`, `div`, `rem`, `length`, `hd`, `tl`, `elem`, `tuple_size`, `map_size`, `byte_size`, `is_map_key`. `is_struct` comes with structs (milestone 8). `when a when b` holds when one of the two does.
+Guards can use: values that are written out, variables, `@name` of the context, tuples, lists and ranges of these, `map.field`, the comparison operators with `===` and `!==`, `and`, `or` and `not`, arithmetic, `in` and `not in`, and these functions: `is_integer`, `is_float`, `is_number`, `is_binary`, `is_atom`, `is_boolean`, `is_nil`, `is_list`, `is_tuple`, `is_map`, `is_function` with one and with two arguments, `abs`, `div`, `rem`, `length`, `hd`, `tl`, `elem`, `tuple_size`, `map_size`, `byte_size`, `is_map_key`, and `is_struct` with one and with two arguments, of which the second is the name of a struct that the dialect exposes. `struct.field` reads a field of a struct there as well. `when a when b` holds when one of the two does.
 
 These functions are part of the language. They can be called anywhere, `&length/1` makes a function value of one, and neither a function of a script nor a command can have one of their names. Given a value they cannot work on, they end the run with the error `:bad_argument`: `length needs a list, but this is 5`.
 
@@ -565,7 +569,7 @@ A script author who knows Elixir should expect these differences.
 - **A list always ends in a list.** `[1 | 2]` and `[1] ++ 2` are script errors. **(B13)**
 - **Text in single quotes is refused.** **(B17)**
 - **Text interpolation** takes numbers, atoms, text, and structs for which the dialect gives a text form.
-- **A struct is not a map.**
+- **A struct is not a map. (B79)** `is_map/1` is false for it, a pattern for a map does not match it, and the functions for maps do not take it. Two structs can be compared with `==`, and have no order. `is_struct/1` is false for a range, which is a value of its own in a script.
 - **Whole numbers have a size limit,** 1024 bits unless the host sets another.
 - **Comparing two very large values can fail.** `==` walks both values and is charged for it. One comparison of more than 300,000 parts is a script error.
 - **An error cannot be caught.**
@@ -698,13 +702,15 @@ For each command Ampule also generates the `@spec` of the function. In it a para
 The vocabulary of a dialect is derived, so that it is not typed twice:
 
 - atoms written in the types of commands, effects, events and the context;
-- the field names of exposed structs, and atoms among their default values;
+- the names of the fields of exposed structs that a script can read, and the atoms among the default values of all their fields; **(B75)**
 - the names of events;
 - and what the dialect lists with `vocabulary [:udp, :tcp, :tls]`.
 
 The last form is for atoms that host code uses and that appear in none of the declarations, typically inside the check of a struct.
 
 A host atom that is missing from the vocabulary does not break safety, but it gives a confusing error: the atom comes back from a script as `%Ampule.Symbol{}`, and host code that compares it with the Elixir atom finds no match.
+
+**Inside a struct, every atom is one of the vocabulary. (B76)** A struct that the host hands to a script, with an atom in it that the vocabulary does not have, would come back to the host with an `Ampule.Symbol` where its code expects that atom. The door refuses such a struct, and names the struct and the atom for the host developer. Outside of a struct such an atom becomes a script atom, as before.
 
 **Measured.** With `:tls` left out of the vocabulary, a script's `transport: :tls` was refused by the host's own check with `transport must be :udp, :tcp or :tls`. When a check of the host refuses a value that holds script atoms, the part of the error report that is meant for the host developer therefore names those atoms.
 
@@ -725,7 +731,7 @@ Ampule reads the fields, the defaults and the enforced keys from the host's own 
 | none | Scripts can read the fields and match on the struct. |
 | `build: true` | Scripts can also build one and change one. Requires `check:`. |
 | `check: fun` | A function of the host that returns `:ok` or `{:error, message}`. It runs when a script builds or changes the struct, and also when the host hands one in. The message is shown to the script author. |
-| `fields: [...]` | The fields a script can read. Without the option, all of them. **(P9)** |
+| `fields: [...]` | The fields a script can read, match on and set. Without the option, all of them. A field that is not listed is hidden **(B75)**. **(P9)** |
 | `text: fun` | A function that gives the text form used by `"#{uri}"`. **(P9)** |
 | `upgrade: fun` | A function that brings a stored struct of an older shape up to date (section 8.7). |
 
@@ -741,6 +747,14 @@ What makes sharing structs safe:
 **Measured.** All attempts to get a wrong `SIP.URI` past the check from a script were refused with the check's message. One real gap was found by the fuzz test and closed: at first only the shape of a struct from the host was checked at the door, so a wrong `SIP.URI` handed in by the host could pass through a script and back to host code as if it were valid. The check now runs at the door too. In 40,000 generated scripts answered with random host values, the host was never handed a broken value.
 
 **Not in the trial:** the macro itself, `fields:`, `text:`.
+
+**As it is built.** The functions are written as `&Module.name/1`. A dialect does not compile when it lets scripts build a struct without a check, lists a field that the struct does not have, lets scripts build a struct while it hides a field that must be given, or has a default that a script cannot hold. A function that does not exist, and a struct whose fields have changed since the dialect was compiled, are found when the dialect is first used. Each message names the struct. The reference of the dialect (section 6.11) has a section for its structs: what a script can do with each, its fields with their defaults, and whether it has a text form.
+
+**A hidden field (B75)** is one that `fields:` does not list. A script cannot read it, match on it or set it, and `inspect/1`, a report and a message never show it. A script that builds the struct gets the default of the field. The name of the field is not in the vocabulary, so a script cannot even write it as an atom, unless the vocabulary has the name for another reason. That is not what keeps the field hidden: every operation asks the dialect which fields a script can read.
+
+**The functions of the host that a dialect names for a struct are code of the host.** When one raises, throws or exits, or gives something that it must not give, the run ends with `:check_failed` or `:text_failed`, and the report keeps what happened for the host developer (section 10.4). The message of a check that refuses is shown to the script author as one line of 200 bytes at most. The text form of a struct is a text within the limit `value_bytes`.
+
+**Tested.** The fuzz test of structs (section 12.3) runs scripts that build, change, read, match and hand over structs, and that try what must not work. In the build it is 1,800 scripts, and 60,000 with `mix fuzz`.
 
 ### 6.7 Context
 
@@ -875,11 +889,11 @@ A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use 
 | `warnings` | diagnostics that did not stop the compilation |
 | `format` | the version of the stored form |
 
-What a program needs is read off its code: the features whose constructs are in it, among them `:with`, `:raise` and `:bits`, the commands and the effects that it calls, the modules of the library that it calls, and the names of the context that it reads, in its nodes and in its guards. `unless` and `cond` are code of `if`, and `&` is code of `fn`.
+What a program needs is read off its code: the features whose constructs are in it, among them `:with`, `:raise` and `:bits`, the commands and the effects that it calls, the modules of the library that it calls, the names of the context that it reads, and the structs that it names, each with the fields that it uses and whether it builds or changes one, in its nodes, its patterns and its guards. `unless` and `cond` are code of `if`, and `&` is code of `fn`.
 
 **A stored program (B38)** holds the version of its form, the hash, the name of the file, the code with every atom as its name, and what error reports need. It does not hold the dialect or the limits. `Ampule.Program.load/3` is given the dialect, and links the code to it as compiling does. The functions of the library that are written in the script language are part of the stored code, as they were when the script was compiled. Those that are written in Elixir are named by the code, and a program that names one that is not there is refused.
 
-Loading a program is a border, like loading a snapshot (section 8.6). The binary is decoded without making an atom. Every node, pattern, clause and function of the code is checked for its form and for what it refers to, and what is written out in it against the limits. The hash is made again from the code and compared. What the program needs is compared with the dialect. A program that is refused comes with a reason: `:not_a_program`, `{:format, version}`, `{:damaged, why}` or `{:missing, list}`. Nothing a stored program holds makes `load/3` raise.
+Loading a program is a border, like loading a snapshot (section 8.6). The binary is decoded without making an atom. Every node, pattern, clause and function of the code is checked for its form and for what it refers to, and what is written out in it against the limits. The hash is made again from the code and compared. What the program needs is compared with the dialect. A program that is refused comes with a reason: `:not_a_program`, `{:format, version}`, `{:damaged, why}` or `{:missing, list}`. For a struct, the list has `{:struct, name}` when the dialect does not expose it, `{:field, name, field}` when a script cannot read that field of it, and `{:build, name}` when a script can no longer build it. **(B82)** Nothing a stored program holds makes `load/3` raise.
 
 **The hash is not a signature.** Whoever can change a stored program can make the hash of the changed code. What protects the host is the check of the code: code that passes it can do nothing that a script could not do, under the same limits. A host that must know that a program is the one it compiled keeps it where script authors cannot write, or keeps the text and compiles it again.
 
@@ -1087,7 +1101,8 @@ A snapshot holds the version of its format, the hash of the program, the state o
 - **The context is checked against the dialect as it is now.** A name that the dialect no longer declares is dropped. A name that the program reads must be there, with a value of its type.
 - **A compressed binary is refused.** Its size says nothing about the size of what it holds.
 - `Ampule.dump(run, sign: key)` adds a signature (HMAC with SHA-256) over the hash and the state, and `Ampule.load(binary, program, verify: key)` checks it first, before anything is decoded. With `verify:`, a snapshot that is not signed is refused as well. Without it, a signed snapshot is read like any other.
-- **A refusal is a value.** `load/3` gives `{:ok, run}` or `{:error, reason}`, with `:not_a_snapshot`, `{:format, version}`, `:bad_signature`, `{:unknown_program, hash}` or `{:damaged, why}` as the reason. Nothing that a binary holds makes it raise or make an atom. **(B37)**
+- **A struct of the host is stored by the name of its module and the names of its fields, as text. (B81)** It is loaded as the struct that the host has now. The dialect must expose it. The fields are those of its `defstruct` today, and the check of the host is asked again, because its rules may have changed while the run was stored. A struct that was stored with other fields goes to the function that the dialect names as `upgrade:` (section 8.7). The name of a field that the struct no longer has becomes an atom only when the VM has that atom already, which it has when that function names the field. A struct holds no function value, in a snapshot as anywhere.
+- **A refusal is a value.** `load/3` gives `{:ok, run}` or `{:error, reason}`, with `:not_a_snapshot`, `{:format, version}`, `:bad_signature`, `{:unknown_program, hash}`, `{:damaged, why}` or `{:invalid_struct, why}` as the reason. The last is for a struct that the host does not take as it is now, and its text names the struct. Nothing that a binary holds makes it raise or make an atom. **(B37)**
 
 **What a changed snapshot can do.** Whoever can write where snapshots are kept, and has no key, can change counters, limits and values within these rules: give a run more steps, or put other values into its variables. A state that passes the checks can also be one that no run reaches, for instance without a variable that the code reads next. Such a run ends with the error `:internal`. It does not raise, and it stays within its limits. A host that keeps snapshots where a script author could change them must sign them.
 
@@ -1115,7 +1130,9 @@ Things change while a run waits, sometimes for weeks. Each kind of change has it
 | The dialect gains something | Nothing. Stored programs still load (section 7.3). |
 | The dialect loses or changes something a stored program uses | Loading that program fails with the list of what is missing. The dialect author keeps such things until the runs that use them are gone. |
 | The dialect loses a name of the context that no stored program reads | A stored run loads without that value. |
-| A struct changes shape | Stored state is checked when loaded, with a message such as `SIP.URI: missing :display`. The dialect can name a function that brings the old shape up to date (`upgrade:`, section 6.6). |
+| A struct changes shape | Stored state is checked when loaded, with a message such as `SIP.URI: missing :display`. The dialect can name a function that brings the old shape up to date (`upgrade:`, section 6.6). It is handed the struct as a map of the fields that were stored, and what it gives goes through the door and must be that struct. **(B81)** |
+| The check of a struct becomes stricter | A stored struct that the check now refuses is reported when the run is loaded, with the reason that the check gives. |
+| A struct is no longer exposed | A run that holds one is refused when it is loaded, and a program that names it when that is loaded. |
 | Ampule is upgraded | Programs and snapshots carry the version of their format. Before version 1.0 there is no promise. From 1.0 on, a newer Ampule of the same major version reads what an older one wrote. **(P20)** |
 | Elixir is upgraded | A stored program does not depend on the parser. The host keeps the compiled programs of waiting runs and does not compile their text again. |
 
@@ -1325,7 +1342,9 @@ Further rules:
 
 **Measured.** The door was tested with 200,000 random terms against a checker that was written separately. It made no wrong decision and raised no exception. It also refuses a script atom with extra keys, and a map in which the atom `:x` and the script atom `x` are two different keys.
 
-As built so far **(B16)**, the door lets in numbers, text, atoms in both forms, lists, tuples, maps and ranges of three whole numbers with a step that is not 0 (reason `:invalid_range` for any other), and gives one of these reasons for anything else: `:process_identifier`, `:reference`, `:port`, `:function`, `:improper_list`, `:bitstring`, `:whole_number_too_large`, `:struct`, `:invalid_symbol`, `:map_key`, `:same_name_twice`, `:too_large`. It makes the value anew as it walks, and stops at the limit: a tuple or a map with more elements than the limit has parts left is refused before anything is made of it. Exposed structs come with milestone 8.
+As built so far **(B16)**, the door lets in numbers, text, atoms in both forms, lists, tuples, maps and ranges of three whole numbers with a step that is not 0 (reason `:invalid_range` for any other), and gives one of these reasons for anything else: `:process_identifier`, `:reference`, `:port`, `:function`, `:improper_list`, `:bitstring`, `:whole_number_too_large`, `:struct`, `:invalid_symbol`, `:map_key`, `:same_name_twice`, `:too_large`. It makes the value anew as it walks, and stops at the limit: a tuple or a map with more elements than the limit has parts left is refused before anything is made of it.
+
+**Structs at the door. (B77)** A struct that the dialect exposes is let in when it has the fields of its `defstruct` and no others, when each of its values is let in, when every atom in it is one of the vocabulary (section 6.5), and when the check of the host says `:ok`. It counts as the map that it is: 3 parts, and for every field 1 and the parts of its value. The reasons for a refusal name the struct: `{:struct, name}` for one that the dialect does not expose, which replaces `:struct`, `{:invalid_struct, name, what}` for one of another shape or one that the check refuses, `{:check_failed, name, host}` when the check itself failed, and `{:unknown_atom, name, atom}`. On the way out a struct is measured like a map, and is handed over as it is.
 
 The size of a value is counted in **parts**, and the limit is `value_parts`:
 
@@ -1340,7 +1359,7 @@ The size of a value is counted in **parts**, and the limit is `value_parts`:
 
 The result of a run goes through the door, and the run is charged a step for every part, since that is work the interpreter does for the script. A result with more parts than the limit ends the run with `:result_too_large`, and one with a function value in it with `:result_cannot_leave`. So what a host gets from `{:done, value, run}` can be compared, sent and stored like any term of that size.
 
-The door fuzz test holds the door to `Ampule.Test.DoorChecker`, which was written apart from it and names every reason a term has. On random terms, the door must let in what the checker lets in, as the same value with the same number of parts, and must refuse the rest for one of the checker's reasons. It runs 2,000 terms in every build and 200,000 with `mix fuzz`. Four mistakes planted in the door one at a time (a name whose bytes are not counted, one name let in as two keys, a limit off by one, the end of a list not counted) were each found within the 2,000.
+The door fuzz test holds the door to `Ampule.Test.DoorChecker`, which was written apart from it and names every reason a term has. On random terms, the door must let in what the checker lets in, as the same value with the same number of parts, and must refuse the rest for one of the checker's reasons. It runs 2,000 terms in every build and 200,000 with `mix fuzz`. Four mistakes planted in the door one at a time (a name whose bytes are not counted, one name let in as two keys, a limit off by one, the end of a list not counted) were each found within the 2,000. A second property does the same with terms that have structs of a dialect in them, sound ones and ones that are broken in every way the door must notice, and the generator says of each term which of the two it is.
 
 **Measured** as built: 5,000 rows of a host, each a map with a number, a text and a list of two atoms, are 64,002 parts. They go in through the door in 2.1 ms, are measured on their way out in 0.35 ms, and the counted comparison of two such values takes 0.7 ms. The value of 60 rounds from above is refused by the door on its way out in 1 ms and by the comparison in 4 ms, which is the time that walking through as many parts as the limits allow takes, and a report shows its first 70 characters. A run that ends this way has paid for the walk: its steps include the parts that were looked at.
 
@@ -1511,6 +1530,9 @@ Section 4.6 shows the form. More messages of the trial:
 | A misspelt field | `a SIP.URI has no field :hots, did you mean :host? (its fields are :scheme, :user, :host, :port, :params)` |
 | A field that is required | `a SIP.URI needs a value for :host` |
 | A struct of the host that is not exposed | `struct SIP.Message is not part of this dialect` |
+| A struct that a script can only read | `a script cannot build or change a PBX.Call in this dialect` |
+| A field that the dialect hides, or a handle | `SIP.Params has no field :source`, `a script cannot look into a PBX.Call` |
+| The name of a module where a value stands | `SIP.URI is the name of a module, and a module is not a value`, with the hint `a struct is written with %, as in %SIP.URI{}` **(B83)** |
 | A module that the loader does not have | `module Billing is not available` |
 | A private function of a module | `Routing.weight/2 is not defined or is private` |
 | A misspelt event | `event :hangpu is not part of this dialect, did you mean :hangup?` |
@@ -1853,13 +1875,19 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   | Random hostile scripts against the interpreter | 60,000 scripts, 10.5 billion steps |
   | Random and damaged texts against the compiler | 30,000 texts |
   | Events and script modules | 20,000 scripts with handlers, events at random waits |
-  | Atoms and structs | 200,000 random terms at the door; 40,000 scripts answered with random host values |
+  | Atoms and structs | 200,000 random terms at the door; 40,000 scripts answered with random host values. As built: see below. |
   | Error reports | 40,000 scripts |
   | Stored runs and stored programs that somebody changed | not in the trial |
 
   A fuzz test passes when there is no exception, no internal error, nothing stopped from outside by the memory limit or the watchdog, every call of bounded steps within a time limit, no atom made from script text, every report small and with a place, and no broken value handed to the host.
 
   The generator of the trial has a known weakness: about nine in ten of its scripts end early on a type error, so long interactions are thinly covered. The real generator also makes scripts that are right in their types.
+
+  **The fuzz test of structs, as built. (B84)** Its scripts are written for a dialect with five structs: one that scripts build, with a struct inside it and a strict check, one with a hidden field, a handle, one that scripts only read, and one whose functions fail on request. Seven statements in eight build, change, read, match and hand over structs. The eighth tries what must not work: a value that the check refuses, a hidden field, a struct that a script cannot make, each function of the library with a struct where it takes something else, a map with the key `__struct__`. The host answers with terms of its own, sound and broken, stores the run at every request and goes on with what it loads. `Ampule.Test.Intact`, which was written apart from Ampule, looks at everything that reaches the host: the arguments of every command and of every request, the result, and the text of every report. It knows what the code of the host counts on in each struct. The hosts of the test put one word into every hidden field and into nothing else, so that word anywhere else is something that got out, and a handle without it is one that the host did not make. Half of the scripts run in a dialect whose vocabulary has the names of the hidden fields, because a script that cannot write such a name would be kept from the field by that alone. Six mistakes planted in Ampule one at a time were each found: a change without the check, a hidden field that can be read, one that can be set, `Map.put/3` that takes a struct, a pattern for a map that matches a struct, and `inspect/1` that shows hidden fields.
+
+  A second fuzz test counts the atoms of the VM around scripts that have a name of their own choosing in every place where a struct can stand, with a host that answers with that name and with snapshots in which the name of a struct or of a field was replaced by it.
+
+  The scripts of the other fuzz tests work with two structs of the dialect of the tests as well, so structs are in the scripts that are compared with Elixir, stored at every stop, and changed where they are stored.
 - **Tests that no step is long.** Scripts write the same costly comparison a thousand times into one choice of a clause, and the same long key into one map. They run in calls of 1,000 steps, and a test fails when one call takes more steps than the limit for one step, or when the run ends at another step than it does in a single call.
 - **The library against Elixir.** A file of 381 calls is run as scripts and evaluated by Elixir, and both must give the same value or both an error. Every example on the pages of the library is a test. A property calls each function with random arguments of the kinds that it takes, and one time in ten with another kind, and gives Elixir the same text. Where a script gets a value, Elixir must give the same one. Where Elixir raises, the script must get an error. A script may get an error where Elixir gives a value for the reasons that section 5.13 names and for a limit, and no others. At least half of the calls must give a value in both, so that the test can tell. A second property does the same with texts of up to 60,000 bytes, made of the pieces that a cut at 4,096 bytes can go wrong on: letters whose other case is longer, characters of several code points, and a character of 4,081 bytes. Elixir's evaluator is given text that the tests made, and never text of a script author. It does what a call says with a number of any size, as in `List.duplicate(0, n)`, so it is asked in a process with a limit on its memory and its time, and never about a call that a script was refused for a limit. A long fuzz run found that out: it took 8 GB before the limit of the operating system stopped it.
 - **Tests of the time and the memory of the library.** Each function that is written in Elixir is called with six sets of the largest and most awkward values, and with the worst value that was found for it. Each call is made in a process of its own, limited to 32 MB. It may take 8 times as long as a script takes for the steps that the call charges, and 3 ms more. A call that is refused may take as long as the largest step.
@@ -1992,6 +2020,18 @@ Milestone 6, the rest of the language:
 70. **The price of a function of the library is set by the time that its worst value takes** (section 9.2): about 100 ns for a charged step at the most, measured in a process of its own. A test holds each call to 8 times the time of the same steps of a script.
 71. **The pages of the library are made from tables** (section 5.10): one row for a function, with its signature, its description, its examples and its price. The examples are doctests, and a test compares each of them with Elixir.
 72. **A process of a run should have 64 MB at the least** with the default limits (section 9.3). One call of the library can need 28 MB for a moment.
+73. **A struct in a script is the struct of the host itself** (sections 5.2, 5.4): the same term, with the values of its fields in the form that a script has them. It is sealed because a script cannot write the key `:__struct__` and because every operation for maps refuses it. The alternative, a struct of Ampule's own that is turned into the host's at the border, would make a copy at every call, and would have a second place where a struct takes its shape.
+74. **A script names a struct by the full name of its module,** as in `%SIP.URI{}` (section 6.6). A shorter name with an option `as:` is left for later (section 14).
+75. **A field that a dialect does not list is hidden** (section 6.6): not read, not matched, not set and never shown, and a script builds the struct with its default. Only the names of the fields that a script can read join the vocabulary, with the atoms of all defaults (section 6.5). A dialect in which scripts build a struct must list the fields that must be given.
+76. **Inside a struct that the host hands over, an atom that the vocabulary does not have is refused** (sections 6.5, 9.4). The alternative is to make it a script atom, as outside of a struct. The host would then get its own struct back with an `Ampule.Symbol` in it.
+77. **The door names the struct that it refuses** (section 9.4): `{:struct, name}` replaces `:struct`, and there are reasons for a struct that is not valid, for a check that failed and for an atom that is not known.
+78. **Building or changing a struct costs its parts in steps** (section 5.4), and a struct is within the limit `value_parts` and holds no function value. It is measured before the check of the host sees it, so that the check is handed something of limited size.
+79. **A struct is equal to one with the same content, has no order and is no key of a map** (sections 5.4, 5.13). `is_struct` is a word of the language (choice 54), and it is false for a range.
+80. **A struct without a text form is an error in `"#{}"` and in `to_string/1`** (section 5.4), and `Enum.join/2` does not take structs. The alternative is to show such a struct as `inspect/1` does, which would put a text into a message that the dialect author never chose.
+81. **A snapshot keeps a struct by names, and it is loaded as the struct of today** (sections 8.6, 8.7): the check runs again, another shape goes to `upgrade:`, and the name of a field that is gone becomes an atom only when the VM has it already. A struct that the host does not take is the refusal `{:invalid_struct, why}`, apart from `{:damaged, why}`: the snapshot is whole, and the host has changed.
+82. **A stored program says which structs it names** (section 7.2), with the fields it uses and whether it builds one, and is refused with what is missing when the dialect no longer has them.
+83. **The name of a module that stands alone is a compile error** (section 10.2). In Elixir it is an atom, and a script has no use for that atom.
+84. **The fuzz test of structs holds what reaches the host to a checker that was written apart from Ampule** (section 12.3), in two dialects, of which one has the names of the hidden fields in its vocabulary.
 
 ## 14. Later
 
@@ -2001,6 +2041,7 @@ Not in the first version, in no particular order:
 - **A handler for errors,** so that a script can tidy up before a failed run ends.
 - **Storing the answer of an effect when it arrives,** so that a crash between an answer and the next savepoint does not repeat the effect.
 - **Structs defined by scripts.**
+- **A shorter name for a struct in scripts,** with `expose SIP.URI, as: URI`.
 - **`for`, `alias`, `import ... only:`, default arguments, more sigils.**
 - **Entry blocks and handlers in script modules.**
 - **Function values and regular expressions as arguments of commands.**

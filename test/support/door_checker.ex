@@ -25,8 +25,20 @@ defmodule Ampule.Test.DoorChecker do
   alias Ampule.Limits
   alias Ampule.Symbol
 
-  @typedoc "A reason for which a term cannot go into a script, as `Ampule.Door` names it."
-  @type reason :: Ampule.Door.refusal()
+  @typedoc """
+  A reason for which a term cannot go into a script, as `Ampule.Door` names it.
+
+  For a struct that is not a valid one the checker gives the name of the struct, and
+  leaves out what the door says about it in words.
+  """
+  @type reason ::
+          Ampule.Door.refusal() | {:invalid_struct, String.t()} | {:check_failed, String.t()}
+
+  @typedoc """
+  The structs that a dialect exposes, each with the function of the host that says
+  whether one is valid, or `nil` for a struct without such a function.
+  """
+  @type structs :: %{module => (term -> term) | nil}
 
   @doc ~S"""
   What the door must do with a term.
@@ -35,7 +47,10 @@ defmodule Ampule.Test.DoorChecker do
   it, and the number of its parts. Gives `{:refused, reasons}` for a term that cannot,
   with every reason there is, in order and each once. The door gives one of them.
 
-  `names` is the vocabulary by name.
+  `names` is the vocabulary by name, and `structs` are the structs that the dialect
+  exposes. Such a struct goes in when it has the fields of its `defstruct` and no
+  others, when the vocabulary has every atom in it, and when the host says that it is
+  valid.
 
   ## Examples
 
@@ -52,13 +67,27 @@ defmodule Ampule.Test.DoorChecker do
       iex> Ampule.Test.DoorChecker.check(%{symbol => 1, :busy => 2}, names, Ampule.Limits.new())
       {:refused, [:same_name_twice]}
 
-  """
-  @spec check(term, %{String.t() => atom}, Limits.t()) ::
-          {:ok, value :: term, parts :: pos_integer} | {:refused, [reason, ...]}
-  def check(term, names, %Limits{} = limits) when is_map(names) do
-    too_large = if weight(term, names) > limits.value_parts, do: [:too_large], else: []
+      iex> limits = Ampule.Limits.new()
+      iex> Ampule.Test.DoorChecker.check(~D[2026-12-26], %{}, limits)
+      {:refused, [{:struct, "Date"}]}
+      iex> Ampule.Test.DoorChecker.check(~D[2026-12-26], %{}, limits, %{Date => nil})
+      {:refused, [{:unknown_atom, "Date", "Calendar.ISO"}]}
+      iex> names = %{"Elixir.Calendar.ISO" => Calendar.ISO}
+      iex> Ampule.Test.DoorChecker.check(~D[2026-12-26], names, limits, %{Date => nil})
+      {:ok, ~D[2026-12-26], 11}
+      iex> never = fn _date -> {:error, "no day is a good day"} end
+      iex> Ampule.Test.DoorChecker.check(~D[2026-12-26], names, limits, %{Date => never})
+      {:refused, [{:invalid_struct, "Date"}]}
 
-    case Enum.sort(Enum.uniq(too_large ++ wrong(term, limits))) do
+  """
+  @spec check(term, %{String.t() => atom}, Limits.t(), structs) ::
+          {:ok, value :: term, parts :: pos_integer} | {:refused, [reason, ...]}
+  def check(term, names, %Limits{} = limits, structs \\ %{})
+      when is_map(names) and is_map(structs) do
+    rules = %{limits: limits, names: names, structs: structs, inside: nil}
+    too_large = if weight(term, rules) > limits.value_parts, do: [:too_large], else: []
+
+    case Enum.sort(Enum.uniq(too_large ++ wrong(term, rules))) do
       [] ->
         value = value(term, names)
         {:ok, value, parts(value)}
@@ -97,41 +126,50 @@ defmodule Ampule.Test.DoorChecker do
 
   # ------------------------------------------------------------ what is wrong
 
-  defp wrong(term, limits) when is_integer(term) do
-    if abs(term) < Integer.pow(2, limits.integer_bits),
+  defp wrong(term, rules) when is_integer(term), do: number(term, rules.limits)
+
+  defp wrong(term, _rules) when is_float(term), do: []
+
+  # Inside a struct of the dialect every atom is one of the vocabulary: a
+  # script could not have put another one there.
+  defp wrong(term, %{inside: inside, names: names}) when is_atom(term) do
+    if inside == nil or is_map_key(names, Atom.to_string(term)),
       do: [],
-      else: [:whole_number_too_large]
+      else: [{:unknown_atom, inside, inspect(term)}]
   end
 
-  defp wrong(term, _limits) when is_float(term) or is_atom(term), do: []
+  defp wrong(term, rules) when is_binary(term),
+    do: if(byte_size(term) > rules.limits.value_bytes, do: [:too_large], else: [])
 
-  defp wrong(term, limits) when is_binary(term),
-    do: if(byte_size(term) > limits.value_bytes, do: [:too_large], else: [])
+  defp wrong(term, _rules) when is_bitstring(term), do: [:bitstring]
 
-  defp wrong(term, _limits) when is_bitstring(term), do: [:bitstring]
-
-  defp wrong(term, limits) when is_list(term) do
+  defp wrong(term, rules) when is_list(term) do
     {elements, tail} = apart(term, [])
     tail = if tail == [], do: [], else: [:improper_list]
-    tail ++ Enum.flat_map(elements, &wrong(&1, limits))
+    tail ++ Enum.flat_map(elements, &wrong(&1, rules))
   end
 
-  defp wrong(term, limits) when is_tuple(term),
-    do: term |> Tuple.to_list() |> Enum.flat_map(&wrong(&1, limits))
+  defp wrong(term, rules) when is_tuple(term),
+    do: term |> Tuple.to_list() |> Enum.flat_map(&wrong(&1, rules))
 
-  defp wrong(%{__struct__: Symbol} = term, _limits),
+  defp wrong(%{__struct__: Symbol} = term, _rules),
     do: if(symbol?(term), do: [], else: [:invalid_symbol])
 
-  defp wrong(%{__struct__: Range} = term, limits),
-    do: if(range?(term, limits), do: [], else: [:invalid_range])
+  defp wrong(%{__struct__: Range} = term, rules),
+    do: if(range?(term, rules.limits), do: [], else: [:invalid_range])
 
-  defp wrong(%{__struct__: _any}, _limits), do: [:struct]
+  defp wrong(%{__struct__: module} = term, rules) do
+    case rules.structs do
+      %{^module => check} -> exposed(term, module, check, rules)
+      _others -> [{:struct, alias_name(module)}]
+    end
+  end
 
-  defp wrong(term, limits) when is_map(term) do
+  defp wrong(term, rules) when is_map(term) do
     of_entries =
       Enum.flat_map(term, fn {key, value} ->
-        of_key = if key?(key), do: wrong(key, limits), else: [:map_key]
-        of_key ++ wrong(value, limits)
+        of_key = if key?(key), do: wrong(key, rules), else: [:map_key]
+        of_key ++ wrong(value, rules)
       end)
 
     # An atom and a script atom of one name are two keys for the host, and one
@@ -142,10 +180,52 @@ defmodule Ampule.Test.DoorChecker do
     twice ++ of_entries
   end
 
-  defp wrong(term, _limits) when is_pid(term), do: [:process_identifier]
-  defp wrong(term, _limits) when is_reference(term), do: [:reference]
-  defp wrong(term, _limits) when is_port(term), do: [:port]
-  defp wrong(term, _limits) when is_function(term), do: [:function]
+  defp wrong(term, _rules) when is_pid(term), do: [:process_identifier]
+  defp wrong(term, _rules) when is_reference(term), do: [:reference]
+  defp wrong(term, _rules) when is_port(term), do: [:port]
+  defp wrong(term, _rules) when is_function(term), do: [:function]
+
+  defp number(term, limits) do
+    if abs(term) < Integer.pow(2, limits.integer_bits),
+      do: [],
+      else: [:whole_number_too_large]
+  end
+
+  # A struct that the dialect exposes has the fields of its defstruct and no
+  # others, holds what a script can hold, and passes the check of the host,
+  # which is asked about a struct with nothing else wrong with it.
+  defp exposed(term, module, check, rules) do
+    name = inspect(module)
+    fields = Map.delete(term, :__struct__)
+    expected = Enum.sort(Map.keys(struct(module)) -- [:__struct__])
+    shape = if Enum.sort(Map.keys(fields)) == expected, do: [], else: [{:invalid_struct, name}]
+    within = Enum.flat_map(Map.values(fields), &wrong(&1, %{rules | inside: name}))
+
+    case shape ++ within do
+      [] -> checked(check, value(term, rules.names), name)
+      reasons -> reasons
+    end
+  end
+
+  defp checked(nil, _struct, _name), do: []
+
+  defp checked(check, struct, name) do
+    case check.(struct) do
+      :ok -> []
+      {:error, message} when is_binary(message) -> [{:invalid_struct, name}]
+      _other -> [{:check_failed, name}]
+    end
+  catch
+    _kind, _reason -> [{:check_failed, name}]
+  end
+
+  # The name of a struct, when it is written as the name of a module is.
+  defp alias_name(module) when is_atom(module) do
+    name = inspect(module)
+    if String.match?(name, ~r/\A[A-Z]/) and byte_size(name) <= 100, do: name
+  end
+
+  defp alias_name(_module), do: nil
 
   # The elements of a list, and what stands after the last of them.
   defp apart([head | tail], elements), do: apart(tail, [head | elements])
@@ -167,7 +247,7 @@ defmodule Ampule.Test.DoorChecker do
     numbers = for key <- [:first, :last, :step], do: Map.get(range, key)
 
     Enum.sort(Map.keys(range)) == [:__struct__, :first, :last, :step] and
-      Enum.all?(numbers, &(is_integer(&1) and (limits == nil or wrong(&1, limits) == []))) and
+      Enum.all?(numbers, &(is_integer(&1) and (limits == nil or number(&1, limits) == []))) and
       range.step != 0
   end
 
@@ -181,37 +261,57 @@ defmodule Ampule.Test.DoorChecker do
   # in counts for one. The door never counts more than this before it stops, so
   # when it says that a term is too large, this is over the limit.
 
-  defp weight(term, names) when is_atom(term), do: parts(named(Atom.to_string(term), names))
+  defp weight(term, rules) when is_atom(term),
+    do: parts(named(Atom.to_string(term), rules.names))
 
-  defp weight(term, _names) when is_binary(term), do: parts(term)
+  defp weight(term, _rules) when is_binary(term), do: parts(term)
 
-  defp weight(term, names) when is_list(term) do
+  defp weight(term, rules) when is_list(term) do
     {elements, _tail} = apart(term, [])
-    1 + length(elements) + sum(elements, &weight(&1, names))
+    1 + length(elements) + sum(elements, &weight(&1, rules))
   end
 
-  defp weight(term, names) when is_tuple(term),
-    do: 1 + sum(Tuple.to_list(term), &weight(&1, names))
+  defp weight(term, rules) when is_tuple(term),
+    do: 1 + sum(Tuple.to_list(term), &weight(&1, rules))
 
-  defp weight(%{__struct__: Symbol} = term, names),
-    do: if(symbol?(term), do: parts(named(term.name, names)), else: 1)
+  defp weight(%{__struct__: Symbol} = term, rules),
+    do: if(symbol?(term), do: parts(named(term.name, rules.names)), else: 1)
 
-  defp weight(%{__struct__: Range} = term, _names),
+  defp weight(%{__struct__: Range} = term, _rules),
     do: if(range?(term, nil), do: 4, else: 1)
 
-  defp weight(%{__struct__: _any}, _names), do: 1
-
-  defp weight(term, names) when is_map(term) do
-    1 + sum(Map.keys(term), &weight(&1, names)) + sum(Map.values(term), &weight(&1, names))
+  # A struct of the dialect counts as the map that it is, with every field
+  # that it has.
+  defp weight(%{__struct__: module} = term, rules) when is_map_key(rules.structs, module) do
+    fields = Map.delete(term, :__struct__)
+    3 + map_size(fields) + sum(Map.values(fields), &weight(&1, rules))
   end
 
-  defp weight(_term, _names), do: 1
+  defp weight(%{__struct__: _any}, _rules), do: 1
+
+  defp weight(term, rules) when is_map(term) do
+    1 + sum(Map.keys(term), &weight(&1, rules)) + sum(Map.values(term), &weight(&1, rules))
+  end
+
+  defp weight(_term, _rules), do: 1
 
   # ------------------------------------------------------------ the value
 
   defp value(term, names) when is_atom(term), do: named(Atom.to_string(term), names)
   defp value(%{__struct__: Symbol, name: name}, names), do: named(name, names)
   defp value(%{__struct__: Range} = term, _names), do: term
+
+  # A struct of the dialect keeps its fields, with their values as a script
+  # has them.
+  defp value(%{__struct__: module} = term, names) do
+    term
+    |> Map.to_list()
+    |> Map.new(fn
+      {:__struct__, ^module} -> {:__struct__, module}
+      {field, value} -> {field, value(value, names)}
+    end)
+  end
+
   defp value(term, names) when is_list(term), do: Enum.map(term, &value(&1, names))
 
   defp value(term, names) when is_tuple(term),

@@ -568,7 +568,8 @@ defmodule Ampule.EffectTest do
     for {name, answer, words} <- [
           {"a process identifier", quote(do: self()), "it holds a process identifier"},
           {"a function", quote(do: &is_atom/1), "it holds a function"},
-          {"a struct", quote(do: Date.new!(2026, 12, 26)), "it holds a struct"},
+          {"a struct", quote(do: Date.new!(2026, 12, 26)),
+           "it holds a struct Date, which the dialect does not expose"},
           {"too much", quote(do: Enum.to_list(1..200_000)), "it is larger than the limits allow"}
         ] do
       test "ends the run when the answer is #{name}", %{run: run} do

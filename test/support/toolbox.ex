@@ -28,6 +28,12 @@ defmodule Ampule.Test.Toolbox do
 
   vocabulary [:gold, :silver]
 
+  @doc "A parcel: something with a count and a name, and anything inside."
+  expose(Parcel, build: true, check: &Parcel.check/1, text: &Parcel.text/1)
+
+  @doc "A ticket of the host."
+  expose(Ticket, fields: [:serial])
+
   @doc ~S"""
   A context that the dialect accepts.
 
@@ -129,6 +135,22 @@ defmodule Ampule.Test.Toolbox do
   @doc "Gives back what it is given, and says nothing."
   defcommand keep(value :: any) :: any do
     value
+  end
+
+  @doc "A parcel that the host packs, with the length of its name as its count."
+  defcommand parcel(name :: text) :: Parcel.t() do
+    %Parcel{count: byte_size(name), name: name}
+  end
+
+  @doc "The count of a parcel. Fails for a parcel that code of the host could not use."
+  defcommand weigh(parcel :: Parcel.t()) :: integer do
+    if not Parcel.intact?(parcel), do: raise("the host was handed a broken parcel")
+    parcel.count
+  end
+
+  @doc "A ticket for somebody, with the length of the name as its serial number."
+  defcommand ticket(owner :: text) :: Ticket.t() do
+    %Ticket{serial: byte_size(owner), owner: owner}
   end
 
   @doc "A text in capitals."

@@ -75,13 +75,14 @@ defmodule Ampule.StoredProgramTest do
                library: [],
                commands: [{"add", 2}, {"half", 1}],
                effects: [{"ask", 1}, {"notify", 2}, {"pick", 2}, {"review", 1}],
-               context: ["level", "user"]
+               context: ["level", "user"],
+               structs: []
              }
     end
 
     test "is nothing for a script that uses nothing" do
       assert compile!(~S|x = 1 + 2; {x, [x], "#{x}"}|).needs ==
-               %{features: [], library: [], commands: [], effects: [], context: []}
+               %{features: [], library: [], commands: [], effects: [], context: [], structs: []}
 
       assert compile!("f = fn -> 1 end\nf.()").needs.features == [:fn]
       assert compile!("def f(), do: 1\nf()").needs.features == [:def]
@@ -145,7 +146,8 @@ defmodule Ampule.StoredProgramTest do
                library: [],
                commands: [{"add", 2}],
                effects: [{"ask", 1}, {"pick", 2}],
-               context: ["level", "settings"]
+               context: ["level", "settings"],
+               structs: []
              }
     end
   end

@@ -66,7 +66,8 @@ defmodule Ampule.AgreementFuzzTest do
 
   # The commands that the scripts call, as Elixir calls them.
   @commands "import Ampule.Test.Toolbox, " <>
-              "only: [keep: 1, count_keys: 1, half: 1, shout: 1, now: 0, flag: 1, swap: 1]\n" <>
+              "only: [keep: 1, count_keys: 1, half: 1, shout: 1, now: 0, flag: 1, swap: 1, " <>
+              "parcel: 1, weigh: 1, ticket: 1]\n" <>
               "import Ampule.Test.Host, " <>
               "only: [fetch: 1, ask: 1, pick: 1, pick: 2, notify: 1, checkpoint: 0]\n"
 

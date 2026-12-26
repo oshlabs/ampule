@@ -62,10 +62,12 @@ defmodule Ampule.Machine do
   # leaves this module would carry values of the script with it.
 
   import Bitwise, only: [bsl: 2, bsr: 2]
-  import Ampule.Walk, only: [is_key: 1, is_plain_map: 1]
+  import Ampule.Walk, only: [is_exposed: 1, is_key: 1, is_plain_map: 1]
 
   alias Ampule.Command
+  alias Ampule.Exposed
   alias Ampule.Function
+  alias Ampule.Library.Kernel, as: Shown
   alias Ampule.Limits
   alias Ampule.Symbol
   alias Ampule.Walk
@@ -73,8 +75,9 @@ defmodule Ampule.Machine do
   # What stays the same for the whole of a call is in one tuple, "m": the nodes,
   # the functions, the first whole number that is too large, the limits on the
   # depth of calls, the size of a value and the parts of a comparison, what a
-  # call of a command needs (the vocabulary by name and all the limits), and the
-  # values of the context.
+  # call of a command needs (what the dialect shares, which is its vocabulary by
+  # name and its structs by module, and all the limits), and the values of the
+  # context.
   defmacrop node_at(m, id) do
     quote do: :erlang.element(unquote(id) + 1, :erlang.element(1, unquote(m)))
   end
@@ -231,8 +234,14 @@ defmodule Ampule.Machine do
        when kind in [:tuple, :list, :cons, :map, :update, :range],
        do: eval(first, env, [{:build, id, rest, []} | k], gas, depth, m)
 
-  defp node(id, env, k, gas, depth, m, {:bits, [first | rest], _segments}),
-    do: eval(first, env, [{:build, id, rest, []} | k], gas, depth, m)
+  # <<...>> and a struct: the parts are worked on like those above.
+  defp node(id, env, k, gas, depth, m, {kind, [first | rest], _how})
+       when kind in [:bits, :struct, :restruct],
+       do: eval(first, env, [{:build, id, rest, []} | k], gas, depth, m)
+
+  # %Name{}: a struct with its defaults and nothing else.
+  defp node(id, env, k, gas, depth, m, {:struct, [], _how} = node),
+    do: built(build(node, [], m), id, env, k, gas, depth, m)
 
   defp node(id, env, k, gas, depth, m, {:with, steps, _body, _clauses}) do
     {_pattern, _guard, value} = :erlang.element(1, steps)
@@ -390,13 +399,8 @@ defmodule Ampule.Machine do
     end
   end
 
-  defp cont(value, env, [{:build, id, [], values} | k], gas, depth, m) do
-    case build(node_at(m, id), [value | values], m) do
-      {:ok, result} -> cont(result, env, k, gas, depth, m)
-      {:ok, result, cost} -> cont(result, env, k, gas - cost, depth, m)
-      {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
-    end
-  end
+  defp cont(value, env, [{:build, id, [], values} | k], gas, depth, m),
+    do: built(build(node_at(m, id), [value | values], m), id, env, k, gas, depth, m)
 
   defp cont(value, env, [{:build, id, [next | rest], values} | k], gas, depth, m),
     do: eval(next, env, [{:build, id, rest, [value | values]} | k], gas, depth, m)
@@ -404,7 +408,7 @@ defmodule Ampule.Machine do
   defp cont(value, env, [{:field, id} | k], gas, depth, m) do
     {:field, _map, key} = node_at(m, id)
 
-    case field(value, key) do
+    case field(value, key, m) do
       {:ok, found, cost} -> cont(found, env, k, gas - cost, depth, m)
       {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
     end
@@ -480,21 +484,35 @@ defmodule Ampule.Machine do
   # The pieces of a text with values in it are joined when the last one is
   # there. Their size is checked before that, piece by piece.
   defp cont(value, env, [{:interp, id, rest, parts, size} | k], gas, depth, m) do
-    case as_text(value) do
-      {:ok, text} when size + byte_size(text) > value_bytes(m) ->
-        {:error, :value_too_large, [size + byte_size(text), value_bytes(m)], {id, env, k}, gas}
+    case as_text(value, m) do
+      {:ok, text, cost} when size + byte_size(text) > value_bytes(m) ->
+        {:error, :value_too_large, [size + byte_size(text), value_bytes(m)], {id, env, k},
+         gas - cost}
 
-      {:ok, text} when rest == [] ->
+      {:ok, text, cost} when rest == [] ->
         size = size + byte_size(text)
         joined = :erlang.iolist_to_binary(:lists.reverse(parts, [text]))
-        cont(joined, env, k, gas - bsr(size, 4), depth, m)
+        cont(joined, env, k, gas - cost - bsr(size, 4), depth, m)
 
-      {:ok, text} ->
+      {:ok, text, cost} ->
         frame = {:interp, id, tl(rest), [text | parts], size + byte_size(text)}
-        eval(hd(rest), env, [frame | k], gas, depth, m)
+        eval(hd(rest), env, [frame | k], gas - cost, depth, m)
 
-      :error ->
+      :none ->
         {:error, :not_for_text, [value], {id, env, k}, gas}
+
+      {:error, reason, values, cost} ->
+        {:error, reason, values, {id, env, k}, gas - cost}
+    end
+  end
+
+  # What making a value of parts gave.
+  defp built(result, id, env, k, gas, depth, m) do
+    case result do
+      {:ok, value} -> cont(value, env, k, gas, depth, m)
+      {:ok, value, cost} -> cont(value, env, k, gas - cost, depth, m)
+      {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
+      {:error, reason, values, cost} -> {:error, reason, values, {id, env, k}, gas - cost}
     end
   end
 
@@ -592,7 +610,16 @@ defmodule Ampule.Machine do
   # step of the run: it says what it cost, and it refuses work that is more
   # than one step may be before it starts on it.
   defp library({module, function}, args, env, k, gas, depth, m, id) do
-    case module.call(function, args, :erlang.element(2, door(m))) do
+    {shared, limits} = door(m)
+
+    # The two functions that show a value show a struct of the host as its
+    # dialect says, so they are given what the dialect shares.
+    result =
+      if module == Shown and function in [:to_string, :inspect],
+        do: Shown.show(function, args, shared, limits),
+        else: module.call(function, args, limits)
+
+    case result do
       {:ok, value} -> cont(value, env, k, gas, depth, m)
       {:ok, value, cost} -> cont(value, env, k, gas - cost, depth, m)
       {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
@@ -742,6 +769,14 @@ defmodule Ampule.Machine do
     do: match_pairs(pairs, value, env, gas, m)
 
   defp match({:pmap, _pairs}, _value, _env, gas, _m), do: {:nomatch, gas}
+
+  # %Name{field: pattern}. The fields are those that the dialect lets a script
+  # read, as the compiler has seen to.
+  defp match({:pstruct, module, pairs}, value, env, gas, m)
+       when is_exposed(value) and :erlang.map_get(:__struct__, value) == module,
+       do: match_pairs(pairs, value, env, gas, m)
+
+  defp match({:pstruct, _module, _pairs}, _value, _env, gas, _m), do: {:nomatch, gas}
 
   # "text" <> rest. The rest is a part of the text that is matched, and is not
   # copied.
@@ -1001,7 +1036,7 @@ defmodule Ampule.Machine do
 
   defp test({:field, operand, key}, env, gas, m) do
     case test(operand, env, gas - 1, m) do
-      {:ok, value, gas} -> tested(field(value, key), gas)
+      {:ok, value, gas} -> tested(field(value, key, m), gas)
       stop -> stop
     end
   end
@@ -1128,10 +1163,45 @@ defmodule Ampule.Machine do
 
   defp build({:update, _nodes}, values, m) do
     case :lists.reverse(values) do
-      [map | pairs] when is_plain_map(map) -> update(pairs, map, 0, m)
-      [other | _pairs] -> {:error, :not_a_map, [other]}
+      [map | pairs] when is_plain_map(map) ->
+        update(pairs, map, 0, m)
+
+      # A struct of the host is changed through what its dialect says about it.
+      [struct | pairs] when is_exposed(struct) ->
+        {shared, limits} = door(m)
+        Exposed.change(shared, struct, pairs, limits)
+
+      [other | _pairs] ->
+        {:error, :not_a_map, [other]}
     end
   end
+
+  # %Name{field: value}
+  defp build({:struct, _nodes, {module, keys}}, values, m) do
+    {shared, limits} = door(m)
+
+    case Exposed.find(shared, module) do
+      nil -> {:error, :internal, []}
+      entry -> Exposed.build(entry, keys, :lists.reverse(values), limits)
+    end
+  end
+
+  # %Name{struct | field: value}
+  defp build({:restruct, _nodes, {module, keys}}, values, m) do
+    {shared, limits} = door(m)
+
+    case :lists.reverse(values) do
+      [struct | values]
+      when is_exposed(struct) and :erlang.map_get(:__struct__, struct) == module ->
+        Exposed.change(shared, struct, pairs(keys, values), limits)
+
+      [other | _values] ->
+        {:error, :not_a_struct, [module, other]}
+    end
+  end
+
+  defp pairs([], []), do: []
+  defp pairs([key | keys], [value | values]), do: [key, value | pairs(keys, values)]
 
   # A size that is not written out comes as a value, after the value of its
   # segment.
@@ -1255,6 +1325,11 @@ defmodule Ampule.Machine do
   defp op1(:is_list, value), do: {:ok, is_list(value)}
   defp op1(:is_tuple, value), do: {:ok, is_tuple(value)}
   defp op1(:is_map, value), do: {:ok, is_plain_map(value)}
+  defp op1(:is_struct, value), do: {:ok, is_exposed(value)}
+
+  defp op1({:is_struct, module}, value),
+    do: {:ok, is_exposed(value) and :erlang.map_get(:__struct__, value) == module}
+
   defp op1(:is_function, value), do: {:ok, is_struct(value, Function)}
 
   defp op1(:abs, value) when is_number(value), do: {:ok, abs(value)}
@@ -1458,22 +1533,30 @@ defmodule Ampule.Machine do
 
   defp option([_other | rest], key, count), do: option(rest, key, count + 1)
 
-  # map.name, and the parts of a range.
-  defp field(map, key) when is_plain_map(map) do
+  # map.name, the parts of a range, and the fields of a struct that its dialect
+  # lets a script read.
+  defp field(map, key, _m) when is_plain_map(map) do
     case map do
       %{^key => found} -> {:ok, found, Walk.key_cost(key)}
       _missing -> {:error, :no_key, [key, map]}
     end
   end
 
-  defp field(%Range{} = range, key) do
+  defp field(%Range{} = range, key, _m) do
     case range_part(range, key) do
       {:ok, found} -> {:ok, found, 0}
       :error -> {:error, :no_field, [range, key]}
     end
   end
 
-  defp field(other, key), do: {:error, :no_field, [other, key]}
+  defp field(struct, key, m) when is_exposed(struct) do
+    case Exposed.read(:erlang.element(1, door(m)), struct, key) do
+      {:ok, found} -> {:ok, found, 0}
+      error -> error
+    end
+  end
+
+  defp field(other, key, _m), do: {:error, :no_field, [other, key]}
 
   # range.first, range.last and range.step
   defp range_part(%Range{first: first, last: last, step: step}, key) do
@@ -1516,11 +1599,19 @@ defmodule Ampule.Machine do
     ArithmeticError -> {:error, :float_overflow, []}
   end
 
-  defp as_text(value) when is_binary(value), do: {:ok, value}
-  defp as_text(value) when is_integer(value), do: {:ok, Integer.to_string(value)}
-  defp as_text(value) when is_float(value), do: {:ok, Float.to_string(value)}
-  defp as_text(nil), do: {:ok, ""}
-  defp as_text(value) when is_atom(value), do: {:ok, Atom.to_string(value)}
-  defp as_text(%Symbol{name: name}) when is_binary(name), do: {:ok, name}
-  defp as_text(_value), do: :error
+  # A value inside "...": the text and what making it cost.
+  defp as_text(value, _m) when is_binary(value), do: {:ok, value, 0}
+  defp as_text(value, _m) when is_integer(value), do: {:ok, Integer.to_string(value), 0}
+  defp as_text(value, _m) when is_float(value), do: {:ok, Float.to_string(value), 0}
+  defp as_text(nil, _m), do: {:ok, "", 0}
+  defp as_text(value, _m) when is_atom(value), do: {:ok, Atom.to_string(value), 0}
+  defp as_text(%Symbol{name: name}, _m) when is_binary(name), do: {:ok, name, 0}
+
+  # A struct of the host has the text form that its dialect names a function for.
+  defp as_text(value, m) when is_exposed(value) do
+    {shared, limits} = door(m)
+    Exposed.text(shared, value, limits)
+  end
+
+  defp as_text(_value, _m), do: :none
 end

@@ -32,6 +32,8 @@ defmodule Ampule.Snapshot do
   #     a tuple                                {:t, elements}
   #     a map                                  {:m, [key, value, ...]}
   #     a function value                       {:f, function, arity, [slot, value, ...]}
+  #     a struct of the host                   {:s, name, [field, value, ...]},
+  #                                            with the name of each field as text
   #
   # A frame of the continuation is written without what the program says anyway:
   # the arguments that are still to be worked on are in the node of the call.
@@ -46,12 +48,20 @@ defmodule Ampule.Snapshot do
   # script can hold, the counters are numbers, and the whole has no more parts
   # than the limit. What is handed back is made anew from what was read.
   #
+  # A struct of the host is held against what the dialect says about it now. One
+  # that was stored with other fields than the struct has today goes to the
+  # function that the dialect names with upgrade:, and what that gives passes
+  # the door like any value of the host. Every struct is then checked by the
+  # host's own rule, as it is wherever a struct comes in.
+  #
   # Nothing in here raises because of what a snapshot holds.
 
   import Bitwise, only: [bsl: 2, bsr: 2]
-  import Ampule.Walk, only: [is_key: 1, is_plain_map: 1]
+  import Ampule.Walk, only: [is_exposed: 1, is_key: 1, is_plain_map: 1]
 
   alias Ampule.Command
+  alias Ampule.Door
+  alias Ampule.Exposed
   alias Ampule.Function
   alias Ampule.Limits
   alias Ampule.Program
@@ -73,6 +83,7 @@ defmodule Ampule.Snapshot do
           | :bad_signature
           | {:unknown_program, binary}
           | {:damaged, String.t()}
+          | {:invalid_struct, String.t()}
 
   # ------------------------------------------------------------ measuring
 
@@ -157,7 +168,7 @@ defmodule Ampule.Snapshot do
 
   defp held(%Range{}, left), do: left - 4
 
-  defp held(value, left) when is_plain_map(value),
+  defp held(value, left) when is_plain_map(value) or is_exposed(value),
     do: held_entries(:maps.next(:maps.iterator(value)), left - 1)
 
   defp held(_value, left), do: left - 1
@@ -381,6 +392,21 @@ defmodule Ampule.Snapshot do
     {{:m, entries}, left}
   end
 
+  # A struct of the host: its name as a script writes it, and its fields.
+  defp put(value, left) when is_exposed(value) do
+    {module, fields} = Map.pop(value, :__struct__)
+    {entries, left} = put_fields(:maps.next(:maps.iterator(fields)), left - 3)
+    {{:s, inspect(module), entries}, left}
+  end
+
+  defp put_fields(:none, left), do: {[], left}
+
+  defp put_fields({field, value, iterator}, left) when is_atom(field) do
+    {value, left} = put(value, left - 1)
+    {rest, left} = put_fields(:maps.next(iterator), left)
+    {[Atom.to_string(field), value | rest], left}
+  end
+
   defp put_pairs(:none, left), do: {[], left}
 
   defp put_pairs({key, value, iterator}, left) do
@@ -456,8 +482,12 @@ defmodule Ampule.Snapshot do
     _exception -> {:error, {:damaged, "it is not a state that Ampule wrote"}}
   catch
     {:damaged, why} -> {:error, {:damaged, why}}
+    {:invalid_struct, why} -> {:error, {:invalid_struct, why}}
     _kind, _reason -> {:error, {:damaged, "it is not a state that Ampule wrote"}}
   end
+
+  @spec invalid(String.t(), String.t()) :: no_return
+  defp invalid(name, why), do: throw({:invalid_struct, name <> ": " <> why})
 
   defp checked(body, program) do
     {limits, steps, debt, effects, quotas, context, machine} = shape(decode(body))
@@ -473,6 +503,15 @@ defmodule Ampule.Snapshot do
     d = %{
       nodes: nodes,
       names: names,
+      structs:
+        for(
+          {module, %{name: name} = entry} <- names,
+          is_atom(module),
+          into: %{},
+          do: {name, entry}
+        ),
+      limits: limits,
+      plain: false,
       made: made(nodes),
       bytes: max(limits.value_bytes, written.value_bytes),
       whole: bsl(1, max(limits.integer_bits, written.integer_bits)),
@@ -795,7 +834,7 @@ defmodule Ampule.Snapshot do
   defp parts!(:build, {kind, ids}) when kind in [:tuple, :list, :cons, :map, :update, :range],
     do: ids
 
-  defp parts!(:build, {:bits, ids, _segments}), do: ids
+  defp parts!(:build, {kind, ids, _how}) when kind in [:bits, :struct, :restruct], do: ids
   defp parts!(:args, {:call, _function, ids, _tail?}), do: ids
   defp parts!(:cargs, {:command, _command, ids}), do: ids
   defp parts!(:eargs, {:effect, _effect, ids}), do: ids
@@ -873,6 +912,8 @@ defmodule Ampule.Snapshot do
   end
 
   defp get({:f, index, arity, entries}, left, d) do
+    if d.plain, do: damaged("a struct holds a function value")
+
     if not (is_map_key(d.made, index) and Map.fetch!(d.made, index) == arity),
       do: damaged("a function value is of a function that the program does not make")
 
@@ -888,7 +929,119 @@ defmodule Ampule.Snapshot do
       else: damaged("a range is not whole numbers within the limit with a step that is not 0")
   end
 
+  defp get({:s, name, entries}, left, d) when is_binary(name) and is_list(entries) do
+    entry = Map.get(d.structs, name) || unknown(name)
+    known = Map.new(entry.keys, &{Atom.to_string(&1), &1})
+
+    # What a struct holds goes to code of the host, so it holds no function.
+    {pairs, after_it} = get_fields(entries, left - 3, %{d | plain: true}, {name, known}, [])
+    fields = :maps.from_list(pairs)
+    if map_size(fields) != length(pairs), do: damaged("a struct has a field twice")
+
+    if map_size(fields) == map_size(known) and Enum.all?(entry.keys, &is_map_key(fields, &1)),
+      do: {accepted(entry, Map.put(fields, :__struct__, entry.module)), after_it},
+      else: upgraded(entry, fields, left, d)
+  end
+
   defp get(_other, _left, _d), do: damaged("it holds something that a script cannot hold")
+
+  # The struct of a stored value is one that the dialect shares today.
+  @spec unknown(term) :: no_return
+  defp unknown(name) do
+    if Symbol.name?(name) and byte_size(name) <= 255,
+      do: invalid(name, "the dialect does not expose this struct"),
+      else: damaged("a struct has no name")
+  end
+
+  # The fields of a struct, by their names. Each is a part, as a key of a map is.
+  defp get_fields([], left, _d, _struct, pairs), do: {pairs, left}
+
+  defp get_fields([field, value | rest], left, d, {name, known} = struct, pairs) do
+    key =
+      case known do
+        %{^field => key} -> key
+        _other -> old_field(field, name)
+      end
+
+    {value, left} = get(value, left - 1, d)
+    get_fields(rest, left, d, struct, [{key, value} | pairs])
+  end
+
+  defp get_fields(_other, _left, _d, _struct, _pairs),
+    do: damaged("a struct has a field without a value")
+
+  # A field that the struct had when it was stored and has no longer. The
+  # function of the host that brings the struct up to date names the field, so
+  # its atom is there. An atom is never made here.
+  defp old_field(field, name) do
+    if not (Symbol.name?(field) and byte_size(field) <= 255 and field != "__struct__"),
+      do: damaged("a field of a struct has no name")
+
+    String.to_existing_atom(field)
+  rescue
+    ArgumentError ->
+      shown = Ampule.Render.text(%Symbol{name: field}, 60)
+      invalid(name, "it was stored with the field #{shown}, which the host does not know")
+  end
+
+  # A struct that has the fields of today is checked by the host's own rule.
+  defp accepted(%{name: name} = entry, struct) do
+    case Exposed.check(entry, struct) do
+      :ok ->
+        struct
+
+      {:refused, message} ->
+        invalid(name, message)
+
+      {:failed, host} ->
+        invalid(name, "its check failed inside the host application: " <> host.message)
+    end
+  end
+
+  # A struct that was stored with other fields. What the upgrade of the host
+  # makes of it is a value of the host, and passes the door.
+  defp upgraded(%{name: name, module: module} = entry, fields, left, d) do
+    case Exposed.upgrade(entry, fields) do
+      :none ->
+        invalid(name, changed(fields, entry.keys))
+
+      {:failed, host} ->
+        invalid(name, "its upgrade failed inside the host application: " <> host.message)
+
+      {:ok, made} ->
+        case Door.admit(made, d.names, d.limits) do
+          {:ok, struct, parts}
+          when is_exposed(struct) and :erlang.map_get(:__struct__, struct) == module ->
+            {struct, left - parts}
+
+          {:ok, _other, _parts} ->
+            invalid(name, "its upgrade gave something that is not a #{name}")
+
+          {:error, refusal} ->
+            invalid(
+              name,
+              "what its upgrade gave cannot be handed to a script: " <> Door.words(refusal)
+            )
+        end
+    end
+  end
+
+  # How the fields of a stored struct differ from those the struct has now.
+  defp changed(fields, keys) do
+    missing = for key <- keys, not is_map_key(fields, key), do: inspect(key)
+
+    case missing do
+      [] ->
+        stored = fields |> Map.keys() |> Enum.reject(&(&1 in keys)) |> Enum.sort() |> hd()
+        "it was stored with the field #{inspect(stored)}, which the struct does not have now"
+
+      [one] ->
+        "missing #{one}"
+
+      several ->
+        "missing " <> Enum.join(several, ", ")
+    end
+  end
 
   defp get_pairs([], left, _d, pairs), do: {pairs, left}
 

@@ -56,7 +56,7 @@ defmodule Ampule.Command do
   none with the values that the message needs. Both come with the steps that the
   call costs.
   """
-  @spec call(spec, [term], %{String.t() => atom}, Limits.t()) ::
+  @spec call(spec, [term], Ampule.Exposed.shared(), Limits.t()) ::
           {:ok, term, non_neg_integer} | {:error, atom, [term], non_neg_integer}
   def call({module, function, params, result, cost, label}, arguments, names, %Limits{} = limits) do
     cap = limits.value_parts
@@ -117,7 +117,7 @@ defmodule Ampule.Command do
           host = %{
             message:
               "#{label} is declared to give #{Type.format(type)}, and gave " <>
-                Render.text(value, 100),
+                Render.text(value, 100, names),
             stack: []
           }
 
@@ -125,10 +125,7 @@ defmodule Ampule.Command do
         end
 
       {:error, refusal} ->
-        host = %{
-          message: "#{label} gave a value that a script cannot hold: #{Door.words(refusal)}",
-          stack: []
-        }
+        host = Door.host(refusal, "#{label} gave a value that a script cannot hold")
 
         walked = if refusal == :too_large, do: limits.value_parts, else: 0
         {:error, :bad_result, [label, refusal, host], spent + walked}
@@ -140,14 +137,18 @@ defmodule Ampule.Command do
   # What a command raised, as text of limited size: the kind and the message in
   # one line, and the frames of the host's code with the number of arguments in
   # place of the arguments.
+  @doc ~S"""
+  What code of the host raised, for the developer of the host.
+  """
   @spec host(:error | :exit | :throw, term, Exception.stacktrace()) :: Report.host()
-  defp host(kind, reason, stack) do
+  def host(kind, reason, stack) do
     %{message: line(banner(kind, reason, stack)), stack: frames(stack)}
   rescue
-    _exception -> %{message: "the command failed, and what it raised cannot be shown", stack: []}
+    _exception ->
+      %{message: "code of the host failed, and what it raised cannot be shown", stack: []}
   catch
     _kind, _reason ->
-      %{message: "the command failed, and what it raised cannot be shown", stack: []}
+      %{message: "code of the host failed, and what it raised cannot be shown", stack: []}
   end
 
   defp banner(:error, reason, stack) do
@@ -179,7 +180,7 @@ defmodule Ampule.Command do
   end
 
   defp ours?({module, _function, _arity, _location}),
-    do: module in [__MODULE__, Ampule.Machine, Ampule]
+    do: module in [__MODULE__, Ampule.Exposed, Ampule.Door, Ampule.Machine, Ampule]
 
   defp ours?(_other), do: false
 

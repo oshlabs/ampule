@@ -1,6 +1,7 @@
 defmodule Ampule.Library.Kernel do
   import Bitwise, only: [bsr: 2]
 
+  alias Ampule.Exposed
   alias Ampule.Library
   alias Ampule.Library.Docs
   alias Ampule.Library.Tools
@@ -112,14 +113,29 @@ defmodule Ampule.Library.Kernel do
      ["put_elem", needs, if(tuple_size(tuple) == 0, do: tuple, else: index)]}
   end
 
-  def call(:to_string, [value], limits), do: as_text(value, limits)
+  def call(function, [value], limits) when function in [:to_string, :inspect],
+    do: show(function, [value], %{}, limits)
 
-  def call(:inspect, [value], _limits) do
-    text = Render.text(value, @shown)
+  def call(function, arguments, _limits), do: Library.refuse("Kernel", function, arguments)
+
+  @doc false
+  # to_string and inspect, with what the dialect shares with its scripts: a
+  # struct of the host is shown as its dialect says.
+  @spec show(:to_string | :inspect, [term], Exposed.shared(), Limits.t()) :: Tools.result()
+  def show(:to_string, [value], shared, limits) do
+    case Exposed.text(shared, value, limits) do
+      :none -> as_text(value, limits)
+      result -> result
+    end
+  end
+
+  def show(:inspect, [value], shared, _limits) do
+    text = Render.text(value, @shown, shared)
     {:ok, text, bsr(byte_size(text), 2)}
   end
 
-  def call(function, arguments, _limits), do: Library.refuse("Kernel", function, arguments)
+  def show(function, arguments, _shared, _limits),
+    do: Library.refuse("Kernel", function, arguments)
 
   # Comparing two texts looks at the bytes that they share.
   defp shared(first, second), do: bsr(min(byte_size(first), byte_size(second)), 3)
