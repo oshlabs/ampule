@@ -293,7 +293,7 @@ A script cannot tell the two forms apart: both are written the same, are equal t
 
 Host code is handed Elixir atoms for names in the vocabulary and `%Ampule.Symbol{name: "tries"}` for names that a script made up.
 
-A dialect can switch script atoms off. Then an atom outside the vocabulary is a compile error.
+A dialect can switch script atoms off. Then an atom outside the vocabulary is a compile error at the place of the atom, with the nearest name of the vocabulary as a suggestion. That covers the keys of maps and of lists, the name after a dot, and the atoms in patterns.
 
 **Measured.** 20,000 scripts with 120,000 new names compiled and ran, and 0 atoms were added. In a test, one running script called a function that turns a text into a script atom 300,000 times with different names, and 0 atoms were added. The first version offers no such function, although it would be harmless. A map lookup by script atom took about 46 ns against 9 ns for an Elixir atom. In a loop that does little besides lookups, that was 6 to 13% more time per step.
 
@@ -570,9 +570,16 @@ What Ampule does around the body:
 1. **Before the body runs,** each argument passes the door on its way out and is checked against its declared type. An argument that is refused is a script error at the place of the call, and the body does not run.
 2. **A parameter that can be a whole number must give its range.** `integer` without a range is refused when the dialect is compiled, with a message such as `repeat/2: give a range for times, for example 0..10_000`. A trusted but busy author then cannot forget the one check that matters most. The rule covers the numbers that a signature shows. A whole number inside a value of type `any`, `map` or `[any]` has no range, and a command that uses such a number as a size has to check it itself.
 3. **After the body,** the result passes the door on its way in: only plain data and exposed structs get through, sizes and whole numbers are checked, and atoms are put into their form. Then the result is checked against the declared type.
-4. **A command that raises** ends the run with `the command failed inside the host application` at the line of the call. What was raised is kept for the host developer only (section 10.4).
+4. **A command that raises, throws or exits** ends the run with `the command failed inside the host application` at the line of the call. What was raised is kept for the host developer only (section 10.4).
 5. **A command that never returns** is stopped by the watchdog of the runner (section 8.8).
 6. **A call costs steps:** one for the call, plus the size of the arguments and the result. A command that does heavy work says so with `cost: 50`. **(P7)**
+
+As built:
+
+- **The arguments of one call are measured together.** They share one count of the limit `value_parts`, so a command with five parameters is handed no more than a command with one. Each argument is measured before its type is checked, and the first one that is refused ends the call. **(B21)**
+- **A parameter has no default, and a name is taken once.** `route/1` and `route/2` are two commands. A command cannot have the name of a word of the language, such as `if` or `div`: that is refused when the dialect is compiled. A script cannot define a function with the name and the number of parameters of a command: that is refused when the script is compiled. **(B25)**
+- **A script calls a command like a function:** with or without brackets, and through `|>`.
+- **A result that is refused** ends the run with `the result of repeat/2 cannot be handed to a script: it holds a process identifier`, or with `the command repeat/2 gave a result that is not what its dialect declares`. Both are mistakes in the dialect, and the part of the report for the host developer says what the command gave (section 10.4).
 
 A function value of a script cannot be passed to a command or an effect, because nothing in the host can call it. The same holds for regular expression values in the first version.
 
@@ -618,7 +625,7 @@ The types in a signature are Ampule's own small set. They look like Elixir's typ
 | `float` | a float |
 | `boolean`, `nil`, `:name` | these atoms |
 | `atom` | any atom, of the vocabulary or made up by the script |
-| `text`, `text(max: n)` | a text, of at most `n` bytes |
+| `text`, `text(max: n)` | a text, of at most `n` bytes. As in Elixir, a text is any binary: whether it is valid UTF-8 is not checked. **(B22)** |
 | `[type]` | a list of values of that type |
 | `[name: type, ...]` | options: a keyword list with only these keys, each at most once, each optional |
 | `{type, type}` | a tuple |
@@ -626,13 +633,15 @@ The types in a signature are Ampule's own small set. They look like Elixir's typ
 | `Module.t()` | a struct that the dialect exposes |
 | `a \| b` | a value that either type accepts |
 
-A list written with keys, such as `[retry: 0..5]`, is always read as options and never as a list of pairs.
+A list written with keys, such as `[retry: 0..5]`, is always read as options and never as a list of pairs. Elixir reads `[{:retry, 0..5}]` as the same text, so that is options as well.
+
+A type that is not one of these is refused when the dialect is compiled. Where a typespec of Elixir has another name for the same thing, the message says so: `String.t() is written as text`.
 
 Every parameter must have a type. `any` has to be written out, and the reference of the dialect marks every parameter that can carry a whole number without a range (section 6.2).
 
 The types do four jobs. They check arguments before a command or an effect gets them. They check what comes back. They are a source of the vocabulary (6.5). And they are printed in the reference for script authors (6.11). A later version can also use them to find mistakes when a script is compiled, such as a text written where a number is expected.
 
-For each command Ampule also generates the `@spec` of the function.
+For each command Ampule also generates the `@spec` of the function. In it a parameter of type `atom` is `atom() | Ampule.Symbol.t()`, because a name that the script made up arrives as a script atom, and a result of type `atom` is `atom()`, because the host makes it. **(B23)**
 
 ### 6.5 Vocabulary
 
@@ -690,6 +699,10 @@ context caller: text, destination: text, call: MyPBX.Call.t()
 ```
 
 The context is the set of values that the host gives a run when it starts. A script reads them with `@caller`. They are checked at the door and against their types, they cannot be changed, and they are part of the state of the run, so a stored run carries them along. A name that the dialect does not declare is a compile error with a suggestion.
+
+`Ampule.run/2` takes the values with its option `context:`, as a map or a keyword list with exactly the names that the dialect declares. A name too many or too few raises `ArgumentError`, because that is a mistake in the code of the host. A value that the door or its type refuses does not raise. The outcome is `{:error, error, run}` with the reason `:bad_context` and a message such as `the run cannot start: @attempts must be a whole number from 0 to 10, and the host gave 11`, and nothing of the script has run. The values of a context usually come from data, such as a request or a row of a database, and a host that starts runs from data should not have to rescue. **(B24)**
+
+The values cost a step for every part when the run starts (section 9.2).
 
 ### 6.8 Entries
 
@@ -784,7 +797,7 @@ Ampule cannot see what host code does with a value. These points stay with the d
 
 Every stage is bounded and none of them fails by raising. Whatever the text, the caller gets a program or a list of diagnostics.
 
-Elixir's parser gives no place for a value that is written out, such as a number, a text, an atom or a list. The parser is therefore asked to hand every such value over together with its place (its `literal_encoder` option, with `token_metadata` for the quote that a text was written with), so a diagnostic or a report can point at `2` in `x + 2` and not only at the `+`. **(B19)** This costs no measurable parse time.
+Elixir's parser gives no place for a value that is written out, such as a number, a text, an atom or a list. The parser is therefore asked to hand every such value over together with its place (its `literal_encoder` option, with `token_metadata` for the quote that a text was written with), so a diagnostic or a report can point at `2` in `x + 2` and not only at the `+`. **(B19)** A name that is written as `name:` is handed over in the same way, so a mistake in a key is shown at the key. **(B28)** This costs no measurable parse time.
 
 The options of `Ampule.compile/3` are `file:`, the name that diagnostics and reports show for the script; `loader:`, the function that gives the text of a script module (section 5.9); and `limits:`, limits that differ from those of the dialect. They hold while the script is compiled, and they are the limits of every run of the program unless the run is given others (section 9.7). **(B4)**
 
@@ -1140,6 +1153,8 @@ The charges as they are built **(B9)**:
 | `++` | 1 more for every 4 elements of the list on the left, which is the one that is copied |
 | Making a function value | 1 more for every variable it keeps |
 | The result of a run on its way to the host | 1 for every part (section 9.4) |
+| A call of a command | 1 more for every part of the arguments, what the command says it costs with `cost:`, and 1 for every part of the result. A result that is refused as too large is charged the limit `value_parts`, which is the most that was walked. **(B29)** |
+| The context of a run | 1 for every part of its values, when the run starts **(B29)** |
 
 An operation is charged when it is done, so the count can go below zero. The run then pauses before the next node, and the next call pays what is owed (section 8.1).
 
@@ -1440,7 +1455,7 @@ Other messages of the trial: `the pattern on the left does not match {:error, :b
 
 ### 10.4 What the host developer sees in addition
 
-When a command raises, the script author reads only that the command failed, at the line of the call. The report keeps the rest in its `host` part: the module of the exception, its message cut to 300 characters, and up to 8 frames of the host's stack with the number of arguments in place of the arguments. `Ampule.Report.format(report, host: true)` shows it:
+When a command raises, throws or exits, the script author reads only that the command failed, at the line of the call. The report keeps the rest in its `host` part, as text: one line with the kind of the failure and its message, cut to 300 characters, and up to 8 frames of the host's stack with the number of arguments in place of the arguments. The frames end where the interpreter begins. Nothing of what was raised is kept as a term, because an exception and a stack trace can hold whole argument lists. **(B26)** `Ampule.Report.format(report, host: true)` shows it:
 
 ```text
 ** (script error) the command failed inside the host application
@@ -1451,9 +1466,11 @@ When a command raises, the script author reads only that the command failed, at 
     called from the main flow, dialplan.amp:6
     variables there: caller = "abc-555-0100"
     in the host application: ** (ArgumentError) errors were found at the given arguments: * 1st argument: not a textual representation of an integer
-        :erlang.binary_to_integer/1
-        debug_host.ex:19: Tele.area_code/1
+        (erts 17.1.3) :erlang.binary_to_integer/1
+        (my_pbx 1.0.0) lib/my_pbx/dialplan.ex:19: MyPBX.Dialplan.area_code/1
 ```
+
+A result of a command that is refused has a host part as well, without frames: `area_code/1 is declared to give {:ok, text} | :error, and gave 20`.
 
 A wrong answer of the host is reported at the line where the script waits: `the answer of the host cannot be handed to a script: :process_identifier`. When a check of the host refuses a value that holds script atoms, the host part names them (section 6.5).
 
@@ -1628,7 +1645,7 @@ The structs `Ampule.Program`, `Ampule.Report`, `Ampule.Limits` and `Ampule.Diale
 - **No public function raises because of something a script does.** Raising is for misuse by the host (section 8.2).
 - **`inspect` shows no value of a script.** A run, a program and a function value have `Inspect` implementations of their own, such as `#Ampule.Run<paused, 50 steps>`. Whatever options `inspect` is given, and whatever a log line or a crash report prints, nothing that a script holds is walked or shown (rule 14 in section 9.8). **(B11)**
 - **The functions of `Ampule` start no process,** with one exception: `compile/3` parses in a process of its own (section 7.1).
-- **`Ampule.eval/2` is the bare language for a text from a stranger. (P16)** `Ampule.eval("@price * 1.21", context: %{price: 100})` returns `{:ok, 121.0}`. Without a dialect, the names of the context are those of the `context:` option. With the option `dialect:` the text is run in that dialect. A script that asks for an effect in it ends with an error, because nobody answers. It is the shortest way to show the library, and most doctests use it.
+- **`Ampule.eval/2` is the bare language for a text from a stranger. (P16)** `Ampule.eval("@price * 1.21", context: %{price: 100})` returns `{:ok, 121.0}`. Without a dialect, the names of the context are those of the `context:` option. With the option `dialect:` the text is run in that dialect. A script that asks for an effect in it ends with an error, because nobody answers. A script that uses up the steps of its run gives an error with the reason `:out_of_steps`, whose report says where the script was. **(B27)** It is the shortest way to show the library, and most doctests use it.
 
 ## 12. Documentation, demo and testing
 
@@ -1746,6 +1763,18 @@ Milestone 3, values and the door:
 18. **The limit of `++`** (section 9.2). It follows from the rule that no operation makes more than the limit for one value at once (section 9.3), with 16 bytes for an element of a list.
 19. **The place of a value that is written out** (section 7.1), through two more options of the parser.
 20. **How lists, tuples and maps are shown in a report** (section 10.3).
+
+Milestone 4, dialects:
+
+21. **The arguments of a call are measured together** (section 6.2). The alternative is that each argument can be as large as the limit, and then a command with ten parameters is handed ten times the limit.
+22. **A text is any binary** (section 6.4). The alternative is to check every text for valid UTF-8 on its way into a command, which costs time in proportion to its size on every call. Host code that needs valid text checks with `String.valid?/1`.
+23. **The spec of a command** (section 6.4): a parameter of type `atom` can be a script atom, a result of that type is an atom.
+24. **A refused value of the context is an outcome, and a wrong name raises** (section 6.7). The alternative is to raise for both, as for every other mistake of the host. A wrong name is a mistake in code. A wrong value is usually a mistake in data.
+25. **A parameter has no default, and a name is taken once** (section 6.2). A default would be a second way to write an optional argument, next to options. A function of a script with the name of a command would decide by its place in the text which of the two a call means.
+26. **The part for the host developer is text** (section 10.4): the kind and the message in one line, and the frames. The design named the module of the exception as a field of its own. It also covers what a command throws or exits with, and a result that is refused.
+27. **`Ampule.eval/2` gives an error for a script that uses up its steps** (section 11.3). The design did not say what it gives. The alternative is a third form of result for a run that is paused, which a caller of `eval/2` can do nothing with.
+28. **The place of a name written as `name:`** (section 7.1). Until now such a name had the place of the list or the map around it. With `atoms: :declared` a key can be a mistake, and it is shown where it stands.
+29. **The charges of a call and of the context** (section 9.2). The design said that a call costs one step and the size of its arguments and its result. That a refused result is charged the whole limit, and that the context is charged at all, were open.
 
 ## 14. Later
 

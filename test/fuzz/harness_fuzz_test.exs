@@ -57,8 +57,15 @@ defmodule Ampule.Test.HarnessFuzzTest do
       check all behaviour <- behaviour(),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(40) do
+        # A function that does not end is given little time. Any other is given
+        # plenty, so that a busy machine does not make it look like one.
+        timeout = if behaviour == :loop, do: 30, else: 10_000
+
         outcome =
-          Fuzz.guarded(fn -> act(behaviour) end, max_heap_bytes: @max_heap_bytes, timeout: 30)
+          Fuzz.guarded(fn -> act(behaviour) end,
+            max_heap_bytes: @max_heap_bytes,
+            timeout: timeout
+          )
 
         assert expected?(behaviour, outcome), "#{inspect(behaviour)} gave #{inspect(outcome)}"
         assert :erts_debug.flat_size(outcome) < 100 or match?({:return, _}, behaviour)

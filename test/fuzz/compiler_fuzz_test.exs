@@ -13,9 +13,9 @@ defmodule Ampule.CompilerFuzzTest do
   use ExUnitProperties
 
   alias Ampule.Diagnostic
-  alias Ampule.Dialect
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
+  alias Ampule.Test.Toolbox
 
   @moduletag :fuzz
   @moduletag timeout: :infinity
@@ -42,7 +42,7 @@ defmodule Ampule.CompilerFuzzTest do
 
   # Runs in the guarded process, and gives :kept or which rule was broken.
   defp rules(source) do
-    case Ampule.compile(source, %Dialect{}, file: "fuzz.amp") do
+    case Ampule.compile(source, Toolbox, file: "fuzz.amp") do
       {:ok, program} -> program(program, source)
       {:error, [%Diagnostic{} = diagnostic]} -> diagnostic(diagnostic, source)
       _other -> "compile/3 gave neither a program nor a list of one diagnostic"
@@ -50,7 +50,7 @@ defmodule Ampule.CompilerFuzzTest do
   end
 
   defp program(program, source) do
-    {:ok, again} = Ampule.compile(source, %Dialect{}, file: "fuzz.amp")
+    {:ok, again} = Ampule.compile(source, Toolbox, file: "fuzz.amp")
 
     Fuzz.first_broken([
       {"the same text gave another program", fn -> again.hash != program.hash end},
@@ -60,7 +60,9 @@ defmodule Ampule.CompilerFuzzTest do
   end
 
   defp runs?(program) do
-    case Ampule.run(program, limits: [run_steps: 3_000, call_depth: 100, value_bytes: 10_000]) do
+    limits = [run_steps: 3_000, call_depth: 100, value_bytes: 10_000]
+
+    case Ampule.run(program, limits: limits, context: Toolbox.context()) do
       {:done, _value, _run} -> true
       {:paused, :budget, _run} -> true
       {:error, error, _run} -> error.reason != :internal

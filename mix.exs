@@ -93,6 +93,7 @@ defmodule Ampule.MixProject do
       plt_core_path: "_build/plts",
       plt_add_apps: [:ex_unit],
       flags: [:error_handling, :extra_return, :missing_return, :unmatched_returns, :unknown],
+      ignore_warnings: ".dialyzer_ignore.exs",
       list_unused_filters: true
     ]
   end

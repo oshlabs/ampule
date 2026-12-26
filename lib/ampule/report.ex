@@ -41,11 +41,13 @@ defmodule Ampule.Report do
   ```
   """
 
+  alias Ampule.Door
   alias Ampule.Limits
   alias Ampule.Program
   alias Ampule.Render
   alias Ampule.Suggest
   alias Ampule.Symbol
+  alias Ampule.Type
 
   defstruct kind: :error,
             message: "",
@@ -53,7 +55,8 @@ defmodule Ampule.Report do
             at: nil,
             stack: [],
             more_calls: 0,
-            variables: []
+            variables: [],
+            host: nil
 
   @typedoc ~S"""
   A place in a script: the file, the line and the column, and the function it is in,
@@ -78,6 +81,13 @@ defmodule Ampule.Report do
         }
 
   @typedoc ~S"""
+  What happened in the code of the host, for the host developer: one line that says
+  it, and the frames of the host's code where it happened, innermost first. A frame
+  has the number of arguments of a call and never the arguments.
+  """
+  @type host :: %{message: String.t(), stack: [String.t()]}
+
+  @typedoc ~S"""
   A report.
 
   - `:kind`: `:error` for a run that failed, `:paused` for one that can go on, `:done`
@@ -90,6 +100,10 @@ defmodule Ampule.Report do
   - `:more_calls`: how many calls there are beyond those.
   - `:variables`: the variables that can be seen at the place, each with its value as
     text that is cut off. At most 20 are listed.
+  - `:host`: for an error that came out of the code of the host, such as a command
+    that raised, what happened there. It is meant for the host developer and not for
+    the author of the script, since the message of an exception can give away what is
+    inside the host. `format/2` leaves it out unless it is asked for. `nil` otherwise.
   """
   @type t :: %__MODULE__{
           kind: :error | :paused | :done,
@@ -98,7 +112,8 @@ defmodule Ampule.Report do
           at: place | nil,
           stack: [call],
           more_calls: non_neg_integer,
-          variables: [{name :: String.t(), value :: String.t()}]
+          variables: [{name :: String.t(), value :: String.t()}],
+          host: host | nil
         }
 
   @max_calls 25
@@ -113,6 +128,7 @@ defmodule Ampule.Report do
 
   - `:source`: the text of the script. With it, the text shows the line of the script
     with a marker under the place.
+  - `:host`: `true` to show the part for the host developer as well.
 
   ## Examples
 
@@ -140,7 +156,7 @@ defmodule Ampule.Report do
   """
   @spec format(t, keyword) :: String.t()
   def format(%__MODULE__{} = report, opts \\ []) when is_list(opts) do
-    opts = Keyword.validate!(opts, source: nil)
+    opts = Keyword.validate!(opts, source: nil, host: false)
 
     head =
       case report.kind do
@@ -156,7 +172,8 @@ defmodule Ampule.Report do
         at_lines(report.at, opts[:source]) ++
         Enum.map(report.stack, &call_line/1) ++
         more_lines(report.more_calls) ++
-        variable_lines(report.variables)
+        variable_lines(report.variables) ++
+        host_lines(opts[:host] == true && report.host)
 
     Enum.join(lines, "\n")
   end
@@ -192,6 +209,11 @@ defmodule Ampule.Report do
         | Enum.map(variables, fn {name, value} -> "        #{name} = #{value}" end)
       ]
   end
+
+  defp host_lines(%{message: message, stack: stack}),
+    do: ["    in the host application: " <> message | Enum.map(stack, &("        " <> &1))]
+
+  defp host_lines(_none), do: []
 
   @doc false
   # The lines that show a place: file, line and column, the function it is in when
@@ -416,6 +438,30 @@ defmodule Ampule.Report do
   defp sentence(:result_cannot_leave, [a], _limits),
     do: "the script ends with #{show(a)}, and a function cannot leave a script"
 
+  defp sentence(:bad_argument, [label, name, type, value], _limits)
+       when is_binary(label) and is_atom(name),
+       do: "#{label}: #{name} must be #{Type.words(type)}, but this is #{show(value)}"
+
+  defp sentence(:argument_too_large, [label, name], limits)
+       when is_binary(label) and is_atom(name) do
+    "#{label}: up to #{name}, the arguments have more than #{limits.value_parts} parts, " <>
+      "and a command cannot be handed that much"
+  end
+
+  defp sentence(:argument_cannot_leave, [label, name, value], _limits)
+       when is_binary(label) and is_atom(name) do
+    "#{label}: #{name} is #{show(value)}, and a function cannot be handed to a command"
+  end
+
+  defp sentence(:command_failed, [_label, _host], _limits),
+    do: "the command failed inside the host application"
+
+  defp sentence(:bad_result, [label, :type, _host], _limits) when is_binary(label),
+    do: "the command #{label} gave a result that is not what its dialect declares"
+
+  defp sentence(:bad_result, [label, refusal, _host], _limits) when is_binary(label),
+    do: "the result of #{label} cannot be handed to a script: #{Door.words(refusal)}"
+
   defp sentence(_reason, _values, _limits),
     do: "the interpreter failed. That is a mistake in Ampule, not in the script"
 
@@ -440,6 +486,13 @@ defmodule Ampule.Report do
   end
 
   def hint(_reason, _values), do: nil
+
+  @doc false
+  # The part for the host developer, for the reasons that have one.
+  @spec host(atom, [term]) :: host | nil
+  def host(:command_failed, [_label, %{message: _, stack: _} = host]), do: host
+  def host(:bad_result, [_label, _why, %{message: _, stack: _} = host]), do: host
+  def host(_reason, _values), do: nil
 
   defp closest(name, named) do
     case Suggest.closest(name, Enum.map(named, &elem(&1, 0))) do

@@ -3,7 +3,29 @@
 # calls. What counts is how many times slower a script is than the same loop in
 # Elixir, and how many steps the interpreter takes in a second.
 #
+# One script calls a command of a dialect in a loop, to see what a call into the
+# host costs on top of the steps around it.
+#
 #     mix bench bench/machine_bench.exs
+
+defmodule Ampule.Bench.Dialect do
+  @moduledoc false
+  use Ampule.Dialect
+
+  context step: 1..10, name: text
+
+  defcommand add(sum :: 0..1_000_000_000, more :: 0..1_000) :: integer do
+    sum + more
+  end
+
+  defcommand label(row :: %{id: 0..1_000_000, tags: [atom]}) :: text do
+    "row #{row.id} has #{length(row.tags)} tags"
+  end
+
+  defcommand lookup(key :: text(max: 64), opts :: [default: any, deep: boolean]) :: any do
+    Keyword.get(opts, :default, key)
+  end
+end
 
 defmodule Ampule.Bench.Machine do
   @moduledoc false
@@ -79,6 +101,33 @@ defmodule Ampule.Bench.Machine do
   classify(100_000, %{fizz: 0, one: 0, other: 0})
   """
 
+  # A call of a command with every round, and a value of the context.
+  @commands """
+  def walk(n, sum) do
+    if n == 0, do: sum, else: walk(n - 1, add(sum, @step))
+  end
+
+  walk(100_000, 0)
+  """
+
+  # The same loop without the command.
+  @no_commands """
+  def walk(n, sum) do
+    if n == 0, do: sum, else: walk(n - 1, sum + 3)
+  end
+
+  walk(100_000, 0)
+  """
+
+  # A command that is handed a map and gives a text.
+  @rows ~S"""
+  def walk(n, last) do
+    if n == 0, do: last, else: walk(n - 1, label(%{id: n, tags: [:new, :open], name: last}))
+  end
+
+  walk(20_000, "")
+  """
+
   @scripts [
     count_down: @count_down,
     fib: @fib,
@@ -97,6 +146,25 @@ defmodule Ampule.Bench.Machine do
 
       {Atom.to_string(name), program}
     end
+  end
+
+  @doc "The scripts that call commands, compiled in the dialect of this file."
+  @spec programs_of_the_dialect() :: %{String.t() => Ampule.Program.t()}
+  def programs_of_the_dialect do
+    for {name, source} <- [commands: @commands, no_commands: @no_commands, rows: @rows],
+        into: %{} do
+      {:ok, program} =
+        Ampule.compile(source, Ampule.Bench.Dialect, limits: [run_steps: 100_000_000])
+
+      {Atom.to_string(name), program}
+    end
+  end
+
+  @doc "Runs a program of the dialect in one call."
+  @spec with_context(Ampule.Program.t()) :: term
+  def with_context(program) do
+    {:done, value, _run} = Ampule.run(program, context: %{step: 3, name: "bench"})
+    value
   end
 
   @doc "Runs a program in one call."
@@ -124,6 +192,11 @@ end
 alias Ampule.Bench.Machine
 
 programs = Machine.programs()
+in_dialect = Machine.programs_of_the_dialect()
+sum = 100_000 * 3
+^sum = Machine.with_context(in_dialect["commands"])
+^sum = Machine.with_context(in_dialect["no_commands"])
+"row 1 has 2 tags" = Machine.with_context(in_dialect["rows"])
 
 for {name, program} <- Enum.sort(programs) do
   IO.puts("#{name}: #{Machine.steps(program)} steps")
@@ -157,6 +230,15 @@ Benchee.run(
       Machine.whole(programs["map"])
     end,
     "100,000 tuples and maps matched by a case" => fn -> Machine.whole(programs["patterns"]) end,
+    "100,000 calls of a command of two numbers" => fn ->
+      Machine.with_context(in_dialect["commands"])
+    end,
+    "the same loop with + in place of the command" => fn ->
+      Machine.with_context(in_dialect["no_commands"])
+    end,
+    "20,000 calls of a command that is handed a map" => fn ->
+      Machine.with_context(in_dialect["rows"])
+    end,
     "the door: 5,000 rows of the host go in" => fn ->
       {:ok, _value, _parts} = Ampule.Door.admit(rows, names, limits)
     end,
@@ -173,6 +255,10 @@ Benchee.run(
           "fib(10) + count(10, 0)\n",
         %Ampule.Dialect{}
       )
+    end,
+    "compile a script of 2 lines in a dialect with commands" => fn ->
+      {:ok, _program} =
+        Ampule.compile("x = add(1, @step)\nlookup(@name, default: x)", Ampule.Bench.Dialect)
     end,
     "compile 14,000 variables, each of them read (200 kB)" => fn ->
       {:ok, _program} = Ampule.compile(many_names, %Ampule.Dialect{})

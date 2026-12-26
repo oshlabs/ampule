@@ -53,11 +53,20 @@ defmodule Ampule.Test.Script do
   end
 
   @doc """
-  Runs a script to its end and gives its result. The options go to `Ampule.run/2`.
+  Runs a script to its end and gives its result. The script is in the bare language,
+  or in the dialect given with `dialect:`. The other options go to `Ampule.run/2`.
+
+  ## Examples
+
+      iex> Ampule.Test.Script.value!("@price * 2", dialect: %Ampule.Dialect{context: [price: :any]}, context: %{price: 21})
+      42
+
   """
   @spec value!(String.t(), keyword) :: term
   def value!(source, opts \\ []) do
-    case source |> compile!() |> Ampule.run(opts) do
+    {dialect, opts} = Keyword.pop(opts, :dialect, %Dialect{})
+
+    case source |> compile!(dialect: dialect) |> Ampule.run(opts) do
       {:done, value, _run} ->
         value
 
@@ -67,11 +76,14 @@ defmodule Ampule.Test.Script do
   end
 
   @doc """
-  Runs a script that must fail, and gives its error. The options go to `Ampule.run/2`.
+  Runs a script that must fail, and gives its error. The options are those of
+  `value!/2`.
   """
   @spec error!(String.t(), keyword) :: Error.t()
   def error!(source, opts \\ []) do
-    case source |> compile!() |> Ampule.run(opts) do
+    {dialect, opts} = Keyword.pop(opts, :dialect, %Dialect{})
+
+    case source |> compile!(dialect: dialect) |> Ampule.run(opts) do
       {:error, %Error{} = error, _run} ->
         error
 

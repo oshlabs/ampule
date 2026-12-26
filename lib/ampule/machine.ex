@@ -28,6 +28,7 @@ defmodule Ampule.Machine do
   #     {:build, node, rest, values}      the parts of a tuple, a list or a map
   #     {:field, node}                    the map of map.name is being worked on
   #     {:args, node, rest, values}       the arguments of a call
+  #     {:cargs, node, rest, values}      the arguments of a call of a command
   #     {:applyf, node}                   the function of f.(x) is being worked on
   #     {:applya, node, function, rest, values}
   #     {:ret, variables, call}           a call returns to its caller
@@ -45,14 +46,17 @@ defmodule Ampule.Machine do
   import Bitwise, only: [bsl: 2, bsr: 2]
   import Ampule.Walk, only: [is_key: 1, is_plain_map: 1]
 
+  alias Ampule.Command
   alias Ampule.Function
   alias Ampule.Limits
   alias Ampule.Symbol
   alias Ampule.Walk
 
   # What stays the same for the whole of a call is in one tuple, "m": the nodes,
-  # the functions, the first whole number that is too large, and the limits on
-  # the depth of calls, the size of a value and the parts of a comparison.
+  # the functions, the first whole number that is too large, the limits on the
+  # depth of calls, the size of a value and the parts of a comparison, what a
+  # call of a command needs (the vocabulary by name and all the limits), and the
+  # values of the context.
   defmacrop node_at(m, id) do
     quote do: :erlang.element(unquote(id) + 1, :erlang.element(1, unquote(m)))
   end
@@ -65,6 +69,8 @@ defmodule Ampule.Machine do
   defmacrop call_depth(m), do: quote(do: :erlang.element(4, unquote(m)))
   defmacrop value_bytes(m), do: quote(do: :erlang.element(5, unquote(m)))
   defmacrop compare_parts(m), do: quote(do: :erlang.element(6, unquote(m)))
+  defmacrop door(m), do: quote(do: :erlang.element(7, unquote(m)))
+  defmacrop context(m), do: quote(do: :erlang.element(8, unquote(m)))
 
   @typedoc "Where a run stands between two steps."
   @type state ::
@@ -81,7 +87,7 @@ defmodule Ampule.Machine do
 
   @doc "The state of a run that has not done anything yet."
   @spec start(tuple) :: state
-  def start({_nodes, functions, main}) do
+  def start({_nodes, functions, main, _names}) do
     {0, [{[], nil, body}]} = elem(functions, main)
     {:eval, body, %{}, [], 0}
   end
@@ -92,12 +98,18 @@ defmodule Ampule.Machine do
   The count that comes back is what is left of them. It is below zero when the
   last operation cost more than was left.
   """
-  @spec run(tuple, Limits.t(), state, integer) :: result
-  def run({nodes, functions, _main}, %Limits{} = limits, {:eval, id, env, k, depth}, steps)
-      when is_integer(steps) do
+  @spec run(tuple, Limits.t(), map, state, integer) :: result
+  def run(
+        {nodes, functions, _main, names},
+        %Limits{} = limits,
+        context,
+        {:eval, id, env, k, depth},
+        steps
+      )
+      when is_integer(steps) and is_map(context) do
     m =
       {nodes, functions, bsl(1, limits.integer_bits), limits.call_depth, limits.value_bytes,
-       limits.compare_parts}
+       limits.compare_parts, {names, limits}, context}
 
     eval(id, env, k, steps, depth, m)
   rescue
@@ -190,6 +202,20 @@ defmodule Ampule.Machine do
   defp node(id, env, k, gas, depth, m, {:interp, [first | rest]}),
     do: eval(first, env, [{:interp, id, rest, [], 0} | k], gas, depth, m)
 
+  defp node(id, env, k, gas, depth, m, {:command, spec, []}),
+    do: command(spec, [], env, k, gas, depth, m, id)
+
+  defp node(id, env, k, gas, depth, m, {:command, _spec, [first | rest]}),
+    do: eval(first, env, [{:cargs, id, rest, []} | k], gas, depth, m)
+
+  # @name
+  defp node(id, env, k, gas, depth, m, {:context, name}) do
+    case context(m) do
+      %{^name => value} -> cont(value, env, k, gas, depth, m)
+      _missing -> {:error, :internal, [], {id, env, k}, gas}
+    end
+  end
+
   # and, or, && and ||
   defp node(id, env, k, gas, depth, m, {_logic, left, _right}),
     do: eval(left, env, [{:logic, id} | k], gas, depth, m)
@@ -227,6 +253,14 @@ defmodule Ampule.Machine do
 
   defp cont(value, _env, [{:ret, caller_env, _call} | k], gas, depth, m),
     do: cont(value, caller_env, k, gas, depth - 1, m)
+
+  defp cont(value, env, [{:cargs, id, [], values} | k], gas, depth, m) do
+    {:command, spec, _args} = node_at(m, id)
+    command(spec, :lists.reverse(values, [value]), env, k, gas, depth, m, id)
+  end
+
+  defp cont(value, env, [{:cargs, id, [next | rest], values} | k], gas, depth, m),
+    do: eval(next, env, [{:cargs, id, rest, [value | values]} | k], gas, depth, m)
 
   # The last statement of a block leaves no frame, so that a call in it can be
   # a call in tail position.
@@ -406,6 +440,17 @@ defmodule Ampule.Machine do
 
   defp apply_value(other, env, k, gas, _depth, _m, id, _args),
     do: {:error, :not_a_function, [other], {id, env, k}, gas}
+
+  # A call of a command of the dialect: the code of the host runs, between two
+  # steps of the script.
+  defp command(spec, args, env, k, gas, depth, m, id) do
+    {names, limits} = door(m)
+
+    case Command.call(spec, args, names, limits) do
+      {:ok, value, cost} -> cont(value, env, k, gas - cost, depth, m)
+      {:error, reason, values, cost} -> {:error, reason, values, {id, env, k}, gas - cost}
+    end
+  end
 
   # Goes into the body of a function, with the variables that its parameters
   # bound.

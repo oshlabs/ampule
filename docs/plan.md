@@ -31,9 +31,10 @@ This plan builds the library described in [design.md](design.md), in milestones 
    - Builds: lists, tuples, maps, patterns, atoms in two forms, sealed values, the door, the counted walk.
    - Done when: the door agrees with a separately written checker on random terms, and no test adds an atom to the VM.
    - Open: the choices made while building it are listed at the end of design section 13 and have not been reviewed.
-4. **Dialects**
+4. **Dialects** (done)
    - Builds: `use Ampule.Dialect`, `defcommand` with types, `context`, `vocabulary`, features, the generated reference, `Ampule.eval`.
    - Done when: wrong arguments are refused before a command runs, and a command that raises gives a report with the part for the host developer.
+   - Open: the choices made while building it are listed at the end of design section 13 and have not been reviewed. A dialect can already name the features `:with`, `:import`, `:raise`, `:regex` and `:bits`, whose constructs come with milestones 6, 10 and 11. The option `library:` comes with milestone 7.
 5. **Effects and snapshots**
    - Builds: `defeffect`, requests, `resume`, `drive`, quotas, the budget for the life of a run, `grant`, `dump` and `load` with the full check and the signature, stored programs.
    - Done when: the document flow, with a map in place of the document, parks at a review, is stored, and finishes in a second Erlang VM that is started separately; damaged snapshots are refused without an exception.

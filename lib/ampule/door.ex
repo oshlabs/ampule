@@ -72,6 +72,26 @@ defmodule Ampule.Door do
     {:refused, reason} -> {:error, reason}
   end
 
+  @doc ~S"""
+  A refusal in words, to follow "... cannot be handed to a script: ".
+  """
+  @spec words(refusal) :: String.t()
+  def words(:too_large), do: "it is larger than the limits allow"
+  def words(:whole_number_too_large), do: "it holds a whole number over the limit"
+  def words(:bitstring), do: "it holds bits that are not whole bytes"
+  def words(:improper_list), do: "it holds a list that does not end in a list"
+  def words(:same_name_twice), do: "it holds a map in which one name is two keys"
+  def words(:invalid_symbol), do: "it holds an Ampule.Symbol that is not a name"
+  def words(:struct), do: "it holds a struct"
+  def words(:process_identifier), do: "it holds a process identifier"
+  def words(:reference), do: "it holds a reference"
+  def words(:port), do: "it holds a port"
+  def words(:function), do: "it holds a function"
+  def words(:other), do: "it holds something that is not data"
+
+  def words(:map_key),
+    do: "it holds a map with a key that is not a number, an atom or a text"
+
   @spec refuse(refusal) :: no_return
   defp refuse(reason), do: throw({:refused, reason})
 

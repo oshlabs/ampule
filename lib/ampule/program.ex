@@ -35,7 +35,7 @@ defmodule Ampule.Program do
   defstruct [:hash, :dialect, :file, :code, :debug, warnings: [], format: @format]
 
   @typedoc "The code of a program. A host must not rely on what is inside."
-  @opaque code :: {nodes :: tuple, functions :: tuple, main :: non_neg_integer}
+  @opaque code :: {nodes :: tuple, functions :: tuple, main :: non_neg_integer, names :: map}
 
   @typedoc "What error reports need: places in the text and names. A host must not rely on what is inside."
   @opaque debug :: map
@@ -69,10 +69,11 @@ defmodule Ampule.Program do
   @doc false
   @spec new(Dialect.t(), String.t() | nil, tuple, map) :: t
   def new(%Dialect{} = dialect, file, code, debug) when is_tuple(code) and is_map(debug) do
-    # The compiler gives the code with every atom of the script as its name. That
-    # is what the hash covers, so a program is the same program in every dialect.
-    # What runs has each name in its form for this dialect.
-    linked = Compiler.link(code, Dialect.names(dialect))
+    # The compiler gives the code with every atom of the script as its name, and
+    # every command as its name. That is what the hash covers, so a program is the
+    # same program in every dialect that has what it uses. What runs has each
+    # name in its form for this dialect.
+    linked = Compiler.link(code, Dialect.names(dialect), Dialect.calls(dialect))
     %__MODULE__{hash: hash(code), dialect: dialect, file: file, code: linked, debug: debug}
   end
 
@@ -82,7 +83,7 @@ defmodule Ampule.Program do
     do: :crypto.hash(:sha256, :erlang.term_to_binary({@format, code}, minor_version: 2))
 
   @doc false
-  @spec code(t) :: {nodes :: tuple, functions :: tuple, main :: non_neg_integer}
+  @spec code(t) :: {nodes :: tuple, functions :: tuple, main :: non_neg_integer, names :: map}
   def code(%__MODULE__{code: code}), do: code
 
   @doc false

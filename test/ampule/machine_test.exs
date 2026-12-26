@@ -17,14 +17,17 @@ defmodule Ampule.MachineTest do
     assert env == %{}
   end
 
-  test "run/4 gives what is left of the steps" do
+  test "run/5 gives what is left of the steps" do
     program = compile!("1 + 2")
     start = Machine.start(program.code)
 
-    assert Machine.run(program.code, %Limits{}, start, 10) == {:done, 3, 7}
-    assert {:paused, {:eval, _, _, _, 0}, 0} = Machine.run(program.code, %Limits{}, start, 2)
-    assert {:paused, ^start, 0} = Machine.run(program.code, %Limits{}, start, 0)
-    assert {:paused, ^start, -5} = Machine.run(program.code, %Limits{}, start, -5)
+    assert Machine.run(program.code, %Limits{}, %{}, start, 10) == {:done, 3, 7}
+
+    assert {:paused, {:eval, _, _, _, 0}, 0} =
+             Machine.run(program.code, %Limits{}, %{}, start, 2)
+
+    assert {:paused, ^start, 0} = Machine.run(program.code, %Limits{}, %{}, start, 0)
+    assert {:paused, ^start, -5} = Machine.run(program.code, %Limits{}, %{}, start, -5)
   end
 
   test "a function value holds the variables that its body reads, and no others" do
@@ -35,7 +38,7 @@ fn x -> x + a + c end|)
     start = Machine.start(program.code)
 
     assert {:done, %Ampule.Function{arity: 1, env: kept}, _left} =
-             Machine.run(program.code, %Limits{}, start, 100)
+             Machine.run(program.code, %Limits{}, %{}, start, 100)
 
     assert Enum.sort(Map.values(kept)) == [1, 3]
   end
@@ -43,7 +46,7 @@ fn x -> x + a + c end|)
   test "a state that the machine did not make ends as an error of fixed size, not as an exception" do
     program = compile!("x = 1\nx + 2")
     big = String.duplicate("x", 100_000)
-    {nodes, _functions, _main} = program.code
+    {nodes, _functions, _main, _names} = program.code
     variable = Enum.find_index(Tuple.to_list(nodes), &match?({:var, _slot}, &1))
 
     for state <- [
@@ -57,7 +60,7 @@ fn x -> x + a + c end|)
           {:eval, 0, %{0 => big}, [{:seq, 0, 99}], 0},
           {:eval, 0, big, [{:match, 0}], 0}
         ] do
-      result = Machine.run(program.code, %Limits{}, state, 100)
+      result = Machine.run(program.code, %Limits{}, %{}, state, 100)
 
       assert {:error, :internal, [], _place, _left} = result
       # Nothing of what the state held is carried out with the error.
@@ -86,7 +89,7 @@ fn x -> x + a + c end|)
   test "a run that fails inside the interpreter is reported as such" do
     program = compile!("x = 1\nx + 2")
     {:paused, :slice, run} = Ampule.run(program, steps: 1)
-    broken = %{run | state: {{:eval, 9_999, %{}, [], 0}, 0}}
+    broken = %{run | state: {{{:eval, 9_999, %{}, [], 0}, 0}, %{}}}
 
     assert {:error, error, failed} = Ampule.continue(broken)
     assert error.reason == :internal

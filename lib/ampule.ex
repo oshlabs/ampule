@@ -10,10 +10,12 @@ defmodule Ampule do
   > #### Under construction {: .warning}
   >
   > The [design](design.md) describes the whole library, and the [plan](plan.md) says how
-  > far the work is. What exists is the core and its values: a script of numbers, text,
-  > atoms, lists, tuples, maps, variables, patterns, `if`, `case`, `def` and `fn` can be
-  > compiled and run, paused after any number of steps and continued, and every error
-  > says where in the script it happened.
+  > far the work is. What exists is the core, its values and dialects: a script of
+  > numbers, text, atoms, lists, tuples, maps, variables, patterns, `if`, `case`, `def`
+  > and `fn` can be compiled and run, paused after any number of steps and continued,
+  > and every error says where in the script it happened. An application can declare
+  > the commands and the context of its own dialect. Effects, stored runs, the library
+  > and script modules come with the next milestones.
 
   ## Compiling and running
 
@@ -89,12 +91,57 @@ defmodule Ampule do
   ends the run with an error. So the result of a run that is done can be compared, sent
   and stored like any other term of its size.
 
+  ## Dialects
+
+  A dialect is a module that uses `Ampule.Dialect`. It declares the commands that its
+  scripts can call, which are functions of the module, and the context: the values that
+  the host gives a run when it starts, which a script reads with `@name`.
+
+      iex> defmodule MyApp.Dialplan do
+      ...>   use Ampule.Dialect
+      ...>
+      ...>   context caller: text(max: 32), attempts: 0..10
+      ...>
+      ...>   @doc "The country of a number, by its prefix."
+      ...>   defcommand country(number :: text(max: 32)) :: :nl | :be | :unknown do
+      ...>     case number do
+      ...>       "+31" <> _rest -> :nl
+      ...>       "+32" <> _rest -> :be
+      ...>       _other -> :unknown
+      ...>     end
+      ...>   end
+      ...> end
+      iex> source = ~S\"""
+      ...> case country(@caller) do
+      ...>   :nl -> "welcome"
+      ...>   _ -> "the office is closed"
+      ...> end
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, MyApp.Dialplan)
+      iex> {:done, "welcome", _run} = Ampule.run(program, context: %{caller: "+31201234567", attempts: 0})
+      iex> {:done, "the office is closed", _run} = Ampule.run(program, context: %{caller: "+1555", attempts: 0})
+      iex> {:error, error} = Ampule.eval("country(1555)", dialect: MyApp.Dialplan, context: %{caller: "", attempts: 0})
+      iex> error.message
+      "country/1: number must be a text of at most 32 bytes, but this is 1555"
+
+  The last script calls the command with a number. The signature of a command is checked
+  on every call, before the body of the command runs, and its result is checked on the
+  way back. So the code of a command is handed what it declares, whatever a script does.
+
+  `eval/2`, which the last lines use, compiles a script and runs it to its end in one
+  call. `Ampule.Dialect` describes the declarations, the types and the options of a
+  dialect.
+
   ## Errors
 
   A mistake in the text of a script is found by `compile/3` and comes back as a list of
   `Ampule.Diagnostic`. A mistake that shows only while the script runs ends the run with
   an `Ampule.Error`, whose report says where it happened, which calls led there and what
   the variables held. `where/1` gives the same kind of report for a run that is paused.
+
+  A command that raises ends the run with an error too. What it raised is kept in the
+  report for the host developer, apart from what the author of the script is shown: see
+  `Ampule.Report`.
 
   No function of this module raises because of something a script does. They raise
   `ArgumentError` for a mistake of the host: an option that does not exist, or
@@ -109,9 +156,11 @@ defmodule Ampule do
   alias Ampule.Limits
   alias Ampule.Machine
   alias Ampule.Program
+  alias Ampule.Render
   alias Ampule.Report
   alias Ampule.Run
   alias Ampule.Syntax
+  alias Ampule.Type
 
   @typedoc "A dialect: a module that uses `Ampule.Dialect`, or its description."
   @type dialect :: module | Dialect.t()
@@ -196,6 +245,14 @@ defmodule Ampule do
   - `:steps`: the most steps this call may take. Without it the call runs until the
     script ends or the budget of the run is used up.
   - `:limits`: limits for this run that differ from those of the program.
+  - `:context`: the values that the script reads with `@name`, as a map or a keyword
+    list. It has a value for every name that the dialect declares with
+    `Ampule.Dialect.context/1`, and no others.
+
+  Raises `ArgumentError` for a context with a name that the dialect does not have, or
+  without one that it has. A value that is not what the dialect declares for its name
+  is no reason to raise, since it may well depend on what the host was sent: the run
+  ends with an error before it has taken a step.
 
   ## Examples
 
@@ -207,13 +264,172 @@ defmodule Ampule do
       iex> run.status
       :paused
 
+      iex> dialect = %Ampule.Dialect{context: [price: {:integer, 0, 1_000}]}
+      iex> {:ok, program} = Ampule.compile("@price * 2", dialect)
+      iex> {:done, 84, _run} = Ampule.run(program, context: %{price: 42})
+      iex> {:error, error, _run} = Ampule.run(program, context: %{price: "42"})
+      iex> error.message
+      ~S(the run cannot start: @price must be a whole number from 0 to 1000, and the host gave "42")
+
   """
   @spec run(Program.t(), keyword) :: outcome
   def run(%Program{} = program, opts \\ []) when is_list(opts) do
-    opts = Keyword.validate!(opts, steps: nil, limits: [])
+    opts = Keyword.validate!(opts, steps: nil, limits: [], context: %{})
+    limits = Limits.merge(program.dialect.limits, opts[:limits])
+    steps = steps!(opts[:steps])
+    given = given!(program.dialect, opts[:context])
+    names = elem(Program.code(program), 3)
 
-    run = Run.new(program, Limits.merge(program.dialect.limits, opts[:limits]))
-    advance(run, steps!(opts[:steps]))
+    case context(program.dialect.context, given, names, limits, %{}, 0) do
+      {:ok, values, parts} ->
+        advance(Run.new(program, limits, values, parts), steps)
+
+      {:error, message} ->
+        report = %Report{kind: :error, message: message}
+        error = %Error{reason: :bad_context, message: message, report: report}
+        run = Run.new(program, limits, %{}, 0)
+        {:error, error, Run.keep(run, :failed, {:failed, report}, 0)}
+    end
+  end
+
+  # The context as the host gave it, by name. A name that the dialect does not
+  # have, or a missing one, is a mistake in the code of the host.
+  defp given!(dialect, given) when is_map(given) or is_list(given) do
+    given =
+      if is_list(given) and not Keyword.keyword?(given),
+        do: raise(ArgumentError, "the option :context takes a map or a keyword list"),
+        else: Map.new(given)
+
+    declared = Keyword.keys(dialect.context)
+    listed = Enum.map_join(declared, ", ", &inspect/1)
+
+    case {Map.keys(given) -- declared, declared -- Map.keys(given)} do
+      {[], []} ->
+        given
+
+      {[unknown | _], _missing} when declared == [] ->
+        raise ArgumentError,
+              "this dialect has no context, and the option :context has #{show_name(unknown)}"
+
+      {[unknown | _], _missing} ->
+        raise ArgumentError,
+              "the context of this dialect has no #{show_name(unknown)}. It has #{listed}"
+
+      {[], [missing | _]} ->
+        raise ArgumentError,
+              "the context needs a value for #{inspect(missing)}. The dialect declares #{listed}"
+    end
+  end
+
+  defp given!(_dialect, _other),
+    do: raise(ArgumentError, "the option :context takes a map or a keyword list")
+
+  defp show_name(name), do: inspect(name, limit: 5, printable_limit: 60)
+
+  # Every value of the context passes the door and is checked against its type,
+  # in the order of the declaration. What comes out is the context by name, as
+  # the script reads it, and the parts that were taken in.
+  defp context([], _given, _names, _limits, values, parts), do: {:ok, values, parts}
+
+  defp context([{name, type} | rest], given, names, limits, values, parts) do
+    case Door.admit(Map.fetch!(given, name), names, limits) do
+      {:ok, value, more} ->
+        if Type.check(type, value) do
+          values = Map.put(values, Atom.to_string(name), value)
+          context(rest, given, names, limits, values, parts + more)
+        else
+          {:error,
+           "the run cannot start: @#{name} must be #{Type.words(type)}, " <>
+             "and the host gave #{Render.text(value, 60)}"}
+        end
+
+      {:error, refusal} ->
+        {:error,
+         "the run cannot start: @#{name} cannot be handed to a script: #{Door.words(refusal)}"}
+    end
+  end
+
+  @doc ~S"""
+  Compiles a script and runs it to its end, in one call.
+
+  This is the shortest way from a text to its value: for a formula that a user typed,
+  for a test, for trying the language. It gives the result of the script, or what is
+  wrong: the diagnostics of the compiler, or the error that ended the run.
+
+  Without a dialect the script is in the bare language, and reads the values of the
+  option `:context` with `@name`. A script that uses up the steps of its run ends with
+  an error here, since nothing of the run is kept that could go on.
+
+  ## Options
+
+  - `:context`: the values that the script reads with `@name`, as for `run/2`.
+  - `:dialect`: the dialect of the script. Its context then says which names there are.
+  - `:limits`: limits that differ from those of the dialect.
+  - `:file`: the name that diagnostics and reports show for the script.
+
+  ## Examples
+
+      iex> Ampule.eval("@price * 1.21", context: %{price: 100})
+      {:ok, 121.0}
+
+      iex> {:error, error} = Ampule.eval("@price * 1.21", context: %{price: "100"})
+      iex> error.message
+      ~S(arithmetic needs numbers, but this is "100" and 1.21)
+
+      iex> {:error, [diagnostic]} = Ampule.eval("@price *", context: %{price: 100})
+      iex> diagnostic.message
+      "syntax error: the text ends where more is expected"
+
+      iex> {:error, error} = Ampule.eval("def loop(n), do: loop(n + 1)\nloop(0)", limits: [run_steps: 500])
+      iex> {error.reason, error.message}
+      {:out_of_steps, "the script used up the 500 steps of its run"}
+
+  """
+  @spec eval(source, keyword) :: {:ok, term} | {:error, Error.t() | [Diagnostic.t(), ...]}
+  def eval(source, opts \\ []) when is_binary(source) and is_list(opts) do
+    opts = Keyword.validate!(opts, context: %{}, dialect: nil, limits: [], file: nil)
+
+    dialect =
+      case opts[:dialect] do
+        nil -> %Dialect{context: for({name, _value} <- pairs!(opts[:context]), do: {name, :any})}
+        dialect -> dialect
+      end
+
+    with {:ok, program} <- compile(source, dialect, file: opts[:file], limits: opts[:limits]) do
+      case run(program, context: opts[:context]) do
+        {:done, value, _run} -> {:ok, value}
+        {:error, error, _run} -> {:error, error}
+        {:paused, _why, run} -> {:error, out_of_steps(run)}
+      end
+    end
+  end
+
+  defp pairs!(context) do
+    pairs =
+      cond do
+        is_map(context) -> Map.to_list(context)
+        Keyword.keyword?(context) -> context
+        true -> raise ArgumentError, "the option :context takes a map or a keyword list"
+      end
+
+    case Enum.find(pairs, fn {name, _value} -> not is_atom(name) end) do
+      nil ->
+        pairs
+
+      {name, _value} ->
+        raise ArgumentError,
+              "the names of the context are atoms, as in %{price: 5}, got: #{show_name(name)}"
+    end
+  end
+
+  defp out_of_steps(run) do
+    message = "the script used up the #{run.limits.run_steps} steps of its run"
+
+    %Error{
+      reason: :out_of_steps,
+      message: message,
+      report: %{where(run) | kind: :error, message: message}
+    }
   end
 
   @doc ~S"""
@@ -374,7 +590,8 @@ defmodule Ampule do
 
       true ->
         granted = min(call, budget)
-        result = Machine.run(Program.code(run.program), run.limits, machine, granted)
+        code = Program.code(run.program)
+        result = Machine.run(code, run.limits, Run.context(run), machine, granted)
         finish(result, run, run.steps + granted)
     end
   end
@@ -412,6 +629,7 @@ defmodule Ampule do
   defp failed(reason, values, place, run, steps) do
     message = words(reason, values, run.limits)
     report = report(run.program, :error, message, hint(reason, values), place)
+    report = %{report | host: Report.host(reason, values)}
     error = %Error{reason: reason, message: message, report: report}
     {:error, error, Run.keep(run, :failed, {:failed, report}, steps)}
   end
@@ -445,7 +663,7 @@ defmodule Ampule do
 
   # Where a script stands when it has ended: at its last statement.
   defp last_statement(program) do
-    {nodes, functions, main} = Program.code(program)
+    {nodes, functions, main, _names} = Program.code(program)
     {0, [{[], nil, body}]} = elem(functions, main)
 
     case elem(nodes, body) do

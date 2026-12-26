@@ -32,6 +32,7 @@ defmodule Ampule.Syntax do
     `%{key => value}` and `%{map | key => value}`. A pair is `{key, value}`.
   - `{:pin, position, form}`: `^name`
   - `{:variable, position, name}`
+  - `{:context, position, name}`: `@name`
   - `{:call, position, name, arguments, blocks}`: `f(x)`. The blocks are `nil`, or a
     list of `{"do", form}` and the like for a call that ends in `do ... end`.
   - `{:apply, position, function, arguments}`: `f.(x)`
@@ -140,9 +141,10 @@ defmodule Ampule.Syntax do
   # its place, and what this function returns takes the place of the value in
   # the tree. So every such value is wrapped, to keep its place.
   #
-  # Two kinds stay as they are, because the parser and this module look for them
-  # in the tree: the words of a block that is written with do and end, and a name
-  # that is written as "name:".
+  # One kind stays as it is, because the parser and this module look for it in
+  # the tree: the words of a block that is written with do and end. A name that
+  # is written as "name:" is wrapped like any other atom, so that a mistake in
+  # it is shown where it stands.
   #
   # 'abc' is a list of numbers in Elixir, and comes as one. What tells it from a
   # list in brackets is the quote it was written with, so it is marked here.
@@ -154,11 +156,8 @@ defmodule Ampule.Syntax do
 
   defp literal(word, _meta) when word in @block_atoms, do: {:ok, word}
 
-  defp literal({:"$a", _name} = name, meta) when is_list(meta) do
-    if List.keymember?(meta, :format, 0),
-      do: {:ok, name},
-      else: {:ok, {:"$lit", meta, [name]}}
-  end
+  defp literal({:"$a", _name} = name, meta) when is_list(meta),
+    do: {:ok, {:"$lit", meta, [name]}}
 
   defp literal(value, meta), do: {:ok, {:"$lit", meta, [value]}}
 
@@ -409,7 +408,13 @@ defmodule Ampule.Syntax do
   defp form({sigil, meta, [{:<<>>, _, _}, _modifiers]}, at) when is_atom(sigil),
     do: {:other, position(meta, at), :sigil}
 
-  defp form({:@, meta, _}, at), do: {:other, position(meta, at), :context}
+  # @name
+  defp form({:@, meta, [{{:"$a", name}, _name_meta, nil}]}, at) when is_binary(name),
+    do: {:context, position(meta, at), name}
+
+  defp form({:@, meta, _}, at),
+    do: {:invalid, position(meta, at), "@ reads a value of the context, as in @name"}
+
   defp form({:&, meta, _}, at), do: {:other, position(meta, at), :capture}
 
   defp form({:^, meta, [pinned]}, at) do
@@ -517,7 +522,10 @@ defmodule Ampule.Syntax do
   end
 
   defp block_entry({word, body}) when word in @block_atoms, do: {Atom.to_string(word), body}
-  defp block_entry({{:"$a", word}, body}) when word in @block_words, do: {word, body}
+
+  defp block_entry({{:"$lit", _meta, [{:"$a", word}]}, body}) when word in @block_words,
+    do: {word, body}
+
   defp block_entry(_other), do: nil
 
   # What stands between do and end: an expression, or clauses with ->.

@@ -18,14 +18,28 @@ defmodule Ampule.Error do
   | `:not_text`, `:not_for_text` | joined or filled a text with something that cannot be text |
   | `:not_ordered` | used `<`, `<=`, `>` or `>=` on something other than two numbers or two texts |
   | `:not_boolean` | gave `and`, `or` or `not` something other than `true` or `false` |
+  | `:not_lists`, `:improper_list` | joined two values with `++` that are not both lists, or gave a list a tail that is no list |
+  | `:not_a_map`, `:not_a_key` | changed a key of something that is no map, or used a key that cannot be one |
+  | `:no_key`, `:no_field` | asked for a key that the map does not have, or for a key of something that is no map |
   | `:no_match` | had a pattern on the left of `=` that did not match |
   | `:no_clause`, `:no_function_clause` | had no clause that matched |
   | `:not_a_function`, `:wrong_arity` | called something that is not a function, or with the wrong number of arguments |
   | `:call_depth` | nested calls deeper than the limit `:call_depth` |
-  | `:value_too_large` | asked for a text over the limit `:value_bytes` |
+  | `:value_too_large`, `:list_too_large` | asked for a text over the limit `:value_bytes`, or joined a list of more elements than a value may have parts |
   | `:comparison_too_large` | compared values of more parts than the limit `:compare_parts` |
-  | `:result_cannot_leave` | ended with a value that cannot leave a script |
-  | `:internal` | did nothing wrong: the interpreter failed |
+  | `:result_too_large`, `:result_cannot_leave` | ended with a value of more parts than the limit `:value_parts`, or with a function in it |
+  | `:bad_argument` | called a command with an argument that is not of the type of its parameter |
+  | `:argument_too_large`, `:argument_cannot_leave` | called a command with arguments of more parts than the limit `:value_parts`, or with a function in them |
+
+  Some errors are not the doing of the script:
+
+  | Reason | What happened |
+  |---|---|
+  | `:command_failed` | A command raised, threw or exited. The field `:host` of the report says what, for the host developer. |
+  | `:bad_result` | A command gave back a value that a script cannot hold, or one that is not of the type it declares. |
+  | `:bad_context` | The host started the run with a value of the context that is not of its type. Nothing of the script ran. |
+  | `:out_of_steps` | The script used up the steps of its run. Only `Ampule.eval/2` gives this error: a run pauses instead. |
+  | `:internal` | The interpreter failed. That is a mistake in Ampule. |
 
   ## Examples
 

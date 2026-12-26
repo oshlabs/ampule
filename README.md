@@ -8,27 +8,57 @@ and memory, and can be stopped wherever it waits, stored, and continued later.
 **Status:** under construction. The [design](docs/design.md) says what is being built, and the
 [plan](docs/plan.md) lists the milestones and how far they are.
 
-What runs so far is the core of the base language and its values: numbers, text, atoms, lists,
-tuples, maps, variables, patterns, `if`, `case`, functions and tail calls. A script is compiled,
-runs for as many steps as it is given, can be paused and continued, and every error says where in
-the script it happened. An atom that a script makes up never becomes an atom of the VM, and what
-a script gives back is measured before the host gets it. Dialects, effects and stored runs come
-with the next milestones.
+What runs so far is the core of the base language, its values, and dialects: numbers, text,
+atoms, lists, tuples, maps, variables, patterns, `if`, `case`, functions and tail calls. A script
+is compiled, runs for as many steps as it is given, can be paused and continued, and every error
+says where in the script it happened. An atom that a script makes up never becomes an atom of the
+VM, and what a script gives back is measured before the host gets it. An application declares the
+commands and the context of its own dialect. Effects, stored runs, the library and script modules
+come with the next milestones.
 
 ```elixir
-source = """
-def total(n, sum) do
-  if n == 0, do: sum, else: total(n - 1, sum + n)
+defmodule MyApp.Dialplan do
+  use Ampule.Dialect
+
+  # What the host gives a run when it starts. A script reads it with @caller.
+  context caller: text(max: 32), attempts: 0..10
+
+  @doc "The country of a number, by its prefix."
+  defcommand country(number :: text(max: 32)) :: :nl | :be | :unknown do
+    case number do
+      "+31" <> _rest -> :nl
+      "+32" <> _rest -> :be
+      _other -> :unknown
+    end
+  end
 end
 
-total(100, 0)
+source = """
+def greeting(country) do
+  case country do
+    :nl -> "welkom"
+    :be -> "bienvenue"
+    _ -> "welcome"
+  end
+end
+
+greeting(country(@caller))
 """
 
-{:ok, program} = Ampule.compile(source, %Ampule.Dialect{})
+{:ok, program} = Ampule.compile(source, MyApp.Dialplan)
 
-# 500 steps, and then the rest
-{:paused, :slice, run} = Ampule.run(program, steps: 500)
-{:done, 5050, run} = Ampule.continue(run)
+# 5 steps, and then the rest
+{:paused, :slice, run} = Ampule.run(program, steps: 5, context: %{caller: "+3120123", attempts: 0})
+{:done, "welkom", run} = Ampule.continue(run)
+```
+
+The signature of a command is checked on every call, before its body runs. A script that calls
+`country(1555)` ends with an error that says where it happened, and the code of the command never
+sees the number:
+
+```text
+** (script error) country/1: number must be a text of at most 32 bytes, but this is 1555
+    script:1:1: in the main flow
 ```
 
 ## Development
@@ -60,7 +90,7 @@ starts only by hand. The comment at its top says how to make it run for every pu
 | `lib/` | The library. |
 | `test/` | Unit tests, doctests and property tests, laid out like `lib/`. |
 | `test/fuzz/` | Fuzz tests. Each is a property that runs once for each seed and is tagged `:fuzz`. |
-| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, and `Ampule.Test.DoorChecker` is the second opinion that the door is held to. |
+| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, and `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. |
 | `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
 | `docs/` | The design and the plan. |
 

@@ -10,6 +10,10 @@ defmodule Ampule.AgreementFuzzTest do
   # An atom of the script is a script atom here and an atom there, so what Elixir
   # gives goes through the door first, which puts every atom into the form that a
   # script has it in.
+  #
+  # The scripts call commands of the dialect of the tests. A command is a function
+  # of a module, so Elixir calls the same function, and a script must get from a
+  # command what Elixir gets from the function.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -19,6 +23,7 @@ defmodule Ampule.AgreementFuzzTest do
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
   alias Ampule.Test.Script
+  alias Ampule.Test.Toolbox
 
   @moduletag :fuzz
   @moduletag timeout: :infinity
@@ -28,9 +33,9 @@ defmodule Ampule.AgreementFuzzTest do
       check all source <- Generators.expression(),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(60) do
-        assert {:ok, program} = Ampule.compile(source, %Dialect{}), source
+        assert {:ok, program} = Ampule.compile(source, Toolbox), source
 
-        case {elixir(source), Ampule.run(program)} do
+        case {elixir(source), Ampule.run(program, context: Toolbox.context())} do
           {{:ok, expected}, {:done, value, _run}} ->
             assert {:ok, expected, _parts} = as_a_script_has_it(expected), source
             assert value === expected, source
@@ -53,11 +58,15 @@ defmodule Ampule.AgreementFuzzTest do
     end
   end
 
+  # The commands that the scripts call, as Elixir calls them.
+  @commands "import Ampule.Test.Toolbox, " <>
+              "only: [keep: 1, count_keys: 1, half: 1, shout: 1, now: 0, flag: 1, swap: 1]\n"
+
   defp elixir(source) do
     {result, _diagnostics} =
       Code.with_diagnostics(fn ->
         try do
-          {value, _binding} = Code.eval_string(source)
+          {value, _binding} = Code.eval_string(@commands <> source)
           {:ok, value}
         rescue
           ArithmeticError -> :arithmetic_error
@@ -68,7 +77,7 @@ defmodule Ampule.AgreementFuzzTest do
   end
 
   defp as_a_script_has_it(value),
-    do: Door.admit(value, Dialect.names(%Dialect{}), Limits.new())
+    do: Door.admit(value, Dialect.names(Toolbox.__dialect__()), Limits.new())
 
   test "the comparison notices a difference" do
     assert elixir("1 + 2") == {:ok, 3}
@@ -76,5 +85,7 @@ defmodule Ampule.AgreementFuzzTest do
     assert as_a_script_has_it([:ok, :busy]) == {:ok, [:ok, %Ampule.Symbol{name: "busy"}], 5}
     assert elixir("div(1, 0)") == :arithmetic_error
     assert elixir("x = 2.0\n1 / (x - 2)") == :arithmetic_error
+    assert elixir("keep(flag(true))") == {:ok, :on}
+    assert elixir("swap(swap({1, shout(\"a\")}))") == {:ok, {1, "A"}}
   end
 end

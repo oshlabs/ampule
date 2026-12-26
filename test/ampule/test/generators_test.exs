@@ -5,9 +5,9 @@ defmodule Ampule.Test.GeneratorsTest do
   # language, every way a run can end, and scripts that get somewhere.
   use ExUnit.Case, async: true
 
-  alias Ampule.Dialect
   alias Ampule.Limits
   alias Ampule.Test.Generators
+  alias Ampule.Test.Toolbox
 
   doctest Ampule.Test.Generators
 
@@ -31,6 +31,7 @@ defmodule Ampule.Test.GeneratorsTest do
     "a block of statements",
     "a call",
     "a call in tail position",
+    "a call of a command",
     "a call of a function value",
     "a call of a function value in tail position",
     "a float",
@@ -55,6 +56,7 @@ defmodule Ampule.Test.GeneratorsTest do
     "a text",
     "a text with values in it",
     "a tuple",
+    "a value of the context",
     "a variable",
     "a whole number",
     "an atom of the vocabulary",
@@ -77,7 +79,12 @@ defmodule Ampule.Test.GeneratorsTest do
 
   # How a run can end with an error in this part of the language.
   @reasons [
+    :argument_cannot_leave,
+    :argument_too_large,
+    :bad_argument,
+    :bad_result,
     :call_depth,
+    :command_failed,
     :comparison_too_large,
     :division_by_zero,
     :float_overflow,
@@ -141,7 +148,7 @@ defmodule Ampule.Test.GeneratorsTest do
         |> Generators.sample(1_500, 1)
         |> Enum.zip(Stream.cycle(@limits))
         |> Enum.map(fn {source, limits} ->
-          case Ampule.run(compile!(source), limits: limits) do
+          case Ampule.run(compile!(source), limits: limits, context: Toolbox.context()) do
             {:done, _value, _run} -> :done
             {:paused, :budget, _run} -> :paused
             {:error, error, _run} -> error.reason
@@ -166,7 +173,7 @@ defmodule Ampule.Test.GeneratorsTest do
 
       ends =
         for source <- scripts do
-          case Ampule.run(compile!(source)) do
+          case Ampule.run(compile!(source), context: Toolbox.context()) do
             {:done, _value, _run} -> :done
             {:error, error, _run} -> error.reason
           end
@@ -187,7 +194,8 @@ defmodule Ampule.Test.GeneratorsTest do
       assert @operations -- used == [
                "a call",
                "a call in tail position",
-               "a call of a function value in tail position"
+               "a call of a function value in tail position",
+               "a value of the context"
              ]
     end
   end
@@ -199,7 +207,7 @@ defmodule Ampule.Test.GeneratorsTest do
         assert Enum.all?(texts, &is_binary/1)
 
         messages =
-          for text <- texts, {:error, [diagnostic]} <- [Ampule.compile(text, %Dialect{})] do
+          for text <- texts, {:error, [diagnostic]} <- [Ampule.compile(text, Toolbox)] do
             diagnostic.message
           end
 
@@ -211,7 +219,7 @@ defmodule Ampule.Test.GeneratorsTest do
 
     test "most damaged scripts do not compile" do
       damaged = Generators.sample(Generators.damaged(), 50, 4)
-      assert Enum.count(damaged, &match?({:ok, _program}, Ampule.compile(&1, %Dialect{}))) < 25
+      assert Enum.count(damaged, &match?({:ok, _program}, Ampule.compile(&1, Toolbox))) < 25
     end
   end
 
@@ -244,7 +252,7 @@ defmodule Ampule.Test.GeneratorsTest do
   end
 
   defp compile!(source) do
-    case Ampule.compile(source, %Dialect{}) do
+    case Ampule.compile(source, Toolbox) do
       {:ok, program} -> program
       {:error, [diagnostic]} -> flunk(Ampule.Diagnostic.format(diagnostic) <> "\n\n" <> source)
     end
@@ -252,7 +260,7 @@ defmodule Ampule.Test.GeneratorsTest do
 
   # The operations in the code of a program, in words.
   defp operations(program) do
-    {nodes, _functions, _main} = program.code
+    {nodes, _functions, _main, _names} = program.code
 
     for node <- Tuple.to_list(nodes), operation <- words(node), uniq: true, do: operation
   end
@@ -295,6 +303,8 @@ defmodule Ampule.Test.GeneratorsTest do
     do: ["a call of a function value in tail position"]
 
   defp words({:fn, _function, _arity, _kept}), do: ["fn"]
+  defp words({:command, _command, _arguments}), do: ["a call of a command"]
+  defp words({:context, _name}), do: ["a value of the context"]
 
   # A pattern in words, and the patterns in it.
   defp patterns(:pany), do: ["a pattern that is _"]

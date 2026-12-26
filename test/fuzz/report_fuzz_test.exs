@@ -8,15 +8,20 @@ defmodule Ampule.ReportFuzzTest do
   #   - it is small as data and as text, and the text is valid;
   #   - it shows at most 25 calls and 20 variables, and every variable it shows
   #     has a name that stands in the script;
+  #   - the part for the host developer, when a command failed, is a line and
+  #     at most eight more;
   #   - making it changes nothing about the run.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Ampule.Dialect
   alias Ampule.Report
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
   alias Ampule.Test.Script
+  alias Ampule.Test.Toolbox
+
+  # The scripts are in the dialect of the tests, and read its context.
+  @context Toolbox.context()
 
   @moduletag :fuzz
   @moduletag timeout: :infinity
@@ -43,12 +48,12 @@ defmodule Ampule.ReportFuzzTest do
 
   # Runs in the guarded process, and gives :kept or which rule was broken.
   defp rules(source, limits, steps) do
-    case Ampule.compile(source, %Dialect{}, file: "fuzz.amp") do
+    case Ampule.compile(source, Toolbox, file: "fuzz.amp") do
       {:error, [_diagnostic]} ->
         :kept
 
       {:ok, program} ->
-        first = Ampule.run(program, steps: steps, limits: limits)
+        first = Ampule.run(program, steps: steps, limits: limits, context: @context)
 
         with :kept <- report_of(first, source),
              :kept <- unchanged_by_reports(first, program, limits),
@@ -81,6 +86,7 @@ defmodule Ampule.ReportFuzzTest do
     lines = String.split(source, "\n")
     plain = Report.format(report)
     with_line = Report.format(report, source: source)
+    for_host = Report.format(report, host: true)
 
     Fuzz.first_broken([
       {"the report is of kind #{inspect(report.kind)}", fn -> report.kind != kind end},
@@ -100,7 +106,13 @@ defmodule Ampule.ReportFuzzTest do
       {"the text with the line of the script is not valid or too long",
        fn -> not text?(with_line, byte_size(plain) + 1_000) end},
       {"the text does not show the line of the script",
-       fn -> not String.contains?(with_line, "\n    #{report.at.line} | ") end}
+       fn -> not String.contains?(with_line, "\n    #{report.at.line} | ") end},
+      {"the part for the host developer is not a line and at most eight more",
+       fn -> not host?(report.host) end},
+      {"the text for the host developer is not valid or too long",
+       fn -> not text?(for_host, byte_size(plain) + 3_500) end},
+      {"the text for the script author shows the part for the host developer",
+       fn -> report.host != nil and String.contains?(plain, "in the host application") end}
     ])
   end
 
@@ -146,11 +158,27 @@ defmodule Ampule.ReportFuzzTest do
 
   defp text?(text, most), do: String.valid?(text) and byte_size(text) <= most
 
+  # A message of at most 300 characters and three dots, and at most 8 frames of
+  # at most 200 characters.
+  defp host?(nil), do: true
+
+  defp host?(%{message: message, stack: stack}) do
+    host_line?(message, 303) and is_list(stack) and length(stack) <= 8 and
+      Enum.all?(stack, &host_line?(&1, 200))
+  end
+
+  defp host?(_other), do: false
+
+  defp host_line?(text, most) do
+    is_binary(text) and String.valid?(text) and text != "" and String.length(text) <= most and
+      not String.contains?(text, "\n")
+  end
+
   # A run does the same whether somebody looks at it on the way or not.
   defp unchanged_by_reports({:paused, :slice, run}, program, limits) do
     _report = Ampule.where(run)
     looked_at = Script.summary(Ampule.continue(run))
-    undisturbed = Script.summary(Ampule.run(program, limits: limits))
+    undisturbed = Script.summary(Ampule.run(program, limits: limits, context: @context))
 
     if looked_at == undisturbed, do: :kept, else: "a run that was looked at ended elsewhere"
   end
@@ -159,8 +187,8 @@ defmodule Ampule.ReportFuzzTest do
 
   test "the rules notice a report that breaks them" do
     source = "x = 1\nx + nil"
-    {:ok, program} = Ampule.compile(source, %Dialect{}, file: "fuzz.amp")
-    {:error, error, _run} = Ampule.run(program)
+    {:ok, program} = Ampule.compile(source, Toolbox, file: "fuzz.amp")
+    {:error, error, _run} = Ampule.run(program, context: @context)
     good = error.report
 
     assert report(good, :error, source) == :kept
@@ -174,6 +202,17 @@ defmodule Ampule.ReportFuzzTest do
              "too long"
 
     assert report(%{good | message: String.duplicate("m", 500)}, :error, source) =~ "one line"
+
+    host = %{message: "** (RuntimeError) no", stack: ["lib/host.ex:1: Host.run/1"]}
+    assert report(%{good | host: host}, :error, source) == :kept
+    assert report(%{good | host: %{host | message: "two\nlines"}}, :error, source) =~ "host"
+
+    assert report(%{good | host: %{host | stack: List.duplicate("a frame", 9)}}, :error, source) =~
+             "host"
+
+    assert report(%{good | host: %{host | stack: [String.duplicate("f", 201)]}}, :error, source) =~
+             "host"
+
     assert rules(source, [run_steps: 1_000], 2) == :kept
   end
 end

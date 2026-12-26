@@ -16,6 +16,10 @@ defmodule Ampule.Test.Generators do
   Every operation of the language is in `expression/0` and in `script/0`. An operation
   that is added to the language is added here.
 
+  The scripts of `expression/0` and `script/0` are written in the dialect
+  `Ampule.Test.Toolbox`. Both call its commands, and those of `script/0` read its
+  context as well, so a run of one needs the context of `Ampule.Test.Toolbox.context/0`.
+
   ## Kinds
 
   An expression is made for a kind of value: a whole number, a float, a text, true or
@@ -461,6 +465,7 @@ defmodule Ampule.Test.Generators do
   defp exactly(kind, depth, context) do
     calls = for {name, arguments, ^kind} <- context.calls, do: {:call, name, arguments}
     failing = shapes_that_can_fail(kind, context)
+    refusing = commands_that_can_refuse(kind, context)
 
     # A shape that can fail is rare: a script has many expressions, and it gets
     # nowhere when one in ten of them ends it.
@@ -471,7 +476,8 @@ defmodule Ampule.Test.Generators do
             do: [],
             else: [{40 * context.call_weight, member_of(calls)}]
           ) ++
-          if(failing == [], do: [], else: [{8, member_of(failing)}])
+          if(failing == [], do: [], else: [{8, member_of(failing)}]) ++
+          if(refusing == [], do: [], else: [{6, member_of(refusing)}])
       )
 
     frequency([{1, leaf(kind, context)}, {5, bind(shape, &shape(&1, kind, depth - 1, context))}])
@@ -533,8 +539,48 @@ defmodule Ampule.Test.Generators do
   # The shapes an expression of a kind can have. Those of every kind first.
   defp shapes(kind, context) do
     [:if, :if_on_one_line, :block, :or_else, :and_also, :case_of_atom, :same_twice] ++
-      shapes_of(kind, context)
+      shapes_of(kind, context) ++ commands_of(kind) ++ context_of(kind, context)
   end
+
+  # Calls of commands that take every value of a kind. The commands are functions
+  # of a module, so Elixir can run these as well.
+  defp commands_of(:fun), do: []
+  defp commands_of(:int), do: [:kept, :count_keys]
+  defp commands_of(:float), do: [:kept, :half]
+  defp commands_of(:text), do: [:kept, :shout, :now]
+  defp commands_of(:atom), do: [:kept, :flag]
+  defp commands_of(:pair), do: [:kept, :swap_twice]
+  defp commands_of(_kind), do: [:kept]
+
+  # The values of the context, which only a script can read.
+  defp context_of(_kind, %{calls: []}), do: []
+  defp context_of(:int, _context), do: [:level, :retries]
+  defp context_of(:text, _context), do: [:user]
+  defp context_of(:bool, _context), do: [:tags]
+  defp context_of(_kind, _context), do: []
+
+  # Calls of commands that refuse some values of the right kind, that fail in the
+  # code of the host, or that give back what a script cannot hold. They are for
+  # script/0 alone.
+  defp commands_that_can_refuse(_kind, %{calls: []}), do: []
+
+  defp commands_that_can_refuse(:int, _context),
+    do: [
+      :command_add,
+      :command_same,
+      :command_sum,
+      :command_heavy,
+      :command_rank,
+      :command_number
+    ]
+
+  defp commands_that_can_refuse(:null, _context),
+    do: [:command_raises, :command_throws, :command_exits, :command_no_clause]
+
+  defp commands_that_can_refuse(:atom, _context), do: [:command_gives]
+  defp commands_that_can_refuse(:fun, _context), do: [:command_keep_function]
+  defp commands_that_can_refuse(:pair, _context), do: [:command_keep_nest]
+  defp commands_that_can_refuse(_kind, _context), do: []
 
   defp shapes_of(:int, context) do
     [
@@ -673,6 +719,87 @@ defmodule Ampule.Test.Generators do
       end
     )
   end
+
+  # ---- commands and the context
+
+  defp shape(:kept, kind, depth, context), do: map(of_kind(kind, depth, context), &"keep(#{&1})")
+
+  defp shape(:count_keys, _kind, depth, context),
+    do: map(of_kind(:map, depth, context), &"count_keys(#{&1})")
+
+  defp shape(:half, _kind, depth, context),
+    do: map(of_kind(:float, depth, context), &"half(#{&1})")
+
+  defp shape(:shout, _kind, depth, context),
+    do: map(of_kind(:text, depth, context), &"shout(#{&1})")
+
+  defp shape(:now, _kind, _depth, _context), do: constant("now()")
+
+  defp shape(:flag, _kind, depth, context),
+    do: map(of_kind(:bool, depth, context), &"flag(#{&1})")
+
+  defp shape(:swap_twice, _kind, depth, context),
+    do: map(of_kind(:pair, depth, context), &"swap(swap(#{&1}))")
+
+  defp shape(:level, _kind, _depth, _context), do: constant("@level")
+  defp shape(:retries, _kind, _depth, _context), do: constant("@settings.retries")
+  defp shape(:user, _kind, _depth, _context), do: constant("@user")
+
+  defp shape(:tags, _kind, depth, context),
+    do: map(of_kind(:atom, depth, context), &"(@tags == [#{&1}])")
+
+  defp shape(:command_add, _kind, depth, context),
+    do: two(:int, :int, depth, context, &"add(#{&1}, #{&2})")
+
+  defp shape(:command_same, _kind, depth, context),
+    do: map(of_kind(:int, depth, context), &"same(#{&1})")
+
+  defp shape(:command_sum, _kind, depth, context),
+    do: map(of_kind(:list, depth, context), &"sum(#{&1})")
+
+  defp shape(:command_heavy, _kind, depth, context),
+    do: map(of_kind(:int, depth, context), &"heavy(#{&1})")
+
+  defp shape(:command_rank, _kind, _depth, _context),
+    do: map(member_of([":gold", ":silver", "nil", ":bronze"]), &"rank(#{&1})")
+
+  defp shape(:command_number, _kind, depth, context) do
+    one_of([
+      map(integer(0..99), &~s|next_number("#{&1}")|),
+      map(of_kind(:text, depth, context), &"next_number(#{&1})")
+    ])
+  end
+
+  defp shape(:command_raises, _kind, depth, context),
+    do: map(of_kind(:text, depth, context), &"raises(#{&1})")
+
+  defp shape(:command_throws, _kind, depth, context),
+    do: map(any_kind(depth, context), &"throws(#{&1})")
+
+  defp shape(:command_exits, _kind, depth, context),
+    do: map(any_kind(depth, context), &"exits(#{&1})")
+
+  defp shape(:command_no_clause, _kind, depth, context),
+    do: map(of_kind(:int, depth, context), &"no_clause(#{&1})")
+
+  defp shape(:command_gives, _kind, _depth, _context) do
+    ~w(:other :atom :slice :pid :reference :function :struct :improper :bits :large :number :float)
+    |> member_of()
+    |> map(&"gives(#{&1})")
+  end
+
+  defp shape(:command_keep_function, _kind, depth, context),
+    do: map(of_kind(:fun, depth, context), &"keep(#{&1})")
+
+  # A value that holds itself twice with every round: far too large to hand
+  # over after a few rounds.
+  defp shape(:command_keep_nest, _kind, depth, context) do
+    map(fixed_list([of_kind(:pair, depth, context), integer(1..40)]), fn [pair, rounds] ->
+      "keep(nest(#{pair}, #{rounds}))"
+    end)
+  end
+
+  # ---- the operators
 
   defp shape(:add, _kind, depth, context), do: two(:int, :int, depth, context, &"(#{&1} + #{&2})")
 
@@ -1146,6 +1273,14 @@ defmodule Ampule.Test.Generators do
         "~w(a b)",
         "div(1, 0)",
         "loop(9, 9)",
+        "@user",
+        "@level",
+        "@nothing",
+        "@user = ",
+        "now()",
+        "keep(",
+        "add(1, 2)",
+        "gives(:pid)",
         "\"a\#{",
         "}\"",
         "\#{",

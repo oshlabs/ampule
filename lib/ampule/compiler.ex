@@ -28,6 +28,10 @@ defmodule Ampule.Compiler do
   #     {:andalso, left, right}, {:orelse, ...}   && and ||
   #     {:interp, nodes}                   "a #{b} c"
   #     {:call, function, arguments, tail?}
+  #     {:command, name, arguments}        a call of a command of the dialect. When
+  #                                        the program is linked, the name becomes
+  #                                        what the machine needs to make the call
+  #     {:context, name}                   @name
   #     {:apply, node, arguments, tail?}   f.(x)
   #     {:fn, function, arity, kept}       makes a function value that keeps the
   #                                        variables in these slots
@@ -67,8 +71,10 @@ defmodule Ampule.Compiler do
   # right of and, or, && and || end with it. That way a variable that can be read
   # was bound on every path that leads there.
 
+  alias Ampule.Command
   alias Ampule.Dialect
   alias Ampule.Limits
+  alias Ampule.Render
   alias Ampule.Suggest
   alias Ampule.Symbol
   alias Ampule.Syntax
@@ -84,6 +90,12 @@ defmodule Ampule.Compiler do
             function_count: 0,
             features: [],
             limits: nil,
+            # of the dialect: its commands by name and number of arguments, the
+            # names of its context, and its vocabulary by name when a script
+            # cannot make up atoms
+            commands: %{},
+            context: %{},
+            vocabulary: nil,
             # of the function that is being compiled
             owner: 0,
             space: 0,
@@ -147,18 +159,43 @@ defmodule Ampule.Compiler do
           {:ok, %{code: tuple, debug: map}}
           | {:error, {Syntax.position() | nil, String.t(), String.t() | nil}}
   def compile(forms, %Dialect{} = dialect, %Limits{} = limits) when is_list(forms) do
-    {:ok, script(forms, %__MODULE__{features: dialect.features, limits: limits})}
+    st = %__MODULE__{
+      features: dialect.features,
+      limits: limits,
+      commands: Dialect.calls(dialect),
+      context: Map.new(dialect.context, fn {name, _type} -> {Atom.to_string(name), true} end),
+      vocabulary: if(dialect.atoms == :declared, do: Dialect.names(dialect))
+    }
+
+    {:ok, script(forms, st)}
   catch
     {:compile_error, at, message, hint} -> {:error, {at, message, hint}}
   end
 
   @doc ~S"""
-  Gives every atom in the code its form for one dialect, from the names of the
-  vocabulary.
+  Whether a name with that number of arguments is a word of the language, which
+  a command cannot take.
   """
-  @spec link(tuple, %{String.t() => atom}) :: tuple
-  def link({nodes, functions, main}, names) when is_map(names) do
-    nodes = nodes |> Tuple.to_list() |> Enum.map(&link_node(&1, names)) |> List.to_tuple()
+  @spec word?(String.t(), non_neg_integer) :: boolean
+  def word?(name, arity) when is_binary(name) and is_integer(arity) do
+    name in @reserved or is_map_key(@left_out, name) or is_map_key(@operator_calls, {name, arity})
+  end
+
+  @doc ~S"""
+  Makes the code ready to run in one dialect.
+
+  Every atom gets its form, from the names of the vocabulary, and every call of a
+  command gets what the machine needs to make it. The vocabulary comes along
+  with the code, for the values that commands give back.
+  """
+  @spec link(tuple, %{String.t() => atom}, %{{String.t(), non_neg_integer} => Dialect.command()}) ::
+          tuple
+  def link({nodes, functions, main}, names, commands) when is_map(names) and is_map(commands) do
+    nodes =
+      nodes
+      |> Tuple.to_list()
+      |> Enum.map(&(&1 |> link_command(commands) |> link_node(names)))
+      |> List.to_tuple()
 
     functions =
       functions
@@ -166,8 +203,15 @@ defmodule Ampule.Compiler do
       |> Enum.map(fn {arity, clauses} -> {arity, Enum.map(clauses, &link_clause(&1, names))} end)
       |> List.to_tuple()
 
-    {nodes, functions, main}
+    {nodes, functions, main, names}
   end
+
+  defp link_command({:command, name, arguments}, commands) do
+    command = Map.fetch!(commands, {name, length(arguments)})
+    {:command, Command.spec(command), arguments}
+  end
+
+  defp link_command(node, _commands), do: node
 
   defp link_node({:atom, name}, names), do: {:lit, atom(name, names)}
   defp link_node({:field, node, name}, names), do: {:field, node, atom(name, names)}
@@ -278,6 +322,13 @@ defmodule Ampule.Compiler do
 
       is_map_key(st.table, key) ->
         fail(at, "#{cut(name)}/#{length(parameters)} is defined more than once")
+
+      is_map_key(st.commands, key) ->
+        fail(
+          at,
+          "#{cut(name)}/#{length(parameters)} is a command of this dialect, " <>
+            "and a function of a script cannot have its name"
+        )
 
       true ->
         %{
@@ -415,7 +466,27 @@ defmodule Ampule.Compiler do
   defp expr({:literal, at, value}, _tail?, _statement?, st),
     do: emit({:lit, literal(value, at, st)}, at, st)
 
-  defp expr({:atom, at, name}, _tail?, _statement?, st), do: emit({:atom, name}, at, st)
+  defp expr({:atom, at, name}, _tail?, _statement?, st),
+    do: emit({:atom, declared(name, at, st)}, at, st)
+
+  defp expr({:context, at, name}, _tail?, _statement?, st) do
+    cond do
+      is_map_key(st.context, name) ->
+        emit({:context, name}, at, st)
+
+      st.context == %{} ->
+        fail(at, "this dialect has no context, so there is nothing to read with @#{cut(name)}")
+
+      true ->
+        hint = Suggest.closest(name, st.context |> Map.keys() |> Enum.sort())
+
+        fail(
+          at,
+          "the context of this dialect has no @#{cut(name)}",
+          hint && "did you mean @#{hint}?"
+        )
+    end
+  end
 
   defp expr({:tuple, at, elements}, _tail?, _statement?, st) do
     {ids, st} = Enum.map_reduce(elements, st, &expression(&1, false, &2))
@@ -628,6 +699,10 @@ defmodule Ampule.Compiler do
         # a report can say where the main flow stood.
         emit({:call, Map.fetch!(st.table, {name, arity}), ids, tail? and st.space != 0}, at, st)
 
+      is_map_key(st.commands, {name, arity}) ->
+        {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
+        emit({:command, name, ids}, at, st)
+
       true ->
         fail(at, "undefined function #{cut(name)}/#{arity}", call_hint(name, arity, st))
     end
@@ -643,7 +718,7 @@ defmodule Ampule.Compiler do
   defp expr({:remote, at, target, name, [], false}, _tail?, _statement?, st)
        when elem(target, 0) not in [:module, :atom] do
     {id, st} = expression(target, false, st)
-    emit({:field, id, name}, at, st)
+    emit({:field, id, declared(name, at, st)}, at, st)
   end
 
   defp expr({:remote, at, target, name, _args, true}, _tail?, _statement?, _st)
@@ -699,8 +774,24 @@ defmodule Ampule.Compiler do
     if feature not in st.features, do: fail(at, "#{word} is switched off in this dialect")
   end
 
+  # In a dialect whose scripts cannot make up atoms, an atom is one of the
+  # vocabulary.
+  defp declared(name, _at, %{vocabulary: nil}), do: name
+  defp declared(name, _at, %{vocabulary: names}) when is_map_key(names, name), do: name
+
+  defp declared(name, at, %{vocabulary: names}) do
+    hint = Suggest.closest(name, names |> Map.keys() |> Enum.sort())
+
+    fail(
+      at,
+      "the atom #{written(name)} is not part of this dialect, and a script cannot make up atoms in it",
+      hint && "did you mean #{written(hint)}?"
+    )
+  end
+
   defp call_hint(name, arity, st) do
-    known = Map.keys(st.table) ++ Map.keys(@operator_calls)
+    known =
+      Map.keys(st.table) ++ Map.keys(@operator_calls) ++ Enum.sort(Map.keys(st.commands))
 
     cond do
       lookup(name, st) != nil ->
@@ -737,22 +828,29 @@ defmodule Ampule.Compiler do
   end
 
   # A name of the script inside a message, cut to a size that is safe to show.
+  # An atom as a script writes it, as in :busy and :"two words".
+  defp written(name), do: Render.text(%Symbol{name: name}, 70)
+
   defp cut(name) when byte_size(name) <= 64, do: name
   defp cut(name), do: String.slice(name, 0, 64) <> "..."
 
   # For a name that is read as a variable and is not one.
   defp variable_hint(name, st) do
-    case Enum.find(Map.keys(st.table), fn {known, _arity} -> known == name end) do
-      {_name, 0} ->
-        "#{cut(name)}/0 is a function, and is called as #{cut(name)}()"
+    named = fn table -> Enum.find(Enum.sort(Map.keys(table)), &(elem(&1, 0) == name)) end
 
-      {_name, arity} ->
-        "#{cut(name)}/#{arity} is a function, and is called as #{cut(name)}(...)"
-
-      nil ->
-        Suggest.hint(name, visible(st))
+    case {named.(st.table), named.(st.commands)} do
+      {{_name, arity}, _command} -> callable_hint(name, arity, "function")
+      {nil, {_name, arity}} -> callable_hint(name, arity, "command")
+      {nil, nil} when is_map_key(st.context, name) -> "the context has @#{cut(name)}"
+      {nil, nil} -> Suggest.hint(name, visible(st))
     end
   end
+
+  defp callable_hint(name, 0, kind),
+    do: "#{cut(name)}/0 is a #{kind}, and is called as #{cut(name)}()"
+
+  defp callable_hint(name, arity, kind),
+    do: "#{cut(name)}/#{arity} is a #{kind}, and is called as #{cut(name)}(...)"
 
   # ------------------------------------------------------------ values
 
@@ -815,7 +913,7 @@ defmodule Ampule.Compiler do
   end
 
   defp pat({:literal, at, value}, _reuse?, st), do: {{:plit, literal(value, at, st)}, st}
-  defp pat({:atom, _at, name}, _reuse?, st), do: {{:patom, name}, st}
+  defp pat({:atom, at, name}, _reuse?, st), do: {{:patom, declared(name, at, st)}, st}
 
   defp pat({:unary, at, operator, {:literal, _, number}}, _reuse?, st)
        when operator in [:-, :+] and is_number(number),
@@ -881,6 +979,14 @@ defmodule Ampule.Compiler do
   defp pat({:interpolation, at, _parts}, _reuse?, _st),
     do: fail(at, "a text in a pattern cannot have \#{} in it")
 
+  defp pat({:context, at, name}, _reuse?, _st) do
+    fail(
+      at,
+      "@#{cut(name)} is a value of the context, which a script cannot change, " <>
+        "so it cannot stand in a pattern"
+    )
+  end
+
   defp pat({:invalid, at, message}, _reuse?, _st), do: fail(at, message)
 
   defp pat(form, _reuse?, _st) when is_tuple(form) and tuple_size(form) >= 2,
@@ -902,7 +1008,7 @@ defmodule Ampule.Compiler do
 
   # A key in a map pattern is written out, or is a pinned variable.
   defp pattern_key({:literal, at, value}, st), do: {literal(value, at, st), st}
-  defp pattern_key({:atom, _at, name}, st), do: {{:atom, name}, st}
+  defp pattern_key({:atom, at, name}, st), do: {{:atom, declared(name, at, st)}, st}
 
   defp pattern_key({:unary, at, operator, {:literal, _, number}}, st)
        when operator in [:-, :+] and is_number(number),

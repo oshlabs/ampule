@@ -15,13 +15,16 @@ defmodule Ampule.MachineFuzzTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  import Ampule.Test.Script, only: [compile!: 1, summary: 1, in_slices: 3]
+  import Ampule.Test.Script, only: [compile!: 2, summary: 1, in_slices: 3]
 
-  alias Ampule.Dialect
   alias Ampule.Door
   alias Ampule.Limits
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
+  alias Ampule.Test.Toolbox
+
+  # The scripts are in the dialect of the tests, and read its context.
+  @context Toolbox.context()
 
   @moduletag :fuzz
   @moduletag timeout: :infinity
@@ -54,15 +57,15 @@ defmodule Ampule.MachineFuzzTest do
   # rule was broken. It never gives a run: a run can hold a value that is huge
   # when it is copied to the test process.
   defp rules(source, limits, slices) do
-    case Ampule.compile(source, %Dialect{}) do
+    case Ampule.compile(source, Toolbox) do
       {:error, [_diagnostic]} -> :kept
       {:ok, program} -> rules_of_a_run(program, limits, slices)
     end
   end
 
   defp rules_of_a_run(program, limits, slices) do
-    whole = Ampule.run(program, limits: limits)
-    again = Ampule.run(program, limits: limits)
+    whole = Ampule.run(program, limits: limits, context: @context)
+    again = Ampule.run(program, limits: limits, context: @context)
     {pieces, slowest} = timed_slices(program, slices, limits)
     allowed = allowed_steps(Limits.new(limits))
 
@@ -100,15 +103,19 @@ defmodule Ampule.MachineFuzzTest do
 
   # One operation can cost more than what is left: a comparison up to its limit
   # of parts, work on a text or a list in proportion to the largest there can
-  # be, and the result on its way out up to its limit of parts.
+  # be, the result on its way out up to its limit of parts, and a call of a
+  # command up to that limit for its arguments, as much again for its result,
+  # and what the command says it costs, which is 50 steps at most here.
   defp allowed_steps(limits) do
-    limits.run_steps + limits.compare_parts + div(limits.value_bytes, 4) + limits.value_parts +
-      1_000
+    limits.run_steps + limits.compare_parts + div(limits.value_bytes, 4) +
+      3 * limits.value_parts + 50 + 1_000
   end
 
   # Like Ampule.Test.Script.in_slices/3, and measures the longest call.
   defp timed_slices(program, [first | _] = slices, limits) do
-    {micros, outcome} = :timer.tc(fn -> Ampule.run(program, steps: first, limits: limits) end)
+    {micros, outcome} =
+      :timer.tc(fn -> Ampule.run(program, steps: first, limits: limits, context: @context) end)
+
     go_on(outcome, tl(slices), slices, micros)
   end
 
@@ -123,7 +130,7 @@ defmodule Ampule.MachineFuzzTest do
   defp go_on(outcome, _rest, _slices, slowest), do: {outcome, slowest}
 
   defp same_twice?(program, [first | _] = slices, limits) do
-    case Ampule.run(program, steps: first, limits: limits) do
+    case Ampule.run(program, steps: first, limits: limits, context: @context) do
       {:paused, :slice, run} ->
         one = Ampule.continue(run, steps: List.last(slices))
         other = Ampule.continue(run, steps: List.last(slices))
@@ -147,9 +154,11 @@ defmodule Ampule.MachineFuzzTest do
 
   test "in_slices/3 is what the rules compare with" do
     program =
-      compile!("def f(n), do: (if n == 0, do: 0, else: 1 + f(n - 1))\nf(40)")
+      compile!("def f(n), do: (if n == 0, do: 0, else: 1 + f(n - 1))\nf(40)", dialect: Toolbox)
 
-    assert summary(in_slices(program, [3, 50], [])) == summary(Ampule.run(program))
+    assert summary(in_slices(program, [3, 50], context: @context)) ==
+             summary(Ampule.run(program, context: @context))
+
     assert {{:done, 40, _run}, slowest} = timed_slices(program, [3, 50], [])
     assert is_integer(slowest)
   end

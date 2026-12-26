@@ -41,7 +41,7 @@ defmodule Ampule.Run do
   @type kept :: {Machine.state(), debt :: integer} | {:done} | {:failed, Report.t()}
 
   @typedoc "What the interpreter keeps of a run. A host must not rely on what is inside."
-  @opaque state :: kept
+  @opaque state :: {kept, context :: map}
 
   @typedoc ~S"""
   The state of a run.
@@ -62,24 +62,40 @@ defmodule Ampule.Run do
 
   # The state is opaque, so only this module makes a run and reads or changes
   # what the interpreter keeps in it. The rest of the library goes through the
-  # three functions below.
+  # functions below.
 
   @doc false
-  # A run that has not taken a step.
-  @spec new(Program.t(), Limits.t()) :: t
-  def new(%Program{} = program, %Limits{} = limits) do
+  # A run that has not worked on its script yet. The context is what the host
+  # gave it, by name, in the form a script holds values in. The steps are what
+  # taking the context in has cost.
+  @spec new(Program.t(), Limits.t(), map, non_neg_integer) :: t
+  def new(%Program{} = program, %Limits{} = limits, context, steps)
+      when is_map(context) and is_integer(steps) do
     machine = Machine.start(Program.code(program))
-    %__MODULE__{program: program, status: :paused, limits: limits, state: {machine, 0}}
+
+    %__MODULE__{
+      program: program,
+      status: :paused,
+      limits: limits,
+      state: {{machine, 0}, context},
+      steps: steps
+    }
   end
 
   @doc false
   # What the interpreter keeps: for a paused run where it stands and the steps
   # that its last call took beyond its own, for a failed run the report.
   @spec kept(t) :: kept
-  def kept(%__MODULE__{state: state}), do: state
+  def kept(%__MODULE__{state: {kept, _context}}), do: kept
+
+  @doc false
+  # The values of the context, which stay as they are for the whole of a run.
+  @spec context(t) :: map
+  def context(%__MODULE__{state: {_kept, context}}), do: context
 
   @doc false
   @spec keep(t, status, kept, non_neg_integer) :: t
-  def keep(%__MODULE__{} = run, status, kept, steps) when is_integer(steps),
-    do: %{run | status: status, state: kept, steps: steps}
+  def keep(%__MODULE__{state: {_kept, context}} = run, status, kept, steps)
+      when is_integer(steps),
+      do: %{run | status: status, state: {kept, context}, steps: steps}
 end
