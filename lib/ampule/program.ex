@@ -63,20 +63,22 @@ defmodule Ampule.Program do
   defstruct [:hash, :dialect, :file, :code, :debug, :needs, warnings: [], format: @format]
 
   @typedoc "The code of a program. A host must not rely on what is inside."
-  @opaque code :: {nodes :: tuple, functions :: tuple, main :: non_neg_integer, names :: map}
+  @opaque code :: {nodes :: tuple, functions :: tuple, library :: tuple, names :: map}
 
   @typedoc "What error reports need: places in the text and names. A host must not rely on what is inside."
   @opaque debug :: map
 
   @typedoc ~S"""
   What a program uses of its dialect: the features of the language whose constructs
-  are in it, the commands and the effects that it calls, each with the number of
-  arguments of a call, and the names of the context that it reads.
+  are in it, the modules of the library that it calls, the commands and the effects
+  that it calls, each with the number of arguments of a call, and the names of the
+  context that it reads.
 
   A program runs in any dialect that has all of these.
   """
   @type needs :: %{
           features: [Dialect.feature()],
+          library: [String.t()],
           commands: [{String.t(), non_neg_integer}],
           effects: [{String.t(), non_neg_integer}],
           context: [String.t()]
@@ -84,11 +86,13 @@ defmodule Ampule.Program do
 
   @typedoc ~S"""
   Something that a stored program uses and the dialect does not have: a feature of
-  the language, a command or an effect with the number of arguments of a call, a name
-  of the context, or, in a dialect whose scripts cannot make up atoms, an atom.
+  the language, a module of the library, a command or an effect with the number of
+  arguments of a call, a name of the context, or, in a dialect whose scripts cannot
+  make up atoms, an atom.
   """
   @type missing ::
           {:feature, Dialect.feature()}
+          | {:library, String.t()}
           | {:command, String.t(), non_neg_integer}
           | {:effect, String.t(), non_neg_integer}
           | {:context, String.t()}
@@ -159,8 +163,15 @@ defmodule Ampule.Program do
   end
 
   # What the code uses of a dialect, read off the code as the compiler gives it.
-  defp needs({nodes, functions, _main}) do
-    nodes = Tuple.to_list(nodes)
+  #
+  # The features and the modules of the library are those that the code of the
+  # script uses. The functions of the library that a program brings along are
+  # code of Ampule's own: they are written with every feature, whatever the
+  # dialect has.
+  defp needs({nodes, functions, {script_nodes, script_functions, names}}) do
+    all = Tuple.to_list(nodes)
+    nodes = Enum.take(all, script_nodes)
+    functions = functions |> Tuple.to_list() |> Enum.take(script_functions)
     made = for {:fn, index, _arity, _kept} <- nodes, uniq: true, do: index
     clauses = clauses(nodes, functions)
 
@@ -175,7 +186,7 @@ defmodule Ampule.Program do
             with: Enum.any?(nodes, &match?({:with, _steps, _body, _clauses}, &1)),
             fn: made != [],
             # Function 0 is the main flow. The others are those of def and of fn.
-            def: tuple_size(functions) - 1 > length(made),
+            def: length(functions) - 1 > length(made),
             raise: Enum.any?(nodes, &match?({:op1, :raise, _text}, &1)),
             bits:
               Enum.any?(nodes, &match?({:bits, _nodes, _segments}, &1)) or
@@ -187,10 +198,36 @@ defmodule Ampule.Program do
 
     %{
       features: features,
-      commands: called(nodes, :command),
-      effects: called(nodes, :effect),
-      context: Enum.sort(Enum.uniq(for({:context, name} <- nodes, do: name) ++ in_guards))
+      library: modules(nodes, script_functions, names),
+      commands: called(all, :command),
+      effects: called(all, :effect),
+      context: Enum.sort(Enum.uniq(for({:context, name} <- all, do: name) ++ in_guards))
     }
+  end
+
+  # The modules of the library that the code of the script calls. The functions
+  # without a module are not in a module that a dialect could leave out.
+  defp modules(nodes, script_functions, names) do
+    called =
+      Enum.flat_map(nodes, fn
+        {:lib, name, _arguments} ->
+          [name]
+
+        {:call, function, _arguments, _tail?} when function >= script_functions ->
+          [Enum.at(names, function - script_functions, "")]
+
+        _other ->
+          []
+      end)
+
+    modules =
+      for name <- called,
+          [module, _function] <- [String.split(name, ".", parts: 2)],
+          module != "Kernel",
+          uniq: true,
+          do: module
+
+    Enum.sort(modules)
   end
 
   # The clauses of a program: those of case, the steps and the else of with, and
@@ -203,7 +240,7 @@ defmodule Ampule.Program do
         _other -> []
       end)
 
-    in_nodes ++ for {_arity, clauses} <- Tuple.to_list(functions), clause <- clauses, do: clause
+    in_nodes ++ for {_arity, clauses} <- functions, clause <- clauses, do: clause
   end
 
   # Whether a pattern has <<...>> in it.
@@ -355,16 +392,13 @@ defmodule Ampule.Program do
     effects = Dialect.asks(dialect)
     context = Map.new(dialect.context, fn {name, _type} -> {Atom.to_string(name), true} end)
 
-    atoms =
-      if dialect.atoms == :declared do
-        names = Dialect.names(dialect)
-        for name <- Verifier.atoms(code), not is_map_key(names, name), do: {:atom, name}
-      else
-        []
-      end
-
     missing =
       for(feature <- needs.features, feature not in dialect.features, do: {:feature, feature}) ++
+        for(
+          module <- needs.library,
+          dialect.library != :all and module not in dialect.library,
+          do: {:library, module}
+        ) ++
         for(
           {name, arity} <- needs.commands,
           not is_map_key(commands, {name, arity}),
@@ -375,13 +409,22 @@ defmodule Ampule.Program do
           not is_map_key(effects, {name, arity}),
           do: {:effect, name, arity}
         ) ++
-        for(name <- needs.context, not is_map_key(context, name), do: {:context, name}) ++ atoms
+        for(name <- needs.context, not is_map_key(context, name), do: {:context, name}) ++
+        undeclared(code, dialect)
 
     if missing == [], do: :ok, else: {:error, {:missing, missing}}
   end
 
+  # The atoms of the code that a dialect with declared atoms does not have.
+  defp undeclared(code, %{atoms: :declared} = dialect) do
+    names = Dialect.names(dialect)
+    for name <- Verifier.atoms(code), not is_map_key(names, name), do: {:atom, name}
+  end
+
+  defp undeclared(_code, _dialect), do: []
+
   @doc false
-  @spec code(t) :: {nodes :: tuple, functions :: tuple, main :: non_neg_integer, names :: map}
+  @spec code(t) :: {nodes :: tuple, functions :: tuple, library :: tuple, names :: map}
   def code(%__MODULE__{code: code}), do: code
 
   @doc false

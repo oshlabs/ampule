@@ -16,7 +16,7 @@ defmodule Ampule.Error do
   | `:number_too_large` | made a whole number over the limit `:integer_bits` |
   | `:float_overflow` | made a number that does not fit into a float |
   | `:not_text`, `:not_for_text` | joined or filled a text with something that cannot be text |
-  | `:not_ordered` | used `<`, `<=`, `>` or `>=` on something other than two numbers or two texts |
+  | `:not_ordered` | used `<`, `<=`, `>` or `>=` on something other than two numbers or two texts, or had the library put such values in order, as with `Enum.sort/1` or `max/2` |
   | `:not_boolean` | gave `and`, `or` or `not` something other than `true` or `false` |
   | `:not_lists`, `:improper_list` | used `++` or `--` on two values that are not both lists, or gave a list a tail that is no list |
   | `:not_a_map`, `:not_a_key` | changed a key of something that is no map, or used a key that cannot be one |
@@ -29,10 +29,11 @@ defmodule Ampule.Error do
   | `:range_without_step` | wrote a range that counts down without its step, as in `3..1` |
   | `:not_a_function`, `:wrong_arity` | called something that is not a function, or with the wrong number of arguments |
   | `:call_depth` | nested calls deeper than the limit `:call_depth` |
-  | `:value_too_large`, `:list_too_large` | asked for a text over the limit `:value_bytes`, or joined a list of more elements than a value may have parts |
+  | `:value_too_large`, `:list_too_large` | asked for a text over the limit `:value_bytes`, or for more elements than one operation makes or copies: with `++`, or in one call of a function of the library |
+  | `:too_much_work` | gave a function of the library more than it can work on in one call, which is what one step may cost |
   | `:comparison_too_large` | compared values of more parts than the limit `:compare_parts` in one comparison, or did more of such work than one step may: in the patterns and guards that one choice of a clause tried, or with the keys of one map that is written out |
   | `:result_too_large`, `:result_cannot_leave` | ended with a value of more parts than the limit `:value_parts`, or with a function in it |
-  | `:bad_argument` | called a command or an effect with an argument that is not of the type of its parameter, or gave a function or an operator of the language, such as `length` or `in`, a value it cannot work on |
+  | `:bad_argument` | called a command or an effect with an argument that is not of the type of its parameter, or gave a function of the library, or a function or an operator of the language, such as `length` or `in`, a value it cannot work on |
   | `:argument_too_large`, `:argument_cannot_leave` | called a command or an effect with arguments of more parts than the limit `:value_parts`, or with a function in them |
   | `:state_too_large` | asked for an effect while it held more than the limit `:value_parts` allows a run to hold where it waits. `Ampule.dump/2` gives an error with this reason for a paused run that holds as much, and that run can go on. |
 

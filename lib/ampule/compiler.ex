@@ -34,6 +34,10 @@ defmodule Ampule.Compiler do
   #     {:effect, name, arguments}         a call of an effect of the dialect. When
   #                                        the program is linked, the name becomes
   #                                        what a run needs to make the request
+  #     {:lib, name, arguments}            a call of a function of the library that
+  #                                        is written in Elixir. When the program
+  #                                        is linked, the name becomes the module
+  #                                        and the function that the machine calls
   #     {:context, name}                   @name
   #     {:apply, node, arguments, tail?}   f.(x)
   #     {:fn, function, arity, kept}       makes a function value that keeps the
@@ -52,6 +56,16 @@ defmodule Ampule.Compiler do
   #     {:pmap, [{key, pattern}]}          a key is a value, {:atom, name} or {:pin, slot}
   #     {:pprefix, text, pattern}          "text" <> rest
   #     {:pboth, pattern, pattern}         pattern = pattern
+  #
+  # ## The library
+  #
+  # A function of the library that is written in the language of scripts is
+  # compiled into the program that calls it, after the code of the script: its
+  # functions follow those of the script in the table, and its nodes follow the
+  # nodes of the script. The third part of the code says where the code of the
+  # script ends, and has the names of the functions after it. A program
+  # therefore runs with the library it was compiled with, whatever a later
+  # version of Ampule brings along.
   #
   # ## Atoms
   #
@@ -76,6 +90,7 @@ defmodule Ampule.Compiler do
 
   alias Ampule.Command
   alias Ampule.Dialect
+  alias Ampule.Library
   alias Ampule.Limits
   alias Ampule.Render
   alias Ampule.Suggest
@@ -93,6 +108,18 @@ defmodule Ampule.Compiler do
             function_count: 0,
             # the functions that &name/2 has made, by name and number of arguments
             captures: %{},
+            # the functions of the library that are written in the language of
+            # scripts and that the program calls, each with its number in the
+            # table. While the script is compiled that is {:later, place}: the
+            # functions of the library come after all of those of the script.
+            wanted: %{},
+            # those of them that are still to be compiled
+            queue: [],
+            # the modules of the library that the dialect has
+            allowed: :all,
+            # the module and the name of the function of the library that is
+            # being compiled, or nil in the code of the script
+            library: nil,
             features: [],
             limits: nil,
             # of the dialect: its commands and its effects by name and number of
@@ -156,7 +183,10 @@ defmodule Ampule.Compiler do
   @operator_names @operator_calls |> Map.keys() |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
 
   @reserved ~w(if unless case cond with fn def defp import on raise and or not in when do end else true false nil) ++
-              @operator_names
+              @operator_names ++ Library.words()
+
+  # The functions without a module, which a script calls by their name alone.
+  @kernel "Kernel"
 
   @left_out %{
     "spawn" => "spawn is not part of the language: a script has one flow and no processes",
@@ -201,7 +231,8 @@ defmodule Ampule.Compiler do
       commands: Dialect.calls(dialect),
       effects: Dialect.asks(dialect),
       context: Map.new(dialect.context, fn {name, _type} -> {Atom.to_string(name), true} end),
-      vocabulary: if(dialect.atoms == :declared, do: Dialect.names(dialect))
+      vocabulary: if(dialect.atoms == :declared, do: Dialect.names(dialect)),
+      allowed: dialect.library
     }
 
     {:ok, script(forms, st)}
@@ -239,7 +270,7 @@ defmodule Ampule.Compiler do
           %{{String.t(), non_neg_integer} => Dialect.command()},
           %{{String.t(), non_neg_integer} => tuple}
         ) :: tuple
-  def link({nodes, functions, main}, names, commands, effects)
+  def link({nodes, functions, library}, names, commands, effects)
       when is_map(names) and is_map(commands) and is_map(effects) do
     nodes =
       nodes
@@ -253,8 +284,11 @@ defmodule Ampule.Compiler do
       |> Enum.map(fn {arity, clauses} -> {arity, Enum.map(clauses, &link_clause(&1, names))} end)
       |> List.to_tuple()
 
-    {nodes, functions, main, names}
+    {nodes, functions, library, names}
   end
+
+  defp link_call({:lib, name, arguments}, _commands, _effects),
+    do: {:lib, Library.native(name, length(arguments)), arguments}
 
   defp link_call({:command, name, arguments}, commands, _effects) do
     command = Map.fetch!(commands, {name, length(arguments)})
@@ -350,7 +384,7 @@ defmodule Ampule.Compiler do
   command and effect as its name. This is the form in which a program is stored.
   """
   @spec unlink(tuple) :: tuple
-  def unlink({nodes, functions, main, _names}) do
+  def unlink({nodes, functions, library, _names}) do
     nodes = nodes |> Tuple.to_list() |> Enum.map(&unlink_node/1) |> List.to_tuple()
 
     functions =
@@ -359,7 +393,7 @@ defmodule Ampule.Compiler do
       |> Enum.map(fn {arity, clauses} -> {arity, Enum.map(clauses, &unlink_clause/1)} end)
       |> List.to_tuple()
 
-    {nodes, functions, main}
+    {nodes, functions, library}
   end
 
   # nil, true and false are written out in the code as they are, so every other
@@ -384,6 +418,8 @@ defmodule Ampule.Compiler do
 
   defp unlink_node({:effect, {name, _params, _defaults, _type, _savepoint, _label}, arguments}),
     do: {:effect, Atom.to_string(name), arguments}
+
+  defp unlink_node({:lib, called, arguments}), do: {:lib, Library.name(called), arguments}
 
   defp unlink_node(node), do: node
 
@@ -466,11 +502,21 @@ defmodule Ampule.Compiler do
       end)
 
     st = Enum.reduce(functions, st, &definition/2)
+
+    # Here the code of the script ends. What follows are the functions of the
+    # library that it calls.
+    script_nodes = st.next
+    script_functions = st.function_count
+    st = library(st)
+
     count = st.function_count
     functions = for index <- 0..(count - 1), do: Map.fetch!(st.functions, index)
+    names = for index <- script_functions..(count - 1)//1, do: Map.fetch!(st.labels, index)
 
     %{
-      code: {st.nodes |> Enum.reverse() |> List.to_tuple(), List.to_tuple(functions), 0},
+      code:
+        {st.nodes |> Enum.reverse() |> List.to_tuple(), List.to_tuple(functions),
+         {script_nodes, script_functions, names}},
       debug: %{
         places: st.places |> Enum.reverse() |> List.to_tuple(),
         owners: st.owners |> Enum.reverse() |> List.to_tuple(),
@@ -479,6 +525,166 @@ defmodule Ampule.Compiler do
         slots: st.slots
       }
     }
+  end
+
+  # ------------------------------------------------------------ the library
+  #
+  # The functions of the library that are written in the language of scripts
+  # are compiled like those of a script, from the forms that Ampule.Library
+  # holds. Every feature is there for them, whatever the dialect has, and they
+  # see nothing of the dialect.
+
+  defp library(%{wanted: wanted} = st) when map_size(wanted) == 0, do: st
+
+  defp library(st) do
+    first = st.function_count
+
+    # The script named them before they had a number. They get their numbers
+    # in the order in which the script named them.
+    keys =
+      st.wanted
+      |> Enum.sort_by(fn {_key, {:later, place}} -> place end)
+      |> Enum.map(&elem(&1, 0))
+
+    wanted = keys |> Enum.with_index(first) |> Map.new()
+
+    nodes =
+      Enum.map(st.nodes, fn
+        {:call, {:later, place}, arguments, tail?} -> {:call, first + place, arguments, tail?}
+        node -> node
+      end)
+
+    compile_library(%{
+      st
+      | wanted: wanted,
+        queue: keys,
+        nodes: nodes,
+        function_count: first + length(keys),
+        features: Dialect.features(),
+        vocabulary: nil,
+        commands: %{},
+        effects: %{},
+        context: %{},
+        captures: %{},
+        allowed: :all
+    })
+  end
+
+  defp compile_library(%{queue: []} = st), do: st
+
+  defp compile_library(%{queue: [{module, name, arity} = key | queue]} = st) do
+    clauses = Library.definition(module, name, arity)
+    st = %{st | queue: queue, library: {module, name}}
+
+    st =
+      function(st, Map.fetch!(st.wanted, key), library_label(module, name, arity), fn st ->
+        {clauses, st} = Enum.map_reduce(clauses, st, &definition_clause/2)
+        {{arity, clauses}, st}
+      end)
+
+    compile_library(st)
+  end
+
+  defp library_label(@kernel, name, arity), do: "#{name}/#{arity}"
+  defp library_label(module, name, arity), do: "#{module}.#{name}/#{arity}"
+
+  # The number of a function of the library in the table of functions. The
+  # first call of one puts it on the list of what is to be compiled.
+  defp want(key, st) do
+    case st.wanted do
+      %{^key => number} ->
+        {number, st}
+
+      wanted when st.library == nil ->
+        number = {:later, map_size(wanted)}
+        {number, %{st | wanted: Map.put(wanted, key, number)}}
+
+      wanted ->
+        number = st.function_count
+
+        {number,
+         %{
+           st
+           | wanted: Map.put(wanted, key, number),
+             queue: [key | st.queue],
+             function_count: number + 1
+         }}
+    end
+  end
+
+  # The node for a call of a function of the library. What is called is looked
+  # up before the arguments are compiled.
+  defp library_call(module, name, args, at, tail?, st) do
+    arity = length(args)
+
+    found =
+      if st.library == nil,
+        do: Library.lookup(module, name, arity),
+        else: Library.inside(module, name, arity)
+
+    case found do
+      {:native, key} ->
+        {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
+        {{:lib, key, ids}, st}
+
+      :script ->
+        {number, st} = want({module, name, arity}, st)
+        {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
+        {{:call, number, ids, library_tail?(module, name, tail?, st)}, st}
+
+      :error ->
+        fail(
+          at,
+          "#{cut(module)}.#{cut(name)}/#{arity} is not a function of the library",
+          library_hint(module, name, arity)
+        )
+    end
+  end
+
+  # A call from a script takes the place of its caller like any other call. A
+  # function of the library leaves a frame when it calls one of another name, so
+  # that a report can say which function of the library the script called.
+  defp library_tail?(_module, _name, tail?, %{library: nil} = st), do: tail? and st.space != 0
+  defp library_tail?(module, name, tail?, st), do: tail? and st.library == {module, name}
+
+  defp library_hint(module, name, arity) do
+    names = module |> Library.functions() |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+
+    case Library.arities(module, name) do
+      [] ->
+        best = Suggest.closest(name, names)
+        best && "did you mean #{module}.#{best}/#{nearest(Library.arities(module, best), arity)}?"
+
+      arities ->
+        "did you mean #{module}.#{name}/#{nearest(arities, arity)}?"
+    end
+  end
+
+  defp nearest(arities, arity), do: Enum.min_by(arities, &{abs(&1 - arity), &1})
+
+  # Whether a script can name this module, and the message when it cannot.
+  defp module!(module, at, st) do
+    cond do
+      st.library != nil ->
+        :ok
+
+      module == @kernel ->
+        fail(
+          at,
+          "module Kernel is not available",
+          "its functions are called without the name of a module, as in round(2.5)"
+        )
+
+      module not in Library.modules() ->
+        best = Suggest.closest(module, Library.modules())
+        fail(at, "module #{cut(module)} is not available", best && "did you mean #{best}?")
+
+      st.allowed != :all and module not in st.allowed ->
+        fail(at, "the module #{module} of the library is switched off in this dialect")
+
+      true ->
+        :ok
+    end
   end
 
   # Compiles a function of the script, with all of its clauses.
@@ -730,7 +936,13 @@ defmodule Ampule.Compiler do
         {slot, name, from, last}
       end
 
-    slots = Map.update(st.slots, st.space, seen, &(seen ++ &1))
+    # The variables of the library are not those of a script, and no report
+    # shows them.
+    slots =
+      if st.library == nil,
+        do: Map.update(st.slots, st.space, seen, &(seen ++ &1)),
+        else: st.slots
+
     %{st | scopes: rest, visible: visible, slots: slots}
   end
 
@@ -937,6 +1149,10 @@ defmodule Ampule.Compiler do
       {:apply, apply_at, callee, args} ->
         expression({:apply, apply_at, callee, [left | args]}, tail?, st)
 
+      # text |> String.upcase()
+      {:remote, remote_at, {:module, _at, _names} = target, name, args, true} ->
+        expression({:remote, remote_at, target, name, [left | args], true}, tail?, st)
+
       {:remote, remote_at, _target, _name, _args, true} ->
         not_part(remote_at)
 
@@ -1026,26 +1242,26 @@ defmodule Ampule.Compiler do
   defp expr({:capture, at, {:local, name, arity}}, _tail?, _statement?, st) do
     feature(:fn, "&", at, st)
 
-    case st.captures do
-      %{{^name, ^arity} => index} ->
-        emit({:fn, index, arity, []}, at, st)
-
-      _none ->
-        index = st.function_count
-        parameters = for number <- 1..arity//1, do: {:variable, at, "&/#{number}"}
-        clause = {:clause, at, parameters, nil, {:call, at, name, parameters, nil}}
-        {id, st} = function_value([clause], "&#{cut(name)}/#{arity}", at, st)
-        {id, %{st | captures: Map.put(st.captures, {name, arity}, index)}}
-    end
+    captured({name, arity}, "&#{cut(name)}/#{arity}", at, st, fn parameters ->
+      {:call, at, name, parameters, nil}
+    end)
   end
 
+  # &String.upcase/1 is the same for a function of the library.
   defp expr(
-         {:capture, at, {:remote, {:module, _at, names}, _name, _arity}},
+         {:capture, at, {:remote, {:module, module_at, names}, name, arity}},
          _tail?,
          _statement?,
-         _st
-       ),
-       do: fail(at, "module #{cut(Enum.join(names, "."))} is not available")
+         st
+       ) do
+    feature(:fn, "&", at, st)
+    module = Enum.join(names, ".")
+    module!(module, at, st)
+
+    captured({module <> "." <> name, arity}, "&#{module}.#{cut(name)}/#{arity}", at, st, fn
+      parameters -> {:remote, at, {:module, module_at, names}, name, parameters, true}
+    end)
+  end
 
   defp expr({:capture, at, {:remote, _target, _name, _arity}}, _tail?, _statement?, _st),
     do: fail(at, "& takes the name of a function, as in &name/1")
@@ -1076,12 +1292,15 @@ defmodule Ampule.Compiler do
         raise_call(args, at, st)
 
       is_map_key(@operator_calls, {name, arity}) ->
-        operator = Map.fetch!(@operator_calls, {name, arity})
+        operator_call(Map.fetch!(@operator_calls, {name, arity}), args, at, st)
 
-        case Enum.map_reduce(args, st, &expression(&1, false, &2)) do
-          {[one], st} -> emit({:op1, operator, one}, at, st)
-          {[left, right], st} -> emit({:op2, operator, left, right}, at, st)
-        end
+      Library.lookup(@kernel, name, arity) != :error ->
+        {node, st} = library_call(@kernel, name, args, at, tail?, st)
+        emit(node, at, st)
+
+      st.library != nil ->
+        {node, st} = library_call(elem(st.library, 0), name, args, at, tail?, st)
+        emit(node, at, st)
 
       true ->
         {node, st} = called(name, args, at, tail?, st)
@@ -1111,13 +1330,18 @@ defmodule Ampule.Compiler do
     )
   end
 
+  # String.upcase(text): a function of the library.
   defp expr(
-         {:remote, at, {:module, _at, names}, _name, _args, _brackets?},
-         _tail?,
+         {:remote, at, {:module, _at, names}, name, args, _brackets?},
+         tail?,
          _statement?,
-         _st
-       ),
-       do: fail(at, "module #{cut(Enum.join(names, "."))} is not available")
+         st
+       ) do
+    module = Enum.join(names, ".")
+    module!(module, at, st)
+    {node, st} = library_call(module, name, args, at, tail?, st)
+    emit(node, at, st)
+  end
 
   defp expr(
          {:remote, at, {:atom, _at, module}, name, _args, _brackets?},
@@ -1183,6 +1407,14 @@ defmodule Ampule.Compiler do
 
   defp expr(form, _tail?, _statement?, _st) when is_tuple(form) and tuple_size(form) >= 2,
     do: not_part(elem(form, 1))
+
+  # An operator that is written as a call, such as rem(a, b).
+  defp operator_call(operator, args, at, st) do
+    case Enum.map_reduce(args, st, &expression(&1, false, &2)) do
+      {[one], st} -> emit({:op1, operator, one}, at, st)
+      {[left, right], st} -> emit({:op2, operator, left, right}, at, st)
+    end
+  end
 
   # raise "text" ends the run.
   defp raise_call([{:other, _at, {:module, _names}} | _rest], at, _st) do
@@ -1259,6 +1491,22 @@ defmodule Ampule.Compiler do
 
     {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
     {node.(ids), st}
+  end
+
+  # The function value for &name/2. The first one of a name makes the function,
+  # and every later one is a value of that function.
+  defp captured({_name, arity} = key, label, at, st, body) do
+    case st.captures do
+      %{^key => index} ->
+        emit({:fn, index, arity, []}, at, st)
+
+      _none ->
+        index = st.function_count
+        parameters = for number <- 1..arity//1, do: {:variable, at, "&/#{number}"}
+        clause = {:clause, at, parameters, nil, body.(parameters)}
+        {id, st} = function_value([clause], label, at, st)
+        {id, %{st | captures: Map.put(st.captures, key, index)}}
+    end
   end
 
   # A function value: a function of its own, which reads the variables around
@@ -1505,6 +1753,7 @@ defmodule Ampule.Compiler do
     known =
       Map.keys(st.table) ++
         Map.keys(@operator_calls) ++
+        Library.functions(@kernel) ++
         Enum.sort(Map.keys(st.commands)) ++ Enum.sort(Map.keys(st.effects))
 
     cond do

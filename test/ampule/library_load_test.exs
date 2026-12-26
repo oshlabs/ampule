@@ -1,0 +1,398 @@
+defmodule Ampule.LibraryLoadTest do
+  @moduledoc false
+  # A function of the library that is written in Elixir is one step of a run,
+  # and a run cannot pause inside it. So each of them must be done in the time
+  # that the steps it charges stand for, and with memory that is not far above
+  # what it is given and what it makes.
+  #
+  # Here every one of them is called with the largest and the most awkward
+  # values that the limits allow: a megabyte of text of several kinds, lists
+  # and tuples of 65,536 elements, maps of 30,000 and of 65,536 entries. A
+  # function that takes several values gets them from one of a few sets, so
+  # that every function meets every kind. Every call is made in a process of
+  # its own, which has what the call is given and nothing else, under the limit
+  # on memory that a process of a run should have at the least (design 9.3).
+  #
+  # Time is measured against the script language on the same machine: a step of
+  # a native function may take as long as a few steps of a script, and no call
+  # longer than the most that one step may cost.
+  use ExUnit.Case, async: false
+
+  alias Ampule.Library
+  alias Ampule.Library.Internal
+  alias Ampule.Library.Tools
+  alias Ampule.Limits
+  alias Ampule.Test.Fuzz
+
+  @memory 32 * 1024 * 1024
+
+  # How many steps of a script one charged step of the library may take, and
+  # what a call may take besides.
+  @times 8
+  @slack_micros 3_000
+
+  @modules ["Kernel" | Library.modules()]
+
+  # Which value of a set a parameter gets, by its name.
+  @values %{
+    "text" => :text,
+    "pattern" => :pattern,
+    "prefix" => :pattern,
+    "suffix" => :pattern,
+    "replacement" => :joiner,
+    "joiner" => :joiner,
+    "padding" => :padding,
+    "list" => :list,
+    "tail" => :list,
+    "keys" => :list,
+    "enumerable" => :enumerable,
+    "enumerables" => :enumerables,
+    "map" => :map,
+    "key" => :key,
+    "keywords" => :keywords,
+    "tuple" => :tuple,
+    "index" => :place,
+    "start" => :place,
+    "amount" => :place,
+    "offset" => :place,
+    "count" => :count,
+    "length" => :count,
+    "precision" => :precision,
+    "number" => :float,
+    "float" => :float,
+    "integer" => :integer,
+    "value" => :value,
+    "element" => :value,
+    "default" => :value,
+    "first" => :text,
+    "second" => :value,
+    "range" => :range,
+    "options" => :options
+  }
+
+  defp sets do
+    [
+      plain: fn ->
+        list = Enum.to_list(1..65_536)
+
+        %{
+          text: String.duplicate("aB", 500_000),
+          pattern: " ",
+          joiner: "-",
+          padding: " ",
+          list: list,
+          enumerable: list,
+          enumerables: [list, list],
+          map: Map.new(1..30_000, &{&1, &1}),
+          key: 5,
+          keywords: List.duplicate({:a, 1}, 30_000),
+          tuple: List.to_tuple(list),
+          place: -1,
+          count: 1,
+          precision: 0,
+          float: 1.5,
+          integer: Integer.pow(10, 300),
+          value: 0,
+          range: 2..-2//1,
+          options: []
+        }
+      end,
+      words: fn ->
+        texts = Enum.map(Enum.shuffle(1..65_536), &Integer.to_string/1)
+        map = Map.new(1..30_000, &{Integer.to_string(&1), &1})
+
+        %{
+          text: String.duplicate("a ", 500_000),
+          pattern: [" ", "a", "é", "\r\n"],
+          joiner: ", ",
+          padding: "é",
+          list: texts,
+          enumerable: map,
+          enumerables: Enum.map(1..30_000, &[&1]),
+          map: map,
+          key: "nope",
+          keywords: Enum.map(1..30_000, &{if(rem(&1, 2) == 0, do: :a, else: :b), &1}),
+          tuple: List.to_tuple(texts),
+          place: 60_000,
+          count: 65_536,
+          precision: 15,
+          float: 1.0e-300,
+          integer: -Integer.pow(10, 300),
+          value: String.duplicate("語", 300_000),
+          range: 0..-1//2,
+          options: [trim: true]
+        }
+      end,
+      wide: fn ->
+        floats = Enum.map(Enum.shuffle(1..65_536), &(&1 * 1.5))
+
+        %{
+          text: String.duplicate("語", 300_000),
+          pattern: "",
+          joiner: "",
+          padding: "äö€",
+          list: floats,
+          enumerable: 1..65_536,
+          enumerables: [1..65_536, floats],
+          map: Map.new(1..65_536, &{&1, &1}),
+          key: 65_536,
+          keywords: List.duplicate({:b, "b"}, 30_000),
+          tuple: List.to_tuple(floats),
+          place: 0,
+          count: 7,
+          precision: 3,
+          float: 1.0e300,
+          integer: 7,
+          value: 1.0e300,
+          range: -5..-1//1,
+          options: [parts: 60_000]
+        }
+      end,
+      marks: fn ->
+        mixed = Enum.map(Enum.shuffle(1..65_536), &if(rem(&1, 2) == 0, do: &1 * 1.0, else: &1))
+        long = Enum.shuffle(Enum.map(1..4_000, &(String.duplicate("a", 200) <> to_string(&1))))
+
+        %{
+          text: String.duplicate("e" <> String.duplicate("\u{301}", 1_500), 300),
+          pattern: "\u{301}",
+          joiner: "\u{301}",
+          padding: "e\u{301}",
+          list: mixed,
+          enumerable: long,
+          enumerables: [long, mixed, long],
+          map: Map.new(long, &{&1, 1}),
+          key: 1.5,
+          keywords: Enum.map(mixed, &{:c, &1}) |> Enum.take(30_000),
+          tuple: {},
+          place: -60_000,
+          count: 1_000_000,
+          precision: 15,
+          float: -0.5,
+          integer: 0,
+          value: mixed,
+          range: 1..-1//3,
+          options: [trim: true, parts: 2]
+        }
+      end,
+      spaces: fn ->
+        pairs = Enum.map(1..20_000, &{&1, [&1, &1]})
+
+        %{
+          text: String.duplicate(" ", 1_000_000),
+          pattern: ["\t", "  "],
+          joiner: String.duplicate("-", 16),
+          padding: "-",
+          list: List.duplicate(7, 65_536),
+          enumerable: pairs,
+          enumerables: [pairs, pairs],
+          map: Map.new(pairs),
+          key: 20_000,
+          keywords: pairs,
+          tuple: List.to_tuple(pairs),
+          place: 19_999,
+          count: 0,
+          precision: 1,
+          float: 123_456.789,
+          integer: Integer.pow(2, 1_023),
+          value: {1, [1, 1]},
+          range: 0..1_000_000//1,
+          options: [parts: 2]
+        }
+      end,
+      hangul: fn ->
+        list = Enum.to_list(1..65_536)
+
+        %{
+          text: String.duplicate("한국어 ", 100_000),
+          pattern: "어",
+          joiner: "한",
+          padding: "한국",
+          list: Enum.reverse(list),
+          enumerable: Map.new(list, &{&1, &1}),
+          enumerables: [list],
+          map: Map.new(list, &{Integer.to_string(&1), 1}),
+          key: "1",
+          keywords: [],
+          tuple: {1, "a"},
+          place: 65_535,
+          count: 400_000,
+          precision: 2,
+          float: 0.1,
+          integer: -1,
+          value: "한",
+          range: -3..-1//1,
+          options: [trim: false]
+        }
+      end
+    ]
+  end
+
+  # Calls that the sets do not make: the worst that was found for a function.
+  defp others do
+    nested = Enum.reduce(1..60_000, [1], fn _number, list -> [list] end)
+    giant = "a" <> String.duplicate("\u{301}", 300_000)
+    digits = String.duplicate("9", 250_000)
+    same = Enum.map(1..3_000, &{1, [1, &1]})
+    pairs = Enum.map(Enum.shuffle(1..65_536), &{&1, &1})
+    texts = Enum.map(pairs, fn {key, _value} -> {Integer.to_string(key), 1} end)
+
+    [
+      {Library.List, :flatten, [nested]},
+      {Library.Kernel, :inspect, [nested]},
+      {Library.Enum, :uniq, [same]},
+      {Library.Enum, :member?, [same, {1, [1, 0]}]},
+      {Library.List, :delete, [same, {1, [1, 0]}]},
+      {Library.Integer, :parse, [String.duplicate("0", 1_000_000)]},
+      {Library.Integer, :parse, [String.duplicate("7", 1_000_000)]},
+      {Library.String, :to_integer, [String.duplicate("7", 308)]},
+      {Library.Float, :parse, ["0." <> digits]},
+      {Library.Float, :parse, ["1." <> String.duplicate("0", 1_000) <> "e5"]},
+      {Library.Float, :parse, [String.duplicate("9", 300) <> "." <> String.duplicate("1", 700)]},
+      {Library.String, :to_float, ["1." <> digits]},
+      {Library.String, :duplicate, ["ab", 500_000]},
+      {Library.String, :contains?,
+       [String.duplicate("a", 1_000_000), String.duplicate("a", 999) <> "b"]},
+      {Library.String, :reverse, [String.duplicate("語", 40_000)]},
+      {Library.String, :reverse, [String.duplicate("👨‍👩‍👧‍👦", 5_000)]},
+      {Library.String, :pad_leading, [String.duplicate("é", 100_000), 300_000, "é"]},
+      {Library.String, :pad_trailing, ["a", 1_000_000, " "]},
+      {Library.String, :replace,
+       [String.duplicate("a,", 32_000), ",", String.duplicate("b", 15)]},
+      {Library.String, :split, [String.duplicate("é", 60_000), "", []]},
+      {Internal, :groups, [pairs]},
+      {Internal, :groups, [texts]},
+      {Internal, :groups, [Enum.map(pairs, fn {key, value} -> {rem(key, 10), value} end)]},
+      {Internal, :sort_keyed, [pairs]},
+      {Internal, :sort_keyed, [texts, :desc]},
+      {Internal, :concat, [Enum.map(1..30_000, &[&1]), "Enum.flat_map"]},
+      {Internal, :items, [Map.new(Enum.take(pairs, 30_000)), "Enum.map"]}
+    ] ++
+      for(
+        function <- ~w(length first last capitalize reverse)a,
+        do: {Library.String, function, [giant]}
+      )
+  end
+
+  test "no call takes longer than its steps stand for, or more memory than a run has" do
+    unit = nanoseconds_of_a_step()
+    limits = Limits.new()
+    most = time(Tools.step(limits), unit)
+
+    groups =
+      [{:others, fn -> others() end} | Enum.map(sets(), fn {name, values} -> {name, values} end)]
+
+    found =
+      groups
+      |> Task.async_stream(&group(&1, limits, unit, most),
+        max_concurrency: max(div(System.schedulers_online(), 4), 1),
+        timeout: :infinity
+      )
+      |> Enum.flat_map(fn {:ok, found} -> found end)
+
+    assert found == []
+  end
+
+  test "every function that is written in Elixir is called" do
+    for module <- @modules, entry <- Library.entries(module), entry.kind == :native do
+      for parameter <- entry.parameters do
+        assert is_map_key(@values, String.replace(parameter, ~r/\d$/, "")),
+               "#{module}.#{entry.name}: no value for the parameter #{parameter}"
+      end
+    end
+
+    for {name, values} <- sets() do
+      assert Enum.sort(Map.keys(values.())) == Enum.sort(Enum.uniq(Map.values(@values))),
+             "the values of the set #{name}"
+    end
+  end
+
+  # The calls of one group, made from a process that holds their values. Gives
+  # what is wrong with them in a few words each: nothing that is large leaves
+  # that process.
+  defp group({name, values}, limits, unit, most) do
+    outcome =
+      Fuzz.guarded(
+        fn ->
+          calls = calls(name, values.())
+          for call <- calls, wrong = wrong(call, limits, unit, most, 3), do: wrong
+        end,
+        max_heap_bytes: 1024 * 1024 * 1024,
+        timeout: 300_000
+      )
+
+    case outcome do
+      {:ok, found, _micros} -> found
+      other -> ["the calls of #{name} ended with #{inspect(other)}"]
+    end
+  end
+
+  defp calls(:others, calls), do: calls
+
+  defp calls(_name, values) do
+    for module <- @modules,
+        entry <- Library.entries(module),
+        entry.kind == :native,
+        arity <- entry.arities do
+      arguments =
+        entry.parameters
+        |> Enum.take(arity)
+        |> Enum.map(&Map.fetch!(values, Map.fetch!(@values, String.replace(&1, ~r/\d$/, ""))))
+
+      {Module.safe_concat(Library, module), String.to_existing_atom(entry.name), arguments}
+    end
+  end
+
+  # Nil, or what is wrong with a call. A call that is too slow is made again:
+  # one that is slow once was held up by something else.
+  defp wrong({module, function, arguments} = call, limits, unit, most, tries) do
+    measured =
+      Fuzz.guarded(
+        fn ->
+          {micros, result} = :timer.tc(fn -> module.call(function, arguments, limits) end)
+          {micros, allowed(result, unit, most)}
+        end,
+        max_heap_bytes: @memory,
+        timeout: 60_000
+      )
+
+    case measured do
+      {:ok, {micros, allowed}, _micros} when micros <= allowed ->
+        nil
+
+      {:ok, {_micros, _allowed}, _all} when tries > 1 ->
+        wrong(call, limits, unit, most, tries - 1)
+
+      {:ok, {micros, allowed}, _all} ->
+        "#{inspect(module)}.#{function} took #{micros} µs, and may take #{allowed}"
+
+      other ->
+        "#{inspect(module)}.#{function} ended with #{inspect(other)}"
+    end
+  end
+
+  # The time that a call may take, in microseconds, by what it charged. A call
+  # that is refused ends the run, so it may take what the largest step may.
+  defp allowed({:ok, _value, cost}, unit, most), do: min(time(cost, unit), most)
+  defp allowed({:ok, _value}, unit, _most), do: time(1, unit)
+  defp allowed({:error, _reason, _values, cost}, unit, most), do: min(time(cost, unit), most)
+  defp allowed({:error, _reason, _values}, _unit, most), do: most
+
+  defp time(steps, unit), do: @slack_micros + div(@times * unit * steps, 1_000)
+
+  # What a step of a script takes here, in nanoseconds: the best of a few runs
+  # of a loop that counts down.
+  defp nanoseconds_of_a_step do
+    source =
+      "def down(0, sum), do: sum\ndef down(n, sum), do: down(n - 1, sum + n)\ndown(20000, 0)"
+
+    {:ok, program} = Ampule.compile(source, %Ampule.Dialect{})
+
+    times =
+      for _round <- 1..5 do
+        {micros, {:done, _value, run}} = :timer.tc(fn -> Ampule.run(program) end)
+        div(micros * 1_000, run.steps)
+      end
+
+    max(Enum.min(times), 1)
+  end
+end

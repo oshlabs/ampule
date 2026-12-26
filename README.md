@@ -16,8 +16,10 @@ continued, and every error says where in the script it happened. An atom that a 
 never becomes an atom of the VM, and what a script gives back is measured before the host gets
 it. An application declares the commands, the effects and the context of its own dialect. A
 script that calls an effect hands the host a request and waits, and a run that waits can be
-stored as a small binary and finished later, in another VM. The library, structs, events and
-script modules come with the next milestones.
+stored as a small binary and finished later, in another VM. A script has a library under the
+names of Elixir: `String`, `Integer`, `Float`, `List`, `Tuple`, `Map`, `Keyword` and `Enum`, each
+function priced by the size of its work. Structs, events and script modules come with the next
+milestones.
 
 ```elixir
 defmodule MyApp.Dialplan do

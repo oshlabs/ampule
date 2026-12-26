@@ -569,8 +569,21 @@ defmodule Ampule.Test.Generators do
       [:unless, :cond, :with_pair, :with_guard, :with_plain, :case_guard, :guard_in] ++
       [:guard_alternatives, :guard_field, :fn_clauses] ++
       shapes_of(kind, context) ++
+      library_of(kind) ++
       commands_of(kind) ++ effects_of(kind, context) ++ context_of(kind, context)
   end
+
+  # Calls into the library.
+  defp library_of(:int), do: [:lib_count, :lib_fold, :lib_number]
+  defp library_of(:float), do: [:lib_float]
+  defp library_of(:text), do: [:lib_text, :lib_text_of, :lib_joined]
+  defp library_of(:bool), do: [:lib_test]
+  defp library_of(:null), do: [:lib_nothing]
+  defp library_of(:atom), do: [:lib_atom]
+  defp library_of(:list), do: [:lib_list, :lib_list_each, :lib_sorted]
+  defp library_of(:pair), do: [:lib_pair]
+  defp library_of(:map), do: [:lib_map]
+  defp library_of(:fun), do: [:lib_fun]
 
   # Calls of effects with arguments that are never refused. The host of the
   # tests answers each the same way every time, and has each as a function, so
@@ -749,32 +762,37 @@ defmodule Ampule.Test.Generators do
     failing_anywhere() ++
       [:match_literal, :one_too_many, :only_for_true, :missing_key, :range_down] ++
       [:head_of_any, :elem_outside, :length_of_number, :access_of_number, :bits_of_text] ++
-      [:bits_odd_size]
+      [:bits_odd_size, :lib_failing_int]
   end
 
   defp shapes_that_can_fail(:bool, _context) do
     failing_anywhere() ++
       [:same_function, :same_nest, :pinned_nest, :and_with_number, :member_of_number] ++
-      [:member_of_nest, :guard_on_nest]
+      [:member_of_nest, :guard_on_nest, :lib_failing_bool]
   end
 
   defp shapes_that_can_fail(:text, _context),
-    do: failing_anywhere() ++ [:join_with_atom, :text_of_list, :bits_odd, :bits_huge]
+    do:
+      failing_anywhere() ++
+        [:join_with_atom, :text_of_list, :bits_odd, :bits_huge, :lib_failing_text]
 
   defp shapes_that_can_fail(:list, _context) do
     failing_anywhere() ++
-      [:tail_that_is_no_list, :concat_with_number, :without_number, :tail_of_any]
+      [:tail_that_is_no_list, :concat_with_number, :without_number, :tail_of_any] ++
+      [:lib_failing_list]
   end
 
   defp shapes_that_can_fail(:map, _context) do
-    failing_anywhere() ++ [:change_missing_key, :change_what_is_no_map, :key_that_is_a_list]
+    failing_anywhere() ++
+      [:change_missing_key, :change_what_is_no_map, :key_that_is_a_list, :lib_failing_map]
   end
 
   defp shapes_that_can_fail(_kind, _context), do: failing_anywhere()
 
   # What can fail whatever the kind of its value is.
   defp failing_anywhere do
-    [:case_without_rest, :raise, :cond_without_true, :with_without_clause, :fn_without_clause]
+    [:case_without_rest, :raise, :cond_without_true, :with_without_clause, :fn_without_clause] ++
+      [:lib_too_much]
   end
 
   # f.(x) needs a function value, which expression/0 has none of.
@@ -1909,6 +1927,394 @@ defmodule Ampule.Test.Generators do
 
   defp shape(:not, _kind, depth, context), do: map(of_kind(:bool, depth, context), &"(not #{&1})")
   defp shape(:bang, _kind, depth, context), do: map(any_kind(depth, context), &"(!#{&1})")
+
+  # ---- the library
+  #
+  # Calls that take every value of their kinds and mean the same in Elixir. A
+  # map goes through them with keys that have one order here and there.
+
+  defp shape(:lib_count, _kind, depth, context) do
+    one_of([
+      map(of_kind(:text, depth, context), &"String.length(#{&1})"),
+      map(of_kind(:list, depth, context), &"Enum.count(#{&1})"),
+      map(of_kind(:list, depth, context), &"Enum.sum(#{&1})"),
+      map(of_kind(:list, depth, context), &"Enum.max([0 | #{&1}])"),
+      map(of_kind(:list, depth, context), &"Enum.min([0 | #{&1}])"),
+      map(of_kind(:list, depth, context), &"length(Enum.uniq(#{&1}))"),
+      map(of_kind(:map, depth, context), &"Map.get(#{&1}, :count)"),
+      map(of_kind(:map, depth, context), &"Map.fetch!(#{&1}, :count)"),
+      two(:list, :int, depth, context, &"Enum.count(#{&1}, fn q -> q > #{&2} end)"),
+      two(:list, :int, depth, context, &"Enum.at(#{&1}, 0, #{&2})"),
+      two(:int, :int, depth, context, &"max(#{&1}, #{&2})"),
+      two(:int, :int, depth, context, &"min(#{&1}, #{&2})")
+    ])
+  end
+
+  defp shape(:lib_fold, _kind, depth, context) do
+    one_of([
+      two(:list, :int, depth, context, &"Enum.reduce(#{&1}, #{&2}, fn q, sum -> sum + q end)"),
+      map(of_kind(:list, depth, context), &"Enum.reduce([1 | #{&1}], fn q, sum -> sum - q end)"),
+      map(of_kind(:int, depth, context), &"Enum.reduce(1..5, #{&1}, fn q, sum -> sum + q end)"),
+      map(of_kind(:int, depth, context), &"Enum.reduce(9..1//-3, #{&1}, &(&1 + &2))"),
+      map(
+        of_kind(:list, depth, context),
+        &"(#{&1} |> Enum.map(fn q -> q * 2 end) |> Enum.sum())"
+      ),
+      map(of_kind(:list, depth, context), &"List.first(#{&1}, 0)"),
+      map(of_kind(:list, depth, context), &"List.last(#{&1}, 0)"),
+      map(of_kind(:text, depth, context), &"Enum.count(String.split(#{&1}))"),
+      map(of_kind(:list, depth, context), &"Enum.find_index([0 | #{&1}], fn q -> q == 0 end)"),
+      map(of_kind(:list, depth, context), &"Enum.find(#{&1}, 0, fn q -> q > 3 end)"),
+      map(
+        of_kind(:list, depth, context),
+        &"Enum.reduce(#{&1}, 0, fn q, sum -> sum + fetch(q) end)"
+      ),
+      map(of_kind(:int, depth, context), &"then(#{&1}, fn q -> q + 1 end)")
+    ])
+  end
+
+  defp shape(:lib_number, _kind, depth, context) do
+    one_of([
+      map(of_kind(:float, depth, context), &"round(#{&1})"),
+      map(of_kind(:float, depth, context), &"trunc(#{&1})"),
+      map(of_kind(:float, depth, context), &"floor(#{&1})"),
+      map(of_kind(:float, depth, context), &"ceil(#{&1})"),
+      map(of_kind(:int, depth, context), &"round(#{&1})"),
+      map(of_kind(:int, depth, context), &"String.to_integer(Integer.to_string(#{&1}))"),
+      map(
+        of_kind(:int, depth, context),
+        &"elem(Integer.parse(to_string(#{&1}) <> \" left\"), 0)"
+      ),
+      map(of_kind(:text, depth, context), &"byte_size(String.upcase(#{&1}))"),
+      two(:list, :int, depth, context, &"Enum.count(Enum.take(#{&1}, #{&2}))"),
+      two(:list, :int, depth, context, &"Enum.count(Enum.drop(#{&1}, #{&2}))")
+    ])
+  end
+
+  defp shape(:lib_float, _kind, depth, context) do
+    one_of([
+      map(of_kind(:float, depth, context), &"Float.round(#{&1}, 2)"),
+      map(of_kind(:float, depth, context), &"Float.floor(#{&1})"),
+      map(of_kind(:float, depth, context), &"Float.ceil(#{&1}, 1)"),
+      map(of_kind(:float, depth, context), &"String.to_float(Float.to_string(#{&1}))"),
+      map(of_kind(:float, depth, context), &"elem(Float.parse(Float.to_string(#{&1})), 0)"),
+      map(of_kind(:float, depth, context), &"Enum.sum([#{&1}, 0.5])"),
+      map(of_kind(:float, depth, context), &"Enum.max([#{&1}, 1.5])"),
+      two(:float, :float, depth, context, &"max(#{&1}, #{&2})"),
+      two(:float, :float, depth, context, &"min(#{&1}, #{&2})")
+    ])
+  end
+
+  defp shape(:lib_text, _kind, depth, context) do
+    one_of([
+      bind(
+        member_of(~w(upcase downcase capitalize trim trim_leading trim_trailing reverse)),
+        fn name -> map(of_kind(:text, depth, context), &"String.#{name}(#{&1})") end
+      ),
+      two(:text, :text, depth, context, &"String.replace(#{&1}, \"a\", #{&2})"),
+      two(:text, :text, depth, context, &~s|String.replace(#{&1}, ["e", " "], #{&2})|),
+      map(of_kind(:text, depth, context), &"String.slice(#{&1}, 1, 3)"),
+      map(of_kind(:text, depth, context), &"String.slice(#{&1}, 0..2)"),
+      map(of_kind(:text, depth, context), &"String.duplicate(#{&1}, 2)"),
+      map(of_kind(:text, depth, context), &"String.pad_leading(#{&1}, 5, \"0\")"),
+      map(of_kind(:text, depth, context), &"String.pad_trailing(#{&1}, 4)"),
+      map(of_kind(:text, depth, context), &"(#{&1} |> String.trim() |> String.upcase())"),
+      map(of_kind(:text, depth, context), &"(String.first(#{&1}) || \"\")"),
+      map(of_kind(:text, depth, context), &"(String.last(#{&1}) || \"\")"),
+      two(:text, :text, depth, context, &"max(#{&1}, #{&2})")
+    ])
+  end
+
+  defp shape(:lib_text_of, _kind, depth, context) do
+    # Elixir shows a list of small numbers as characters, and a text in full
+    # however long it is, so what is shown here is small and has neither.
+    shown = bind(member_of([:int, :float, :bool, :null, :atom]), &of_kind(&1, depth, context))
+
+    one_of([
+      map(with_text(depth, context), &"to_string(#{&1})"),
+      map(shown, &"inspect(#{&1})"),
+      map(of_kind(:int, depth, context), &"Integer.to_string(#{&1})"),
+      map(of_kind(:float, depth, context), &"Float.to_string(#{&1})")
+    ])
+  end
+
+  defp shape(:lib_joined, _kind, depth, context) do
+    one_of([
+      two(:list, :text, depth, context, &"Enum.join(#{&1}, #{&2})"),
+      two(:text, :text, depth, context, &"Enum.join([#{&1}, #{&2}], \", \")"),
+      map(of_kind(:list, depth, context), &"Enum.map_join(#{&1}, \"-\", fn q -> q + 1 end)"),
+      map(of_kind(:list, depth, context), &"Enum.map_join(#{&1}, &Integer.to_string/1)"),
+      map(of_kind(:text, depth, context), &~s|Enum.join(String.split(#{&1}, " "), "+")|),
+      map(
+        of_kind(:text, depth, context),
+        &"(#{&1} |> String.split() |> Enum.map(&String.capitalize/1) |> Enum.join(\" \"))"
+      ),
+      map(
+        fixed_list([literal(:text), literal(:text)]),
+        fn [one, other] -> "Enum.map_join([#{one}, #{other}], fn q -> ask(q) end)" end
+      )
+    ])
+  end
+
+  defp shape(:lib_test, _kind, depth, context) do
+    one_of([
+      two(:text, :text, depth, context, &"String.contains?(#{&1}, #{&2})"),
+      two(:text, :text, depth, context, &"String.starts_with?(#{&1}, #{&2})"),
+      two(:text, :text, depth, context, &"String.ends_with?(#{&1}, [\"a\", #{&2}])"),
+      two(:list, :int, depth, context, &"Enum.member?(#{&1}, #{&2})"),
+      map(of_kind(:list, depth, context), &"Enum.empty?(#{&1})"),
+      map(of_kind(:list, depth, context), &"Enum.all?(#{&1})"),
+      map(of_kind(:list, depth, context), &"Enum.any?(#{&1})"),
+      map(of_kind(:map, depth, context), &"Map.has_key?(#{&1}, :count)"),
+      map(of_kind(:map, depth, context), &"Map.has_key?(#{&1}, \"count\")"),
+      map(of_kind(:int, depth, context), &"Keyword.has_key?([level: #{&1}], :level)"),
+      two(:list, :int, depth, context, &"Enum.any?(#{&1}, fn q -> q > #{&2} end)"),
+      two(:list, :int, depth, context, &"Enum.all?(#{&1}, fn q -> q < #{&2} end)"),
+      map(of_kind(:list, depth, context), &"Enum.all?(#{&1}, &is_integer/1)"),
+      map(
+        of_kind(:text, depth, context),
+        &"Enum.any?(String.split(#{&1}), fn q -> q == \"a\" end)"
+      )
+    ])
+  end
+
+  defp shape(:lib_nothing, _kind, depth, context) do
+    one_of([
+      constant("List.first([])"),
+      map(of_kind(:list, depth, context), &"Enum.find(#{&1}, fn _q -> false end)"),
+      map(of_kind(:list, depth, context), &"Enum.at(#{&1}, 99)"),
+      map(of_kind(:map, depth, context), &"Map.get(#{&1}, :missing)"),
+      map(of_kind(:text, depth, context), &"String.at(#{&1}, 99)")
+    ])
+  end
+
+  defp shape(:lib_atom, _kind, depth, context) do
+    one_of([
+      map(of_kind(:list, depth, context), &"Enum.each(#{&1}, fn q -> q + 1 end)"),
+      map(of_kind(:list, depth, context), &"Enum.each(#{&1}, fn q -> fetch(q) end)"),
+      map(of_kind(:map, depth, context), &"Map.fetch(#{&1}, :missing)"),
+      map(of_kind(:text, depth, context), &"Float.parse(\"x\" <> #{&1})"),
+      map(of_kind(:atom, depth, context), &"Keyword.get([state: #{&1}], :state)"),
+      map(of_kind(:atom, depth, context), &"Map.get(%{state: #{&1}}, :state)"),
+      map(of_kind(:atom, depth, context), &"Enum.at([#{&1}], 0)"),
+      map(of_kind(:atom, depth, context), &"List.last([:ok, #{&1}])")
+    ])
+  end
+
+  defp shape(:lib_list, _kind, depth, context) do
+    one_of([
+      bind(
+        member_of(~w(Enum.reverse Enum.sort Enum.uniq Enum.to_list)),
+        fn name -> map(of_kind(:list, depth, context), &"#{name}(#{&1})") end
+      ),
+      map(of_kind(:list, depth, context), &"Enum.sort(#{&1}, :desc)"),
+      map(of_kind(:list, depth, context), &"List.flatten([#{&1}, [#{&1}]])"),
+      map(of_kind(:list, depth, context), &"Enum.concat([#{&1}, 1..3])"),
+      bind(
+        member_of(~w(Enum.take Enum.drop List.delete List.delete_at)),
+        fn name -> two(:list, :int, depth, context, &"#{name}(#{&1}, #{&2})") end
+      ),
+      two(:list, :int, depth, context, &"List.insert_at(#{&1}, #{&2}, 0)"),
+      two(:list, :int, depth, context, &"List.replace_at(#{&1}, #{&2}, 0)"),
+      two(:list, :list, depth, context, &"Enum.concat(#{&1}, #{&2})"),
+      two(:list, :list, depth, context, &"Enum.reverse(#{&1}, #{&2})"),
+      map(of_kind(:int, depth, context), &"List.duplicate(#{&1}, 3)"),
+      map(of_kind(:pair, depth, context), &"Tuple.to_list(put_elem(#{&1}, 1, 0))"),
+      map(of_kind(:map, depth, context), &"Map.values(Map.take(#{&1}, [:count]))"),
+      map(of_kind(:text, depth, context), &"Enum.map(String.split(#{&1}), &String.length/1)")
+    ])
+  end
+
+  defp shape(:lib_list_each, _kind, depth, context) do
+    one_of([
+      map(of_kind(:list, depth, context), &"Enum.map(#{&1}, fn q -> q * 2 end)"),
+      map(of_kind(:list, depth, context), &"Enum.map(#{&1}, &(&1 + 1))"),
+      map(of_kind(:list, depth, context), &"Enum.filter(#{&1}, fn q -> q > 0 end)"),
+      map(of_kind(:list, depth, context), &"Enum.reject(#{&1}, fn q -> rem(q, 2) == 0 end)"),
+      map(of_kind(:list, depth, context), &"Enum.flat_map(#{&1}, fn q -> [q, q] end)"),
+      map(of_kind(:list, depth, context), &"Enum.take_while(#{&1}, fn q -> q < 5 end)"),
+      map(of_kind(:list, depth, context), &"Enum.drop_while(#{&1}, fn q -> q < 0 end)"),
+      map(of_kind(:list, depth, context), &"elem(Enum.split_with(#{&1}, fn q -> q > 0 end), 1)"),
+      map(
+        of_kind(:list, depth, context),
+        &"(#{&1} |> Enum.with_index() |> Enum.map(fn {q, at} -> q + at end))"
+      ),
+      two(
+        :list,
+        :list,
+        depth,
+        context,
+        &"(Enum.zip(#{&1}, #{&2}) |> Enum.map(fn {a, b} -> a - b end))"
+      ),
+      map(
+        of_kind(:list, depth, context),
+        &"(#{&1} |> Enum.chunk_every(2) |> Enum.map(&Enum.sum/1))"
+      ),
+      map(of_kind(:int, depth, context), &"Enum.map(1..3, fn q -> q + #{&1} end)"),
+      map(
+        of_kind(:list, depth, context),
+        &"Map.keys(Enum.group_by(#{&1}, fn q -> rem(q, 3) end))"
+      ),
+      map(of_kind(:list, depth, context), &"Enum.sort(Map.values(Enum.frequencies(#{&1})))"),
+      map(of_kind(:list, depth, context), &"Enum.map(#{&1}, fn q -> fetch(q) end)")
+    ])
+  end
+
+  defp shape(:lib_sorted, _kind, depth, context) do
+    one_of([
+      map(of_kind(:list, depth, context), &"Enum.sort(#{&1}, fn a, b -> a >= b end)"),
+      map(of_kind(:list, depth, context), &"Enum.sort(#{&1}, &(&1 <= &2))"),
+      map(of_kind(:list, depth, context), &"Enum.sort_by(#{&1}, fn q -> -q end)"),
+      map(of_kind(:list, depth, context), &"Enum.sort_by(#{&1}, &abs/1, :desc)"),
+      map(of_kind(:list, depth, context), &"[Enum.min_by([0 | #{&1}], &abs/1)]"),
+      map(of_kind(:list, depth, context), &"[Enum.max_by([0 | #{&1}], fn q -> -q end)]")
+    ])
+  end
+
+  defp shape(:lib_pair, _kind, depth, context) do
+    one_of([
+      two(:int, :text, depth, context, &"List.to_tuple([#{&1}, #{&2}])"),
+      two(:int, :text, depth, context, &"hd(Enum.zip([#{&1}], [#{&2}]))"),
+      two(:pair, :int, depth, context, &"put_elem(#{&1}, 0, #{&2})"),
+      two(:int, :text, depth, context, &"{String.length(#{&2}), Integer.to_string(#{&1})}"),
+      map(of_kind(:pair, depth, context), &"Enum.at([#{&1}], 0)"),
+      map(of_kind(:pair, depth, context), &"List.first([#{&1}])"),
+      map(of_kind(:pair, depth, context), &"Enum.min_by([#{&1}, #{&1}], fn {q, _} -> q end)"),
+      two(
+        :list,
+        :pair,
+        depth,
+        context,
+        &"Enum.reduce(#{&1}, #{&2}, fn q, {n, t} -> {n + q, t} end)"
+      )
+    ])
+  end
+
+  defp shape(:lib_map, _kind, depth, context) do
+    one_of([
+      two(:map, :int, depth, context, &"Map.put(#{&1}, :count, #{&2})"),
+      two(:map, :int, depth, context, &"Map.put_new(#{&1}, :count, #{&2})"),
+      two(:map, :map, depth, context, &"Map.merge(#{&1}, #{&2})"),
+      two(
+        :map,
+        :map,
+        depth,
+        context,
+        &"Map.merge(#{&1}, #{&2}, fn _key, one, _other -> one end)"
+      ),
+      two(:int, :text, depth, context, &"Map.new([count: #{&1}, name: #{&2}])"),
+      map(of_kind(:map, depth, context), &"Map.update!(#{&1}, :count, fn q -> q + 1 end)"),
+      map(of_kind(:map, depth, context), &"Map.update(#{&1}, :count, 0, &(&1 * 2))"),
+      map(of_kind(:map, depth, context), &"Map.take(#{&1}, [:count, :name, :other])"),
+      map(of_kind(:map, depth, context), &"Map.delete(Map.put(#{&1}, :other, 1), :other)"),
+      map(of_kind(:map, depth, context), &"Map.drop(#{&1}, [:other])"),
+      map(of_kind(:map, depth, context), &"Map.new(Map.to_list(#{&1}))"),
+      map(of_kind(:map, depth, context), &"Map.new(#{&1}, fn {key, value} -> {key, value} end)")
+    ])
+  end
+
+  defp shape(:lib_fun, _kind, _depth, _context) do
+    member_of([
+      "(&round/1)",
+      "(&max(&1, 0))",
+      "(&Enum.sum([&1, 1]))",
+      "(&String.length(Integer.to_string(&1)))"
+    ])
+  end
+
+  # Calls into the library that fail for some values or for all: with something
+  # of the wrong kind, with more than a call can make, or in the function that
+  # they are given. They are for script/0 alone.
+
+  # More than one call of the library works on, whatever the limits of the run
+  # are: a function that is written in Elixir cannot pause in the middle.
+  defp shape(:lib_too_much, _kind, _depth, _context),
+    do: constant("String.reverse(String.duplicate(\"ab\", 100000))")
+
+  defp shape(:lib_failing_int, _kind, depth, context) do
+    one_of([
+      constant("Enum.count(Enum.to_list(1..100000))"),
+      constant("String.length(String.duplicate(\"ab\", 600000))"),
+      constant("Enum.max([])"),
+      map(any_kind(depth, context), &"Enum.sum(#{&1})"),
+      map(any_kind(depth, context), &"Enum.count(#{&1})"),
+      map(of_kind(:text, depth, context), &"String.to_integer(#{&1})"),
+      map(of_kind(:int, depth, context), &"Enum.reduce(1..#{&1}, 0, fn q, sum -> sum + q end)"),
+      map(of_kind(:int, depth, context), &"Enum.count(Enum.to_list(1..#{&1}))"),
+      map(of_kind(:list, depth, context), &"Enum.reduce(#{&1}, fn q, sum -> sum + q end)"),
+      map(any_kind(depth, context), &"Enum.reduce([1, 2], 0, #{&1})"),
+      map(
+        of_kind(:list, depth, context),
+        &"Enum.reduce(#{&1}, 0, fn q, sum -> sum + q.count end)"
+      )
+    ])
+  end
+
+  defp shape(:lib_failing_text, _kind, depth, context) do
+    one_of([
+      map(any_kind(depth, context), &"String.upcase(#{&1})"),
+      map(any_kind(depth, context), &"Enum.join(#{&1})"),
+      map(any_kind(depth, context), &"to_string(#{&1})"),
+      map(any_kind(depth, context), &"inspect(#{&1})"),
+      map(of_kind(:text, depth, context), &"String.duplicate(#{&1}, 2000000)"),
+      two(:text, :int, depth, context, &"String.duplicate(#{&1}, #{&2})"),
+      two(:text, :int, depth, context, &"String.pad_leading(#{&1}, #{&2})"),
+      two(
+        :text,
+        :text,
+        depth,
+        context,
+        &"String.replace(#{&1}, \"\", String.duplicate(#{&2}, 5000))"
+      ),
+      map(of_kind(:pair, depth, context), &"Enum.join([#{&1}])"),
+      map(
+        of_kind(:text, depth, context),
+        &"Enum.map_join(String.split(#{&1}, \"\"), fn q -> q <> 1 end)"
+      )
+    ])
+  end
+
+  defp shape(:lib_failing_list, _kind, depth, context) do
+    one_of([
+      constant("Enum.to_list(1..70000)"),
+      constant("List.duplicate(0, 70000)"),
+      constant("Enum.sort([1, \"a\"])"),
+      map(any_kind(depth, context), &"Enum.map(#{&1}, fn q -> q end)"),
+      map(any_kind(depth, context), &"Enum.reverse(#{&1})"),
+      map(any_kind(depth, context), &"Enum.sort(#{&1})"),
+      map(of_kind(:list, depth, context), &"Enum.map(#{&1}, fn q -> q.count end)"),
+      map(of_kind(:list, depth, context), &"Enum.map(#{&1}, fn q -> raise(\"at \#{q}\") end)"),
+      map(of_kind(:list, depth, context), &"Enum.sort(#{&1}, fn a, _b -> a end)"),
+      map(of_kind(:list, depth, context), &"Enum.sort_by(#{&1}, fn q -> {q} end)"),
+      two(:list, :int, depth, context, &"Enum.chunk_every(#{&1}, #{&2})"),
+      two(:list, :int, depth, context, &"List.duplicate(#{&1}, #{&2})"),
+      map(of_kind(:list, depth, context), &"Enum.flat_map(#{&1}, fn q -> q end)"),
+      map(of_kind(:int, depth, context), &"Enum.map(1..#{&1}, fn q -> q end)")
+    ])
+  end
+
+  defp shape(:lib_failing_map, _kind, depth, context) do
+    one_of([
+      constant("Map.new([1])"),
+      map(of_kind(:map, depth, context), &"Map.put(#{&1}, [1], 1)"),
+      map(of_kind(:map, depth, context), &"Map.update!(#{&1}, :missing, fn q -> q end)"),
+      map(of_kind(:map, depth, context), &"%{count: 1, name: Map.fetch!(#{&1}, :missing)}"),
+      map(any_kind(depth, context), &"Map.put(#{&1}, :count, 1)"),
+      map(any_kind(depth, context), &"Map.merge(%{count: 1, name: \"a\"}, #{&1})"),
+      map(of_kind(:list, depth, context), &"Enum.group_by(#{&1}, fn q -> [q] end)"),
+      map(of_kind(:list, depth, context), &"Enum.frequencies([{1} | #{&1}])")
+    ])
+  end
+
+  defp shape(:lib_failing_bool, _kind, depth, context) do
+    one_of([
+      map(any_kind(depth, context), &"Enum.member?(#{&1}, 1)"),
+      map(any_kind(depth, context), &"String.contains?(\"abc\", #{&1})"),
+      map(any_kind(depth, context), &"Enum.empty?(#{&1})"),
+      map(any_kind(depth, context), &"Enum.all?([1, 2], #{&1})"),
+      map(of_kind(:pair, depth, context), &"Enum.member?([nest(#{&1}, 30)], nest(#{&1}, 30))")
+    ])
+  end
 
   defp two(first, second, depth, context, format) do
     map(fixed_list([of_kind(first, depth, context), of_kind(second, depth, context)]), fn [a, b] ->

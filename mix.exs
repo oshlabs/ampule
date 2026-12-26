@@ -123,6 +123,9 @@ defmodule Ampule.MixProject do
         "docs/plan.md": [title: "Plan"],
         LICENSE: [title: "Licence"]
       ],
+      groups_for_modules: [
+        "The library of scripts": [Ampule.Library, ~r/^Ampule\.Library\./]
+      ],
       # The design describes modules and functions before they exist.
       skip_undefined_reference_warnings_on: ["docs/design.md", "docs/plan.md"]
     ]

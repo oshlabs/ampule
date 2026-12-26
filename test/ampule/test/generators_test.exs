@@ -38,6 +38,7 @@ defmodule Ampule.Test.GeneratorsTest do
     "a block of statements",
     "a call",
     "a call in tail position",
+    "a call into the library",
     "a call of a command",
     "a call of an effect",
     "a call of a function value",
@@ -166,6 +167,7 @@ defmodule Ampule.Test.GeneratorsTest do
     :result_cannot_leave,
     :result_too_large,
     :state_too_large,
+    :too_much_work,
     :value_too_large,
     :wrong_arity
   ]
@@ -323,17 +325,32 @@ defmodule Ampule.Test.GeneratorsTest do
 
   # The operations in the code of a program, in words.
   defp operations(program) do
-    {nodes, functions, _main, _names} = program.code
+    # The code of the library that a program calls comes after the code of its
+    # script, and is not what the script wrote.
+    {nodes, functions, {script_nodes, script_functions, _library}, _names} = program.code
 
-    of_nodes = for node <- Tuple.to_list(nodes), operation <- words(node), do: operation
+    of_nodes =
+      for node <- nodes |> Tuple.to_list() |> Enum.take(script_nodes),
+          operation <- words(own(node, script_functions)) do
+        operation
+      end
 
     of_functions =
-      for {_arity, clauses} <- Tuple.to_list(functions), operation <- function(clauses) do
+      for {_arity, clauses} <- functions |> Tuple.to_list() |> Enum.take(script_functions),
+          operation <- function(clauses) do
         operation
       end
 
     Enum.uniq(of_nodes ++ of_functions)
   end
+
+  # A function of the library that is written in the language of scripts is
+  # called like a function of the script. For the script it is the library.
+  defp own({:call, function, arguments, _tail?}, script_functions)
+       when function >= script_functions,
+       do: {:lib, function, arguments}
+
+  defp own(node, _script_functions), do: node
 
   defp function(clauses) do
     several = if length(clauses) > 1, do: ["a function with several clauses"], else: []
@@ -414,6 +431,7 @@ defmodule Ampule.Test.GeneratorsTest do
   defp words({:andalso, _left, _right}), do: ["&&"]
   defp words({:orelse, _left, _right}), do: ["||"]
   defp words({:interp, _parts}), do: ["a text with values in it"]
+  defp words({:lib, _function, _arguments}), do: ["a call into the library"]
   defp words({:call, _function, _arguments, false}), do: ["a call"]
   defp words({:call, _function, _arguments, true}), do: ["a call in tail position"]
   defp words({:apply, _function, _arguments, false}), do: ["a call of a function value"]

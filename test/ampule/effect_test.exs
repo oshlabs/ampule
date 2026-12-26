@@ -865,7 +865,11 @@ defmodule Ampule.EffectTest do
       assert report.kind == :waiting
       assert report.message == "waiting for the host to answer ask/1"
       assert report.at == %{file: "t.amp", line: 2, column: 12, in: "greet/1"}
-      assert report.stack == [%{file: "t.amp", line: 6, in: "the main flow", times: 1}]
+
+      assert report.stack == [
+               %{file: "t.amp", line: 6, in: "the main flow", times: 1, through: nil}
+             ]
+
       assert report.variables == [{"name", "\"ada\""}]
 
       assert Report.format(report, source: source) ==

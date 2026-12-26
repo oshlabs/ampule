@@ -195,5 +195,13 @@ defmodule Ampule.ReportTest do
     test "cuts the line off after 160 characters" do
       assert Report.excerpt(String.duplicate("é", 500), 1) == String.duplicate("é", 160)
     end
+
+    test "looks at the start of a line alone, however long one character of it is" do
+      line = "e" <> String.duplicate("\u{301}", 500_000)
+      excerpt = Report.excerpt("one\n" <> line <> "\nthree", 2)
+      assert byte_size(excerpt) <= 1_280
+      assert String.valid?(excerpt)
+      assert String.starts_with?(line, excerpt)
+    end
   end
 end

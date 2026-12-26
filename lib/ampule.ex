@@ -16,8 +16,9 @@ defmodule Ampule do
   > compiled and run, paused after any number of steps and continued, and every error
   > says where in the script it happened. An application can declare the commands, the
   > effects and the context of its own dialect, and a run that waits for the host can
-  > be stored and finished later, in another VM. The library, structs, events and
-  > script modules come with the next milestones.
+  > be stored and finished later, in another VM. A script has a library under the names
+  > of Elixir, `String`, `Enum`, `Map` and others, which `Ampule.Library` describes.
+  > Structs, events and script modules come with the next milestones.
 
   ## Compiling and running
 
@@ -279,6 +280,7 @@ defmodule Ampule do
   alias Ampule.Dialect
   alias Ampule.Door
   alias Ampule.Error
+  alias Ampule.Library
   alias Ampule.Limits
   alias Ampule.Machine
   alias Ampule.Program
@@ -680,7 +682,7 @@ defmodule Ampule do
     end
 
     {{:wait, id, env, k, depth}, debt} = Run.kept(run)
-    {nodes, _functions, _main, names} = Program.code(run.program)
+    {nodes, _functions, _library, names} = Program.code(run.program)
     {:effect, {_name, _params, _defaults, type, _savepoint, label}, _arguments} = elem(nodes, id)
 
     case Door.admit(answer, names, run.limits) do
@@ -1120,7 +1122,7 @@ defmodule Ampule do
 
   # The name of the effect that is called at a node, and its name for messages.
   defp effect(program, id) do
-    {nodes, _functions, _main, _names} = Program.code(program)
+    {nodes, _functions, _library, _names} = Program.code(program)
     {:effect, {name, _params, _defaults, _type, _savepoint, label}, _arguments} = elem(nodes, id)
     {name, label}
   end
@@ -1202,7 +1204,7 @@ defmodule Ampule do
   # checked against their types as well, and a step for every 4 parts of what
   # the run holds, which are only counted.
   defp finish({:effect, id, values, env, k, depth, left}, run, steps) do
-    {nodes, _functions, _main, _names} = Program.code(run.program)
+    {nodes, _functions, _library, _names} = Program.code(run.program)
     {:effect, {name, params, defaults, _type, savepoint, label}, _arguments} = elem(nodes, id)
     cap = run.limits.value_parts
     place = {id, env, k}
@@ -1231,9 +1233,7 @@ defmodule Ampule do
   end
 
   defp failed(reason, values, place, run, steps) do
-    values =
-      if reason == :no_function_clause, do: [callee(run.program, place) | values], else: values
-
+    {reason, values} = named(reason, values, run.program, place)
     message = words(reason, values, run.limits)
     report = report(run.program, :error, message, hint(reason, values), place)
     report = %{report | host: Report.host(reason, values)}
@@ -1252,20 +1252,37 @@ defmodule Ampule do
     _kind, _reason -> %Report{kind: kind, message: message}
   end
 
-  # The name of the function that a call names, for the message about a call
-  # that no clause takes. A function value has none.
-  defp callee(program, {id, _env, _k}) do
-    {nodes, _functions, _main, _names} = Program.code(program)
+  # A call that no clause takes names its function. When that is a function of
+  # the library, and the call did not give it a function that it needs, the
+  # error says that instead.
+  defp named(:no_function_clause, values, program, place) do
+    {label, library?} = callee(program, place)
 
-    case elem(nodes, id) do
-      {:call, index, _arguments, _tail?} -> elem(Program.debug(program).labels, index)
-      _other -> nil
+    case library? && Library.no_clause(label, values) do
+      {:error, reason, values} -> {reason, values}
+      _none -> {:no_function_clause, [label | values]}
     end
-  rescue
-    _exception -> nil
   end
 
-  defp callee(_program, _place), do: nil
+  defp named(reason, values, _program, _place), do: {reason, values}
+
+  # The name of the function that a call names, and whether it is a function of
+  # the library. A function value has no name.
+  defp callee(program, {id, _env, _k}) do
+    {nodes, _functions, {_nodes, script_functions, _names}, _vocabulary} = Program.code(program)
+
+    case elem(nodes, id) do
+      {:call, index, _arguments, _tail?} ->
+        {elem(Program.debug(program).labels, index), index >= script_functions}
+
+      _other ->
+        {nil, false}
+    end
+  rescue
+    _exception -> {nil, false}
+  end
+
+  defp callee(_program, _place), do: {nil, false}
 
   defp words(reason, values, limits) do
     Report.words(reason, values, limits)
@@ -1285,8 +1302,8 @@ defmodule Ampule do
 
   # Where a script stands when it has ended: at its last statement.
   defp last_statement(program) do
-    {nodes, functions, main, _names} = Program.code(program)
-    {0, [{[], nil, body}]} = elem(functions, main)
+    {nodes, functions, _library, _names} = Program.code(program)
+    {0, [{[], nil, body}]} = elem(functions, 0)
 
     case elem(nodes, body) do
       {:seq, ids} -> {elem(ids, tuple_size(ids) - 1), %{}, []}

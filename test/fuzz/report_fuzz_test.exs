@@ -144,8 +144,10 @@ defmodule Ampule.ReportFuzzTest do
   defp stack?(report, lines),
     do: length(report.stack) <= 25 and Enum.all?(report.stack, &call?(&1, lines))
 
-  defp call?(%{in: function, file: "fuzz.amp", line: line, times: times}, lines),
-    do: is_binary(function) and line in 1..length(lines) and times >= 1
+  defp call?(%{in: function, file: "fuzz.amp", line: line, times: times, through: through}, lines) do
+    is_binary(function) and line in 1..length(lines) and times >= 1 and
+      (through == nil or through =~ ~r/^[A-Z][a-z]+\.[a-z_?!]+$/)
+  end
 
   defp call?(_other, _lines), do: false
 

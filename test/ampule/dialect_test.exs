@@ -250,9 +250,13 @@ defmodule Ampule.DialectTest do
 
     for {options, message} <- [
           {"feature: [:if]",
-           "use Ampule.Dialect has no option :feature. Its options are :features, :enable, :limits and :atoms"},
-          {"library: [String]",
-           "use Ampule.Dialect has no option :library. Its options are :features, :enable, :limits and :atoms"},
+           "use Ampule.Dialect has no option :feature. Its options are :features, :enable, :library, :limits and :atoms"},
+          {"library: [String, File]",
+           "File is not a module of the library. Its modules are String, Integer, Float, List, Tuple, Map, Keyword, Enum"},
+          {"library: String",
+           "the option :library is :all or a list of modules of the library, as in library: [String, Map]"},
+          {"library: [\"String\"]",
+           "\"String\" is not a module of the library. Its modules are String, Integer, Float, List, Tuple, Map, Keyword, Enum"},
           {"features: [:if], enable: [:regex]",
            "give :features for exactly these features, or :enable for the default set and more, and not both"},
           {"features: [:loops]",
@@ -627,6 +631,14 @@ vocabulary [:a, "b"]|)
 
                The host application knows the atoms `:deep`, `:weekend`. A script can make up others of its own.
 
+               ## Library
+
+               A script calls the functions of the library by the names that they have in Elixir. `Ampule.Library` describes each of them.
+
+               Without a module: `ceil`, `floor`, `inspect`, `max`, `min`, `put_elem`, `round`, `then`, `to_string`, `trunc`.
+
+               Modules: `String`, `Integer`, `Float`, `List`, `Tuple`, `Map`, `Keyword`, `Enum`.
+
                ## Limits
 
                | Limit | At most |
@@ -638,6 +650,8 @@ vocabulary [:a, "b"]|)
                | A whole number | 1024 bits |
                | The parts that one comparison looks at | 300000 |
                | The parts of a value that goes to the host or comes from it | 100000 |
+               | The elements that one function of the library makes or copies | 65536 |
+               | The work of one function of the library | 562144 steps |
                """
                |> String.trim_trailing()
     end
@@ -651,6 +665,24 @@ vocabulary [:a, "b"]|)
       refute reference =~ "Switched off: `with`"
       assert reference =~ "Switched off: `~r` and `=~`, `<<>>`."
       assert reference =~ "A script can make up atoms of its own."
+    end
+
+    test "says which modules of the library a script can call" do
+      reference = Dialect.reference(%Dialect{library: ["String", "Map"]})
+      assert reference =~ "\n\nModules: `String`, `Map`.\n\n"
+
+      assert reference =~
+               "\n\nNot there: `Integer`, `Float`, `List`, `Tuple`, `Keyword`, `Enum`.\n\n"
+
+      reference = Dialect.reference(%Dialect{library: []})
+      refute reference =~ "Modules: "
+      assert reference =~ "Without a module: `ceil`, `floor`, `inspect`"
+
+      # The limits of the library follow from those of the dialect.
+      reference = Dialect.reference(%Dialect{limits: Ampule.Limits.new(value_bytes: 1_600)})
+
+      assert reference =~
+               "| The elements that one function of the library makes or copies | 100 |"
     end
 
     test "says which atoms there are when a script cannot make up its own" do

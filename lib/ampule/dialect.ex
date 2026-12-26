@@ -186,6 +186,8 @@ defmodule Ampule.Dialect do
 
   alias Ampule.Compiler
   alias Ampule.Door
+  alias Ampule.Library
+  alias Ampule.Library.Tools
   alias Ampule.Limits
   alias Ampule.Type
 
@@ -209,6 +211,7 @@ defmodule Ampule.Dialect do
 
   defstruct module: nil,
             features: @default_features,
+            library: :all,
             atoms: :any,
             limits: %Limits{},
             vocabulary: [],
@@ -260,6 +263,8 @@ defmodule Ampule.Dialect do
 
   - `:module`: the module that declares it, or `nil` for a description written by hand.
   - `:features`: the parts of the base language that are switched on.
+  - `:library`: `:all` when a script can call the whole library, or the names of the
+    modules of `Ampule.Library` that it can call, as a script writes them.
   - `:atoms`: `:any` when a script can make up atoms, `:declared` when it can use only
     those of the vocabulary.
   - `:limits`: the limits of its scripts and their runs.
@@ -272,6 +277,7 @@ defmodule Ampule.Dialect do
   @type t :: %__MODULE__{
           module: module | nil,
           features: [feature],
+          library: :all | [String.t()],
           atoms: :any | :declared,
           limits: Limits.t(),
           vocabulary: [atom],
@@ -774,6 +780,7 @@ defmodule Ampule.Dialect do
     dialect = %__MODULE__{
       module: module,
       features: options.features,
+      library: options.library,
       atoms: options.atoms,
       limits: options.limits,
       context: context,
@@ -885,7 +892,7 @@ defmodule Ampule.Dialect do
     if not Keyword.keyword?(options),
       do: fail!(env, "the options of use Ampule.Dialect are a keyword list")
 
-    case Keyword.keys(options) -- [:features, :enable, :limits, :atoms] do
+    case Keyword.keys(options) -- [:features, :enable, :library, :limits, :atoms] do
       [] ->
         :ok
 
@@ -893,12 +900,13 @@ defmodule Ampule.Dialect do
         fail!(
           env,
           "use Ampule.Dialect has no option #{inspect(unknown)}. " <>
-            "Its options are :features, :enable, :limits and :atoms"
+            "Its options are :features, :enable, :library, :limits and :atoms"
         )
     end
 
     %{
       features: features!(options, env),
+      library: library!(Keyword.get(options, :library, :all), env),
       atoms: atoms!(Keyword.get(options, :atoms, :any), env),
       limits: limits!(Keyword.get(options, :limits, []), env)
     }
@@ -931,6 +939,32 @@ defmodule Ampule.Dialect do
       [] -> features
       [unknown | _] -> fail!(env, not_a_feature(unknown))
     end
+  end
+
+  # The modules of the library, written as in Elixir: library: [String, Map].
+  defp library!(:all, _env), do: :all
+
+  defp library!(modules, env) when is_list(modules) do
+    names =
+      Enum.map(modules, fn module ->
+        name = is_atom(module) and String.replace_prefix(Atom.to_string(module), "Elixir.", "")
+        if name in Library.modules(), do: name, else: fail!(env, not_a_library(module))
+      end)
+
+    Enum.uniq(names)
+  end
+
+  defp library!(_other, env) do
+    fail!(
+      env,
+      "the option :library is :all or a list of modules of the library, " <>
+        "as in library: [String, Map]"
+    )
+  end
+
+  defp not_a_library(unknown) do
+    "#{inspect(unknown, limit: 5)} is not a module of the library. Its modules are " <>
+      Enum.join(Library.modules(), ", ")
   end
 
   defp atoms!(atoms, _env) when atoms in [:any, :declared], do: atoms
@@ -976,6 +1010,7 @@ defmodule Ampule.Dialect do
   @spec fetch!(module | t) :: t
   def fetch!(%__MODULE__{} = dialect) do
     features!(dialect.features)
+    library!(dialect.library)
     settings!(dialect.atoms, dialect.limits)
     vocabulary!(dialect.vocabulary)
     declarations!(dialect.context, dialect.commands)
@@ -1005,6 +1040,21 @@ defmodule Ampule.Dialect do
   end
 
   defp features!(other), do: raise(ArgumentError, not_a_feature(other))
+
+  defp library!(:all), do: :ok
+
+  defp library!(names) when is_list(names) do
+    case names -- Library.modules() do
+      [] -> :ok
+      [unknown | _] -> raise ArgumentError, not_a_library(unknown)
+    end
+  end
+
+  defp library!(other) do
+    raise ArgumentError,
+          "library: is :all or a list of the names of modules of the library, " <>
+            "such as [\"String\", \"Map\"], got: #{inspect(other, limit: 5)}"
+  end
 
   defp settings!(atoms, limits) do
     if atoms not in [:any, :declared] do
@@ -1205,7 +1255,8 @@ defmodule Ampule.Dialect do
   A reference of a dialect for the people who write scripts in it, as Markdown.
 
   It lists the context, the commands with their types and their `@doc`, the parts of
-  the base language that are switched on, the atoms of the host, and the limits. A
+  the base language that are switched on, the atoms of the host, the modules of the
+  library, and the limits. A
   dialect module has the same text in its documentation.
 
   ## Examples
@@ -1243,6 +1294,7 @@ defmodule Ampule.Dialect do
       commands_section(dialect, level),
       effects_section(dialect, level),
       language_section(dialect, level),
+      library_section(dialect, level),
       limits_section(dialect, level)
     ]
     |> Enum.reject(&is_nil/1)
@@ -1380,6 +1432,25 @@ defmodule Ampule.Dialect do
     |> Enum.map_join(", ", &"`#{&1}`")
   end
 
+  # The library: the functions without a module, which are always there, and
+  # the modules that the dialect gives its scripts.
+  defp library_section(%__MODULE__{library: library}, level) do
+    {there, missing} = Enum.split_with(Library.modules(), &(library == :all or &1 in library))
+
+    [
+      heading(level, "Library"),
+      "A script calls the functions of the library by the names that they have in Elixir. " <>
+        "`Ampule.Library` describes each of them.",
+      "Without a module: #{code_list(Enum.sort(Library.words()))}.",
+      there != [] && "Modules: #{code_list(there)}.",
+      missing != [] && "Not there: #{code_list(missing)}."
+    ]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join("\n\n")
+  end
+
+  defp code_list(names), do: Enum.map_join(names, ", ", &"`#{&1}`")
+
   defp atom_list(atoms),
     do: atoms |> Enum.sort() |> Enum.uniq() |> Enum.map_join(", ", &"`#{inspect(&1)}`")
 
@@ -1391,7 +1462,9 @@ defmodule Ampule.Dialect do
       {"A text", "#{limits.value_bytes} bytes"},
       {"A whole number", "#{limits.integer_bits} bits"},
       {"The parts that one comparison looks at", "#{limits.compare_parts}"},
-      {"The parts of a value that goes to the host or comes from it", "#{limits.value_parts}"}
+      {"The parts of a value that goes to the host or comes from it", "#{limits.value_parts}"},
+      {"The elements that one function of the library makes or copies", "#{Tools.most(limits)}"},
+      {"The work of one function of the library", "#{Tools.step(limits)} steps"}
     ]
 
     table = [

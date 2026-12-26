@@ -72,6 +72,7 @@ defmodule Ampule.StoredProgramTest do
 
       assert program.needs == %{
                features: [:if, :case, :fn, :def],
+               library: [],
                commands: [{"add", 2}, {"half", 1}],
                effects: [{"ask", 1}, {"notify", 2}, {"pick", 2}, {"review", 1}],
                context: ["level", "user"]
@@ -80,7 +81,7 @@ defmodule Ampule.StoredProgramTest do
 
     test "is nothing for a script that uses nothing" do
       assert compile!(~S|x = 1 + 2; {x, [x], "#{x}"}|).needs ==
-               %{features: [], commands: [], effects: [], context: []}
+               %{features: [], library: [], commands: [], effects: [], context: []}
 
       assert compile!("f = fn -> 1 end\nf.()").needs.features == [:fn]
       assert compile!("def f(), do: 1\nf()").needs.features == [:def]
@@ -141,6 +142,7 @@ defmodule Ampule.StoredProgramTest do
     test "is all of it for a script with every branch" do
       assert compile!(branching(), dialect: Toolbox).needs == %{
                features: [:if, :with, :fn, :def, :raise, :bits],
+               library: [],
                commands: [{"add", 2}],
                effects: [{"ask", 1}, {"pick", 2}],
                context: ["level", "settings"]
@@ -458,7 +460,17 @@ defmodule Ampule.StoredProgramTest do
 
       for {change, why} <- [
             {fn _code -> :nope end, "it is not code"},
-            {fn {nodes, functions, _main} -> {nodes, functions, 1} end, "it is not code"},
+            {fn {nodes, functions, _library} -> {nodes, functions, 0} end,
+             "it does not say where the code of the script ends"},
+            {fn {nodes, functions, {_nodes, script, names}} ->
+               {nodes, functions, {-1, script, names}}
+             end, "it does not say where the code of the script ends"},
+            {fn {nodes, functions, {count, _script, names}} ->
+               {nodes, functions, {count, 0, names}}
+             end, "it does not say where the code of the script ends"},
+            {fn {nodes, functions, {count, script, _names}} ->
+               {nodes, functions, {count, script, ["Enum.map/2"]}}
+             end, "the functions of the library do not have a name each"},
             {fn {nodes, functions, main} -> {Tuple.to_list(nodes), functions, main} end,
              "it is not code"},
             {fn {nodes, _functions, main} -> {nodes, {}, main} end, "it is not code"},

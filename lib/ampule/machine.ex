@@ -30,6 +30,7 @@ defmodule Ampule.Machine do
   #     {:args, node, rest, values}       the arguments of a call
   #     {:cargs, node, rest, values}      the arguments of a call of a command
   #     {:eargs, node, rest, values}      the arguments of a call of an effect
+  #     {:largs, node, rest, values}      the arguments of a call into the library
   #     {:applyf, node}                   the function of f.(x) is being worked on
   #     {:applya, node, function, rest, values}
   #     {:with, node, step}               the value of a step of with is being worked on
@@ -89,6 +90,7 @@ defmodule Ampule.Machine do
   defmacrop door(m), do: quote(do: :erlang.element(7, unquote(m)))
   defmacrop context(m), do: quote(do: :erlang.element(8, unquote(m)))
   defmacrop choice(m), do: quote(do: :erlang.element(9, unquote(m)))
+  defmacrop library_from(m), do: quote(do: :erlang.element(10, unquote(m)))
 
   @typedoc ~S"""
   Where a run stands between two steps.
@@ -123,8 +125,9 @@ defmodule Ampule.Machine do
   @spec start(tuple) ::
           {:eval, node :: non_neg_integer, env :: map, continuation :: list,
            depth :: non_neg_integer}
-  def start({_nodes, functions, main, _names}) do
-    {0, [{[], nil, body}]} = elem(functions, main)
+  def start({_nodes, functions, _library, _names}) do
+    # The main flow is the first function.
+    {0, [{[], nil, body}]} = elem(functions, 0)
     {:eval, body, %{}, [], 0}
   end
 
@@ -135,11 +138,12 @@ defmodule Ampule.Machine do
   last operation cost more than was left.
   """
   @spec run(tuple, Limits.t(), map, state, integer) :: result
-  def run({nodes, functions, _main, names}, %Limits{} = limits, context, state, steps)
+  def run({nodes, functions, library, names}, %Limits{} = limits, context, state, steps)
       when is_integer(steps) and is_map(context) do
     m =
       {nodes, functions, bsl(1, limits.integer_bits), limits.call_depth, limits.value_bytes,
-       limits.compare_parts, {names, limits}, context, limits.compare_parts + limits.source_bytes}
+       limits.compare_parts, {names, limits}, context, limits.compare_parts + limits.source_bytes,
+       elem(library, 0)}
 
     case state do
       {:eval, id, env, k, depth} -> eval(id, env, k, steps, depth, m)
@@ -253,6 +257,12 @@ defmodule Ampule.Machine do
   defp node(id, env, k, gas, depth, m, {:command, _spec, [first | rest]}),
     do: eval(first, env, [{:cargs, id, rest, []} | k], gas, depth, m)
 
+  defp node(id, env, k, gas, depth, m, {:lib, called, []}),
+    do: library(called, [], env, k, gas, depth, m, id)
+
+  defp node(id, env, k, gas, depth, m, {:lib, _called, [first | rest]}),
+    do: eval(first, env, [{:largs, id, rest, []} | k], gas, depth, m)
+
   defp node(id, env, k, gas, depth, _m, {:effect, _spec, []}),
     do: {:effect, id, [], env, k, depth, gas}
 
@@ -312,6 +322,14 @@ defmodule Ampule.Machine do
 
   defp cont(value, env, [{:cargs, id, [next | rest], values} | k], gas, depth, m),
     do: eval(next, env, [{:cargs, id, rest, [value | values]} | k], gas, depth, m)
+
+  defp cont(value, env, [{:largs, id, [], values} | k], gas, depth, m) do
+    {:lib, called, _args} = node_at(m, id)
+    library(called, :lists.reverse(values, [value]), env, k, gas, depth, m, id)
+  end
+
+  defp cont(value, env, [{:largs, id, [next | rest], values} | k], gas, depth, m),
+    do: eval(next, env, [{:largs, id, rest, [value | values]} | k], gas, depth, m)
 
   defp cont(value, env, [{:eargs, id, [], values} | k], gas, depth, _m),
     do: {:effect, id, :lists.reverse(values, [value]), env, k, depth, gas}
@@ -570,19 +588,53 @@ defmodule Ampule.Machine do
     end
   end
 
+  # A call of a function of the library that is written in Elixir. It is one
+  # step of the run: it says what it cost, and it refuses work that is more
+  # than one step may be before it starts on it.
+  defp library({module, function}, args, env, k, gas, depth, m, id) do
+    case module.call(function, args, :erlang.element(2, door(m))) do
+      {:ok, value} -> cont(value, env, k, gas, depth, m)
+      {:ok, value, cost} -> cont(value, env, k, gas - cost, depth, m)
+      {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
+      {:error, reason, values, cost} -> {:error, reason, values, {id, env, k}, gas - cost}
+    end
+  end
+
   # Goes into the body of a function, with the variables that its parameters
   # bound.
   #
   # A call in tail position takes the place of its caller: no frame, and no
   # deeper. Any other call leaves a frame that brings the variables of the
   # caller back, and counts towards the depth.
+  #
+  # A call in tail position that goes from the script into the library leaves a
+  # frame all the same, since a report about what happens inside the library
+  # shows the place where the script went into it. It takes the place of a frame
+  # of its own kind when that is the one on top, so a loop that goes through the
+  # library does not get deeper either. A frame that names a call in tail
+  # position is such a frame: no other call in tail position leaves one.
   defp enter(body, env, k, gas, depth, m, id, callee_env) do
     cond do
-      tail?(node_at(m, id)) -> eval(body, callee_env, k, gas, depth, m)
-      depth >= call_depth(m) -> {:error, :call_depth, [call_depth(m)], {id, env, k}, gas}
-      true -> eval(body, callee_env, [{:ret, env, id} | k], gas, depth + 1, m)
+      not tail?(node_at(m, id)) -> deeper(body, env, k, gas, depth, m, id, callee_env)
+      id >= library_from(m) or body < library_from(m) -> eval(body, callee_env, k, gas, depth, m)
+      true -> into_library(body, env, k, gas, depth, m, id, callee_env)
     end
   end
+
+  defp deeper(_body, env, k, gas, depth, m, id, _callee_env) when depth >= call_depth(m),
+    do: {:error, :call_depth, [call_depth(m)], {id, env, k}, gas}
+
+  defp deeper(body, env, k, gas, depth, m, id, callee_env),
+    do: eval(body, callee_env, [{:ret, env, id} | k], gas, depth + 1, m)
+
+  defp into_library(body, env, [{:ret, _env, call} | rest] = k, gas, depth, m, id, callee_env) do
+    if tail?(node_at(m, call)),
+      do: eval(body, callee_env, [{:ret, env, id} | rest], gas, depth, m),
+      else: deeper(body, env, k, gas, depth, m, id, callee_env)
+  end
+
+  defp into_library(body, env, k, gas, depth, m, id, callee_env),
+    do: deeper(body, env, k, gas, depth, m, id, callee_env)
 
   defp tail?({:call, _function, _args, tail?}), do: tail?
   defp tail?({:apply, _function, _args, tail?}), do: tail?

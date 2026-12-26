@@ -103,12 +103,19 @@ defmodule Ampule.Syntax do
 
     case :binary.matches(good, "\n") do
       [] ->
-        {1, String.length(good) + 1}
+        {1, points(good) + 1}
 
       newlines ->
         {last, 1} = List.last(newlines)
         rest = binary_part(good, last + 1, byte_size(good) - last - 1)
-        {length(newlines) + 1, String.length(rest) + 1}
+        {length(newlines) + 1, points(rest) + 1}
+    end
+  end
+
+  # A column counts code points, as the columns do that Elixir's parser gives.
+  defp points(text) do
+    for <<byte <- text>>, byte < 0x80 or byte > 0xBF, reduce: 0 do
+      count -> count + 1
     end
   end
 
@@ -215,9 +222,22 @@ defmodule Ampule.Syntax do
       |> names()
       |> String.replace(["\r\n", "\n", "\r"], " ")
       |> String.trim()
+      |> start(1_600)
       |> String.slice(0, 200)
     else
       ""
+    end
+  end
+
+  # The first bytes of a text. Elixir finds the characters of a text with far
+  # more memory than the text has bytes, and one character can be as long as a
+  # script is, so no more goes to it than a message shows.
+  defp start(text, bytes) when byte_size(text) <= bytes, do: text
+
+  defp start(text, bytes) do
+    case :unicode.characters_to_binary(binary_part(text, 0, bytes)) do
+      {:incomplete, whole, _rest} -> whole
+      _other -> binary_part(text, 0, bytes)
     end
   end
 

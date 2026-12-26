@@ -137,9 +137,11 @@ defmodule Ampule.MachineFuzzTest do
   # and what the command says it costs, which is 50 steps at most here. A
   # request to the host costs up to that limit for its arguments, a quarter of
   # it for what the run holds, and as much again for the answer.
+  # One call of a function of the library does the work of one step at the
+  # most, which is the parts of a comparison and the bytes of a script.
   defp allowed_steps(limits) do
     limits.run_steps + limits.compare_parts + div(limits.value_bytes, 4) +
-      6 * limits.value_parts + 50 + 1_000
+      6 * limits.value_parts + 50 + 1_000 + limits.compare_parts + limits.source_bytes
   end
 
   # Like Ampule.Test.Script.in_slices/3, and measures the longest call.

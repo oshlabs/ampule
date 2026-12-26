@@ -20,6 +20,7 @@ defmodule Ampule.Verifier do
 
   import Bitwise, only: [bsl: 2]
 
+  alias Ampule.Library
   alias Ampule.Limits
   alias Ampule.Symbol
 
@@ -75,7 +76,7 @@ defmodule Ampule.Verifier do
   cannot make up atoms. The code has passed `check/3`.
   """
   @spec atoms(tuple) :: [String.t()]
-  def atoms({nodes, functions, _main}) do
+  def atoms({nodes, functions, _library}) do
     in_nodes =
       nodes
       |> Tuple.to_list()
@@ -152,8 +153,10 @@ defmodule Ampule.Verifier do
 
   # ------------------------------------------------------------ the code
 
-  defp code!({nodes, functions, 0}, limits)
+  defp code!({nodes, functions, library}, limits)
        when is_tuple(nodes) and is_tuple(functions) and tuple_size(functions) > 0 do
+    library!(library, tuple_size(nodes), tuple_size(functions))
+
     arities =
       functions
       |> Tuple.to_list()
@@ -186,6 +189,29 @@ defmodule Ampule.Verifier do
   end
 
   defp code!(_other, _limits), do: wrong("it is not code")
+
+  # Where the code of the script ends and the functions of the library that it
+  # brings along begin, and the names of those functions.
+  defp library!({script_nodes, script_functions, names}, nodes, functions) when is_list(names) do
+    if not (within?(script_nodes, 0, nodes) and within?(script_functions, 1, functions)),
+      do: wrong("it does not say where the code of the script ends")
+
+    if length(names) != functions - script_functions,
+      do: wrong("the functions of the library do not have a name each")
+
+    Enum.each(names, &library_name!/1)
+  end
+
+  defp library!(_other, _nodes, _functions),
+    do: wrong("it does not say where the code of the script ends")
+
+  defp within?(number, least, most),
+    do: is_integer(number) and number >= least and number <= most
+
+  defp library_name!(name) do
+    if not (is_binary(name) and byte_size(name) <= 255 and String.valid?(name)),
+      do: wrong("a function of the library has a name that is not one")
+  end
 
   defp clause!({patterns, guard, body}, arity, v) when is_list(patterns) do
     if length(patterns) != arity, do: wrong("a clause has the wrong number of parameters")
@@ -326,6 +352,13 @@ defmodule Ampule.Verifier do
   defp node!({kind, name, ids}, v) when kind in [:command, :effect] do
     name!(name)
     ids!(ids, v)
+  end
+
+  defp node!({:lib, name, ids}, v) do
+    ids!(ids, v)
+
+    if not (is_binary(name) and Library.native(name, length(ids)) != nil),
+      do: wrong("a call names a function of the library that is not there")
   end
 
   defp node!({:context, name}, _v), do: name!(name)

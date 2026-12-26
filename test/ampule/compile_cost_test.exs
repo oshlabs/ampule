@@ -136,7 +136,7 @@ defmodule Ampule.CompileCostTest do
     assert ms < @limit_ms
 
     {:ok, program} = Ampule.compile(source, @dialect)
-    {nodes, _functions, _main, _names} = program.code
+    {nodes, _functions, _library, _names} = program.code
     assert tuple_size(nodes) < 60_000
   end
 end

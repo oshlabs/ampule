@@ -28,7 +28,7 @@ defmodule Ampule.Render do
   # The second part of what comes back is the room that is left. -1 says that
   # the text was cut.
   defp render(value, left) when is_integer(value), do: cut(Integer.to_string(value), left)
-  defp render(value, left) when is_float(value), do: cut(Float.to_string(value), left)
+  defp render(value, left) when is_float(value), do: cut(float(value), left)
 
   defp render(value, left) when is_boolean(value) or is_nil(value),
     do: cut(Atom.to_string(value), left)
@@ -79,8 +79,9 @@ defmodule Ampule.Render do
   defp render(%Function{arity: arity}, left) when is_integer(arity),
     do: cut("#Function<fn/#{arity}>", left)
 
+  # As Elixir shows it: an empty range that counts up says so with its step.
   defp render(%Range{first: first, last: last, step: 1}, left)
-       when is_integer(first) and is_integer(last),
+       when is_integer(first) and is_integer(last) and first <= last,
        do: cut("#{first}..#{last}", left)
 
   defp render(%Range{first: first, last: last, step: step}, left)
@@ -165,6 +166,15 @@ defmodule Ampule.Render do
 
   defp first_entries({key, value, iterator}, room, pairs),
     do: first_entries(:maps.next(iterator), room - 4, [{key, value} | pairs])
+
+  # ------------------------------------------------------------ floats
+
+  # As Elixir's inspect writes a float: a whole number below 1.0e16 with all its
+  # digits, and any other with the fewest digits that say which float it is.
+  defp float(value) when abs(value) >= 1.0 and abs(value) < 1.0e16 and trunc(value) == value,
+    do: Integer.to_string(trunc(value)) <> ".0"
+
+  defp float(value), do: Float.to_string(value)
 
   # ------------------------------------------------------------ atoms
 

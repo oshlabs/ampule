@@ -491,9 +491,9 @@ Left for later: `import ... only:`, `alias`, and entry blocks or handlers that l
 
 Scripts get a library under Elixir's own names: `String.upcase/1`, `Enum.map/2`, `Map.get/3`. A script author who knows Elixir needs no new vocabulary. These rules apply to every function in it.
 
-1. **Elixir's name means Elixir's behaviour.** Where Ampule cannot offer the same behaviour safely, the function is left out instead of changed.
-2. **Each function is priced.** Before it works, it is charged steps in proportion to the size of that work, and it refuses a result over the size limit before allocating it (section 9.3).
-3. **No function of the library calls back into the interpreter.** Functions that take a function, such as `Enum.map/2`, `Enum.sort_by/2` and `Map.update/4`, are written in the script language itself and compiled together with Ampule. **(P3)** They are counted step by step like any script code, a run can be paused in the middle of one, and a function passed to them can ask for an effect and wait.
+1. **Elixir's name means Elixir's behaviour.** Where Ampule cannot offer the same behaviour safely, the function is left out instead of changed, or it refuses the arguments that it cannot work on. What a function takes is on its page, and anything else is the error `:bad_argument`. **(B63)**
+2. **Each function is priced.** Before it works, it is charged steps in proportion to the size of that work, and it refuses a result over the size limit before allocating it (section 9.3). One call does no more work than one step may cost, and makes or copies no more elements than fit into one value (section 9.2). **(B60)**
+3. **No function of the library calls back into the interpreter.** Functions that take a function, such as `Enum.map/2`, `Enum.sort_by/2` and `Map.update/4`, are written in the script language itself. **(P3)** Those that a script uses are compiled into its program, behind its own code. **(B58)** They are counted step by step like any script code, a run can be paused in the middle of one, and a function passed to them can ask for an effect and wait.
 4. **No function fails by raising.** Wrong arguments are a script error with the place of the call.
 5. **There are no protocols.** `Enum` works on lists, on maps as lists of pairs, and on ranges.
 6. **Some things are absent on purpose:** making atoms from text, processes, files, the system, the clock and random numbers. A dialect that wants to give scripts the time offers a command for it.
@@ -505,7 +505,7 @@ The first version has this list. **(P3)**
 | No module name | the `is_*` checks of section 5.6, `abs`, `div`, `rem`, `round`, `trunc`, `floor`, `ceil`, `min`, `max`, `length`, `hd`, `tl`, `elem`, `put_elem`, `tuple_size`, `map_size`, `byte_size`, `to_string`, `inspect`, `raise`, `then` |
 | `String` | `length`, `upcase`, `downcase`, `capitalize`, `trim`, `trim_leading`, `trim_trailing`, `split`, `replace`, `contains?`, `starts_with?`, `ends_with?`, `slice`, `at`, `first`, `last`, `pad_leading`, `pad_trailing`, `duplicate`, `reverse`, `to_integer`, `to_float` |
 | `Integer`, `Float` | `parse`, `to_string`, `Float.round`, `Float.floor`, `Float.ceil` |
-| `List` | `first`, `last`, `flatten`, `wrap`, `delete`, `delete_at`, `insert_at`, `replace_at`, `zip`, `duplicate`, `to_tuple` |
+| `List` | `first`, `last`, `flatten`, `wrap`, `delete`, `delete_at`, `insert_at`, `replace_at`, `duplicate`, `to_tuple` |
 | `Tuple` | `to_list` |
 | `Map` | `new`, `get`, `fetch`, `fetch!`, `put`, `put_new`, `delete`, `has_key?`, `keys`, `values`, `merge`, `take`, `drop`, `to_list`, `update`, `update!` |
 | `Keyword` | `get`, `fetch`, `put`, `delete`, `has_key?`, `keys`, `values`, `merge` |
@@ -513,6 +513,18 @@ The first version has this list. **(P3)**
 | `Regex` | `match?`, `run`, `named_captures`, `scan`, `replace`, `split`. Only with regular expressions switched on. |
 
 A function is added to the list when it has a price, a size check, documentation with a doctest, and a place in the generator of the fuzz tests (section 12.3).
+
+**As it is built.** All of the list is there except `Regex`, which comes with regular expressions: 141 functions, counting each number of arguments. Each module has a page, `Ampule.Library.String` and so on, that says for every function what it takes, what it costs and what it gives, with examples that are tests. **(B71)**
+
+- **Two kinds of function. (B58)** A function that takes no function is written in Elixir. It checks what it is given, says what its work costs before it does it, and holds what it makes to the limits. A function that takes a function is written in the script language, and so are `then/2` and the forms of `Map.new`, `Map.merge`, `Enum.count`, `Enum.all?` and `Enum.any?` that take one. A dialect names the modules that its scripts can call with `library:`, and has them all unless it says so.
+- **The functions without a module name are words of the language. (B59)** Of the first row of the table, `round`, `trunc`, `floor`, `ceil`, `min`, `max`, `put_elem`, `to_string`, `inspect` and `then` are functions of the library, and the others are part of the language (section 5.6). Neither a function of a script nor a command can have one of these names. A variable can.
+- **`List.zip/1` is `Enum.zip/1`. (B64)** Elixir 1.20 has deprecated `List.zip/1` for it.
+- **The order of a map is the order of its keys. (B61)** Where the entries of a map come out as a list, as with `Map.keys/1` or when `Enum` goes through a map, they come in the order of their keys: whole numbers from the smallest up, then floats, then atoms by their names, those of the vocabulary first, then texts. For numbers and texts that is the order Elixir has in a map of up to 32 keys. Elixir promises no order: the one it has for a larger map, and for atoms in any map, differs from one VM to the next. A run that is stored and goes on in another VM must not see another order.
+- **Ordering is for numbers and for text. (B62)** `Enum.sort/1`, `Enum.min/1`, `Enum.max/1`, `min/2`, `max/2`, `Enum.sort_by/2`, `Enum.min_by/2` and `Enum.max_by/2` put numbers in order with numbers and texts with texts, as `<` does **(P5)**. Anything else is the error `:not_ordered`. A function that is given to `Enum.sort/2` decides the order itself, and must give `true` or `false`, as in Elixir.
+- **An atom is taken in both its forms.** An option such as `trim: true` or `:desc` is read whether the dialect has that atom in its vocabulary or not.
+- **A range is counted through where that is all a function needs.** `Enum.each/2`, `Enum.reduce/2,3`, `Enum.take/2`, `Enum.drop/2` and `Enum.zip` do not make a list of a range, and neither do the functions that can work out their answer, such as `Enum.sum/1`, `Enum.count/1`, `Enum.at/2` and `Enum.member?/2`. They take a range of any length, and the first two cost the steps of going through it. The other functions make the list, which has the limit below.
+- **What one call can do has limits (section 9.2).** One call makes or copies 65,536 elements at most, and does the work of 562,144 steps at most, with the default limits. So a text of more than about 140 KB cannot be reversed, and a map of more than about 35,000 entries cannot be listed, in one call. With long texts as keys it is fewer entries. A character has less than 4,096 bytes for the functions that count characters **(B65)**, `Float.parse/1` reads a number of 1,024 bytes at most **(B67)**, and a padding has 256 bytes at most.
+- **An error names the function.** `String.to_integer needs a whole number in digits, but this is "4 apples"`. A function that is written in the script language says the same when it is given something that none of its clauses takes, at the place where the script called it.
 
 **Not in the trial:** the library itself. The trial has the mechanisms it rests on: charging by size, refusing before allocating, and the counted walk of section 9.4.
 
@@ -563,6 +575,11 @@ A script author who knows Elixir should expect these differences.
 - **`raise` takes a text and nothing else.**
 - **The bit syntax is off unless the dialect switches it on,** a value is made of whole bytes, and a segment is `integer`, `binary` or `utf8`.
 - **A text that is written out in `<<>>` can have a size,** as in `<<"abc"::binary-size(2)>>`, which Elixir refuses.
+- **A function of the library takes what its page says. (B63)** There is no text as a list of numbers and no text as a list of pieces: `to_string([104, 105])` is a script error. A range for `String.slice/2` counts up. The functions of `Keyword` that make a list take a list of pairs. A function that is handed to the library is looked at before the work starts, so `Enum.map([], 5)` is a script error, where Elixir never looks at the 5.
+- **`inspect` writes a list of small whole numbers as a list,** where Elixir writes `~c"hi"`. **(B68)**
+- **A map hands out its entries in the order of its keys,** and atoms in the order of their names (section 5.10). In Elixir the order of atoms depends on the VM.
+- **Sorting, `min` and `max` follow `<`.** A list of numbers and texts mixed, of atoms or of tuples is put in order with a function that says how, as in `Enum.sort(list, fn a, b -> ... end)`.
+- **A character has less than 4,096 bytes** for the functions of `String` that count characters, and `Float.parse/1` reads a number of 1,024 bytes at most (section 9.3).
 
 ## 6. Dialects
 
@@ -851,16 +868,16 @@ A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use 
 | `hash` | the identity of the program (7.3) |
 | `dialect` | the dialect module it was compiled for |
 | `file` | the name that diagnostics and reports show for the script |
-| nodes, functions, entries, handlers | the code. Opaque to the host. |
+| nodes, functions, entries, handlers | the code. Opaque to the host. Behind the functions of the script come those of the library that it uses and that are written in the script language (section 5.10), and the code says where they begin and what they are called. |
 | `modules` | the script modules it was built from, each with a digest of its text |
 | `needs` | what it uses from the dialect (7.3) |
 | `debug` | for every node its place in the text, the names of variables, the names of functions |
 | `warnings` | diagnostics that did not stop the compilation |
 | `format` | the version of the stored form |
 
-What a program needs is read off its code: the features whose constructs are in it, among them `:with`, `:raise` and `:bits`, the commands and the effects that it calls, and the names of the context that it reads, in its nodes and in its guards. `unless` and `cond` are code of `if`, and `&` is code of `fn`.
+What a program needs is read off its code: the features whose constructs are in it, among them `:with`, `:raise` and `:bits`, the commands and the effects that it calls, the modules of the library that it calls, and the names of the context that it reads, in its nodes and in its guards. `unless` and `cond` are code of `if`, and `&` is code of `fn`.
 
-**A stored program (B38)** holds the version of its form, the hash, the name of the file, the code with every atom as its name, and what error reports need. It does not hold the dialect or the limits. `Ampule.Program.load/3` is given the dialect, and links the code to it as compiling does.
+**A stored program (B38)** holds the version of its form, the hash, the name of the file, the code with every atom as its name, and what error reports need. It does not hold the dialect or the limits. `Ampule.Program.load/3` is given the dialect, and links the code to it as compiling does. The functions of the library that are written in the script language are part of the stored code, as they were when the script was compiled. Those that are written in Elixir are named by the code, and a program that names one that is not there is refused.
 
 Loading a program is a border, like loading a snapshot (section 8.6). The binary is decoded without making an atom. Every node, pattern, clause and function of the code is checked for its form and for what it refers to, and what is written out in it against the limits. The hash is made again from the code and compared. What the program needs is compared with the dialect. A program that is refused comes with a reason: `:not_a_program`, `{:format, version}`, `{:damaged, why}` or `{:missing, list}`. Nothing a stored program holds makes `load/3` raise.
 
@@ -1237,6 +1254,8 @@ The charges as they are built **(B9)**:
 | `===` and `!==` | as `==`, and for two texts 1 more for every 8 bytes |
 | `<<>>` as a value | 1 more for every segment, and for every 16 bytes of the result |
 | `<<>>` as a pattern | 1 for every segment, and 1 more for every 64 bytes of a whole number that is read |
+| A function of the library that is written in Elixir | what its page says, by the size of what it is given and of what it makes: for most of them 1 for every 2 to 16 bytes of a text, or 1 for every 1 to 8 elements of a list. Putting n values in order costs about n / 4 times the number of times that n can be halved, and more for texts by their bytes. Listing a map costs putting its keys in order. **(B70)** |
+| A function of the library that is written in the script language | the steps of its code, 10 to 18 for every element that it hands to the function it was given |
 
 An operation is charged when it is done, so the count can go below zero. The run then pauses before the next node, and the next call pays what is owed (section 8.1).
 
@@ -1245,6 +1264,10 @@ An operation is charged when it is done, so the count can go below zero. The run
 So what one choice costs, all the patterns and guards that are tried between two steps, counts towards one limit: the parts of one comparison and the bytes of a script, which is 562,144 steps with the defaults. A choice also does work that does not grow with any value, at most a step for every two bytes of the script. The second half of the limit is there for that work, which must never reach the limit by itself: a function of 10,000 clauses is chosen from at 10,000 steps, whatever `compare_parts` is set to. Where the cost grows with a value, at a pinned variable, a name that stands twice, a key, a segment of bytes or an operation of a guard, the work stops once the limit is used up, and the run ends with the error `:comparison_too_large`. The keys of one map that is written out are held to the same number. The alternative is a choice that can pause between two clauses, which is in section 14.
 
 The list on the left of `++` can have as many elements as fit into the limit for one value at 16 bytes each, which is 65,536 with the default. A longer one is a script error, so that no single operation copies more than that limit. **(B18)**
+
+**One call of the library is one step. (B60)** A function of the library that is written in Elixir runs from start to end between two steps, like the choice of a clause. So it is held to the same limit. It works out what its work costs before it starts, and work over the limit for one step is the error `:too_much_work`. It makes or copies 65,536 elements at most, as `++` does, and more is the error `:list_too_large`. Both are refused before the work is done: asking for a list of a billion numbers costs under 20,000 units of the VM's own count of work. Two functions find out what they are given only by going through it, `List.flatten/1` with the lists inside a list and `Enum.join/2` with its pieces. They stop when they have done the work of one step, and a call that is refused is charged the work that it did. So the steps of a run can go over its budget by what one step may cost, as they can with a comparison. The functions that are written in the script language pause like any script code. They hold the list that they are given or that they build to the same 65,536 elements, except where a range is counted through (section 5.10). The alternative, a function in Elixir that can pause in the middle of its work, is in section 14.
+
+**The price of a function is set by the time it takes. (B70)** A step of the library must not take much longer than a step of a script, which is about 30 ns on the machine of the measurements. Each function that is written in Elixir was called with the largest and the most awkward values that the limits allow: a megabyte of text of eleven kinds, among them text without a letter of one byte, text of one character with thousands of accents, and nothing but spaces; lists of 65,536 whole numbers, floats, both mixed, and texts; maps of 30,000 and of 65,536 entries. Each call ran in a process of its own, because a call that makes much garbage is several times slower in a process that holds other large values. Where a call took more than about 100 ns for a step that it charged, its price went up or its work was done another way. A test repeats the measurement in every build (section 12.3).
 
 **Measured.**
 
@@ -1255,6 +1278,7 @@ The list on the left of `++` can have as many elements as fit into the limit for
 - Before the interpreter's own measuring was charged, one call of 100,000 steps took over 2 seconds. Afterwards, over 60,000 random hostile scripts and 10.5 billion steps, 99.4% of such calls took under 5 ms and the longest 17 ms.
 - Without a cap on whole numbers, repeated squaring kept one call busy for up to 390 ms, and `Integer.to_string/1` took 459 ms on a number of 1.6 million bits. With the cap of 1024 bits both are gone.
 - For comparison: luerl's sandbox with a limit of 100,000 reductions stopped a loop after about 30 million, and the state was lost.
+- The library, before its prices were set by the worst value: `String.first/1` on a text that is one long character took 40 ms for 1 step, `String.slice/2` with a range took 122 ns for every byte, `String.at(text, -1)` 113 ns, and `String.capitalize/1` 71 ns. Afterwards the slowest calls are `String.split/1` on 1 MB of spaces at 95 ns for a charged step and `String.length/1` on Korean text at 93 ns. Text in Chinese costs 62 to 69 ns for a step, which is about twice what text with ASCII letters in it costs. The case of a text is changed in 10 ns for a byte. 65,536 whole numbers are put in order in 4 ms, floats in 7 ms, both mixed in 12 ms, and 65,536 short texts in 14 ms. Every function on lists, maps and numbers stays under 48 ns for a charged step.
 
 ### 9.3 Memory
 
@@ -1274,6 +1298,8 @@ Further rules:
 - **The caps of the first layer must add up to well below the process limit.** With a process limit of 8 MB, 5 to 9 of 30,000 random scripts were killed by the limit instead of getting an error. With 32 MB none were.
 - **A slice of a binary is copied at the door.** In the trial a slice of 65 bytes kept the 100 MB binary it came from alive.
 - **Storing costs memory in the process that does it,** in proportion to the limit `value_parts`: up to 32 MB for writing a run of 100,000 parts and reading it back (section 8.6). A process limit leaves room for that, or the run is stored by another process than the one that is limited.
+- **Elixir's functions for text are not called on a whole text where they need many times its size. (B65, B66, B67)** `String.upcase/1` and `String.downcase/1` needed 51 to 72 bytes of memory for every byte of the text, which is 51 MB for a text of 1 MB. The functions that go through a text character by character needed 12 to 50 bytes for every byte of one character, which is 20 MB for a letter under 290,000 accents. `Float.parse/1` needed 57 bytes for every digit, which is 14 MB for 250,000 digits. So the library changes the case of a text in pieces of 4,096 bytes. That gives the same text, because the other case of a letter does not depend on the letters next to it: no code point of Unicode has one that does in Elixir, and 200,000 random cuts gave no difference. `String.capitalize/1` gives its first piece to Elixir's function and the others to `String.downcase/1`. A character of 4,096 bytes or more is refused by the functions that count characters: `String.length`, `slice`, `at`, `first`, `last`, `reverse`, `capitalize`, the two that pad, and `split` and `replace` with an empty pattern. The check costs little: two ASCII letters next to each other are two characters, unless they are a carriage return and a line feed, and where 4,096 bytes have no such pair, Elixir finds the last character in them. `Float.parse/1` reads a number of 1,024 bytes at most. A float has 17 digits that count, and the longest that Elixir writes out in full has 325. The line of a script in an error report and the text in a diagnostic are cut by their bytes before their characters are counted.
+- **A call of the library needs memory for a moment, and the process limit leaves room for it. (B72)** With the default limits, the calls that need most ran in a process limited to 28 MB and not in one limited to 24 MB: grouping or sorting 65,536 pairs that have texts as keys, and dropping 65,536 text keys from a map. Making 65,536 pairs out of nothing needs 20 MB. The heap of such a call grows by 11 MB at the most. The collector of the VM holds the old and the new copy of the heap at once, and the limit counts both. So a process of a run should have 64 MB at the least with the default limits. A host that wants less lowers `value_bytes`, from which the 65,536 elements follow. A test holds every call of the library to 32 MB (section 12.3).
 - **The bit syntax is off by default.** A dialect for binary protocols can switch it on. The interpreter then holds the size as a number before it builds anything, and checks it first: the sizes of all segments are added up as numbers, and a whole that is over `value_bytes` or is not whole bytes is refused before a byte of it is made. A whole number that a pattern reads is held to `integer_bits` like any other, and a segment of 4,194,304 bits or more, which the VM does not read as a number, is refused without being read. **(B50)**
 
 **Measured** for the bit syntax, with a limit of 1 MB for one value inside a process limited to 8 MB:
@@ -1429,7 +1455,10 @@ Each limit is a field of `%Ampule.Limits{}`. A dialect sets the limits for its r
 | Size of a whole number | script error | 1024 bits |
 | Parts walked by one comparison. With the bytes of a script: what the patterns and guards of one choice of a clause cost together (section 9.2) | script error | 300,000 |
 | Parts of a value that leaves, and of the state at a wait | script error | 100,000 |
-| Memory of the worker process | worker killed, run failed | 8 MB and 32 MB |
+| Work of one call of the library (section 9.2) | script error | the limit for one step: 562,144 steps |
+| Elements that one call of the library makes or copies | script error, before allocating | the bytes of one value / 16: 65,536 |
+| Bytes of one character, for the functions that count characters | script error | 4,096. Not a field. |
+| Memory of the worker process | worker killed, run failed | 8 MB and 32 MB. With the library: 64 MB or more (section 9.3). |
 | Time without a report from the worker | worker killed, run failed | 2 s |
 | Events held for a run | the event is refused | not in the trial |
 
@@ -1541,6 +1570,19 @@ Examples from the trial:
     while the script was waiting at dialplan.amp:3, in route/1
     called from the main flow, dialplan.amp:6
     variables there: key = 5
+```
+
+**A call that went through the library says so. (B69)** The functions of the library that are written in the script language are not calls of the report: the script author did not write them. The call that went into the library names the function it went through. An entry of `stack` is a map with `in`, `file`, `line`, `times` and `through`, which is `nil` for a call that did not go through the library.
+
+```text
+** (script error) arithmetic needs numbers, but this is "a" and 2
+    totals.amp:1:22: in double/1
+      |
+    1 | def double(x), do: x * 2
+      |                      ^
+    called from &double/1, totals.amp:3
+    called from the main flow, totals.amp:3, through Enum.map
+    variables there: x = "a"
 ```
 
 Other messages of the trial: `the pattern on the left does not match {:error, :bad_uri}`, `there is no field :nmae in %{name: "alice", tries: 0}, did you mean :name?`, `this would not be a valid SIP.URI: port must be nil or a whole number from 1 to 65535`, `#Function<fn/1> cannot be called with 2 arguments`.
@@ -1819,6 +1861,8 @@ The code of the notebooks is run by a test, so that the demo keeps working.
 
   The generator of the trial has a known weakness: about nine in ten of its scripts end early on a type error, so long interactions are thinly covered. The real generator also makes scripts that are right in their types.
 - **Tests that no step is long.** Scripts write the same costly comparison a thousand times into one choice of a clause, and the same long key into one map. They run in calls of 1,000 steps, and a test fails when one call takes more steps than the limit for one step, or when the run ends at another step than it does in a single call.
+- **The library against Elixir.** A file of 381 calls is run as scripts and evaluated by Elixir, and both must give the same value or both an error. Every example on the pages of the library is a test. A property calls each function with random arguments of the kinds that it takes, and one time in ten with another kind, and gives Elixir the same text. Where a script gets a value, Elixir must give the same one. Where Elixir raises, the script must get an error. A script may get an error where Elixir gives a value for the reasons that section 5.13 names and for a limit, and no others. At least half of the calls must give a value in both, so that the test can tell. A second property does the same with texts of up to 60,000 bytes, made of the pieces that a cut at 4,096 bytes can go wrong on: letters whose other case is longer, characters of several code points, and a character of 4,081 bytes. Elixir's evaluator is given text that the tests made, and never text of a script author. It does what a call says with a number of any size, as in `List.duplicate(0, n)`, so it is asked in a process with a limit on its memory and its time, and never about a call that a script was refused for a limit. A long fuzz run found that out: it took 8 GB before the limit of the operating system stopped it.
+- **Tests of the time and the memory of the library.** Each function that is written in Elixir is called with six sets of the largest and most awkward values, and with the worst value that was found for it. Each call is made in a process of its own, limited to 32 MB. It may take 8 times as long as a script takes for the steps that the call charges, and 3 ms more. A call that is refused may take as long as the largest step.
 - **A long loop through every branch.** 200,000 rounds through each of `if`, `unless`, `cond`, `case` with and without guards, `with` and its `else`, the clauses of a function and of a function value, `&`, `and`, `or`, `&&` and `||`, and through all of them in one loop, with a stack of two frames at most and a state that stays under 150 words.
 - **A test with two Erlang VMs.** A run is stored by the VM of the tests and finished by a second one, which is started for it and is given the files alone (section 4.4).
 - **A short fuzz run in every build,** with fixed seeds and one new seed. Long runs are started with `mix fuzz`, and run every night once the build runs on a server.
@@ -1932,7 +1976,22 @@ Milestone 6, the rest of the language:
 54. **The functions of the language are words of the language** (section 5.6): neither a function of a script nor a command can have the name of one, with any number of arguments. A value that one of them cannot work on is the error `:bad_argument`.
 55. **No type for a range in signatures yet** (section 6.4). A parameter of type `any` takes a range.
 56. **The clauses of a function stand together, and statements can stand between them** (section 5.7). The second follows from choice 3. The alternative is to refuse a statement between two clauses.
-57. **`is_struct` and `&Module.name/1` wait** for structs and for the library (sections 5.6, 5.7).
+57. **`is_struct` and `&Module.name/1` wait** for structs and for the library (sections 5.6, 5.7). `&Module.name/1` came with the library.
+58. **The library has two kinds of function** (sections 5.10, 7.2). One that takes no function is written in Elixir, priced and held to the limits. One that takes a function is written in the script language, and those that a script uses are compiled into its program, so a stored program brings them along, and a run that was stored in the middle of one goes on in the same code. The alternative, to compile them once with Ampule and to link every program to them, would let a new version of Ampule change the code under a stored run.
+59. **The functions of the library without a module name are words of the language** (section 5.10), like those of choice 54: `round`, `trunc`, `floor`, `ceil`, `min`, `max`, `put_elem`, `to_string`, `inspect` and `then`.
+60. **One call of the library does the work of one step at most, and makes or copies 65,536 elements at most** (section 9.2). More is the error `:too_much_work` or `:list_too_large`, before the work is done. With the defaults that rules out reversing a text of more than about 140 KB and listing a map of more than about 35,000 entries in one call. The alternative is in section 14.
+61. **The order of a map is the order of its keys,** and atoms come in the order of their names (section 5.10). Elixir has the atoms of a small map in the order in which the VM came to know them.
+62. **The library puts in order what `<` puts in order** (section 5.10): numbers with numbers, texts with texts. So `Enum.sort_by/2` with a key that is `true` or `false`, or a tuple, is a script error.
+63. **A function of the library takes what its page says** (sections 5.10, 5.13). No text as a list of numbers or of pieces, no range that counts down for a slice, a list of pairs for `Keyword`, and a function is looked at before the work starts.
+64. **`Enum.zip/1` takes the place of `List.zip/1`** (section 5.10), which Elixir has deprecated.
+65. **A character has less than 4,096 bytes** for the functions that count characters (section 9.3). A longer one, a letter under two thousand accents, is the error `:bad_argument`.
+66. **The case of a text is changed in pieces of 4,096 bytes** (section 9.3). The result is the one Elixir gives for the whole text.
+67. **`Float.parse/1` reads a number of 1,024 bytes at most** (section 9.3). A longer one is the error `:bad_argument`. What comes behind the number does not count.
+68. **`inspect` writes a float as Elixir does,** `10000000000.0` and `1.0e16`, and a list of numbers as a list (section 5.13).
+69. **A report names the function of the library that a call went through** (section 10.3), and does not show the functions of the library as calls.
+70. **The price of a function of the library is set by the time that its worst value takes** (section 9.2): about 100 ns for a charged step at the most, measured in a process of its own. A test holds each call to 8 times the time of the same steps of a script.
+71. **The pages of the library are made from tables** (section 5.10): one row for a function, with its signature, its description, its examples and its price. The examples are doctests, and a test compares each of them with Elixir.
+72. **A process of a run should have 64 MB at the least** with the default limits (section 9.3). One call of the library can need 28 MB for a moment.
 
 ## 14. Later
 

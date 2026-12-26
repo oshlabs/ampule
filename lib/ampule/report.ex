@@ -24,7 +24,7 @@ defmodule Ampule.Report do
       iex> error.report.at
       %{file: "count.amp", line: 2, column: 15, in: "count/1"}
       iex> error.report.stack
-      [%{in: "the main flow", file: "count.amp", line: 5, times: 1}]
+      [%{in: "the main flow", file: "count.amp", line: 5, times: 1, through: nil}]
       iex> error.report.variables
       [{"n", ~S("one")}]
 
@@ -72,12 +72,17 @@ defmodule Ampule.Report do
   @typedoc ~S"""
   A call that had not returned yet: the function the call is written in, the place of
   the call, and how many times in a row the same call was found.
+
+  `:through` is the function of the library that the call went through, such as
+  `"Enum.map"`, when what was called is a function that the script gave to the
+  library. It is `nil` for a call of a function of the script.
   """
   @type call :: %{
           in: String.t(),
           file: String.t() | nil,
           line: pos_integer | nil,
-          times: pos_integer
+          times: pos_integer,
+          through: String.t() | nil
         }
 
   @typedoc ~S"""
@@ -191,7 +196,8 @@ defmodule Ampule.Report do
   defp call_line(call) do
     times = if call.times > 1, do: " (#{call.times} times)", else: ""
     place = if call.line, do: ", #{call.file || "script"}:#{call.line}", else: ""
-    "    called from #{call.in}#{place}#{times}"
+    through = if call.through, do: ", through #{call.through}", else: ""
+    "    called from #{call.in}#{place}#{through}#{times}"
   end
 
   defp more_lines(0), do: []
@@ -261,9 +267,21 @@ defmodule Ampule.Report do
         nil
 
       text ->
-        text = String.trim_trailing(text, "\r")
+        text = text |> start(8 * @excerpt_characters) |> String.trim_trailing("\r")
         text = if String.valid?(text), do: text, else: String.replace_invalid(text)
         String.slice(text, 0, @excerpt_characters)
+    end
+  end
+
+  # The first bytes of a line. Elixir finds the characters of a text with far
+  # more memory than the text has bytes, and one character can be as long as a
+  # line is, so no more of a line goes to it than an excerpt can show.
+  defp start(text, bytes) when byte_size(text) <= bytes, do: text
+
+  defp start(text, bytes) do
+    case :unicode.characters_to_binary(binary_part(text, 0, bytes)) do
+      {:incomplete, whole, _rest} -> whole
+      _other -> binary_part(text, 0, bytes)
     end
   end
 
@@ -284,20 +302,40 @@ defmodule Ampule.Report do
     %__MODULE__{kind: kind, message: message, hint: hint}
   end
 
-  def build(%Program{file: file} = program, kind, message, hint, {id, env, k}) do
+  def build(%Program{file: file} = program, kind, message, hint, place) do
     debug = Program.debug(program)
-    {calls, more} = stack(k, debug, file, 0, [])
 
-    %__MODULE__{
-      kind: kind,
-      message: message,
-      hint: hint,
-      at: place(id, debug, file),
-      stack: calls,
-      more_calls: more,
-      variables: variables(id, env, debug)
-    }
+    {_nodes, _functions, {script_nodes, _script_functions, _names}, _vocabulary} =
+      Program.code(program)
+
+    case outside(place, script_nodes) do
+      nil ->
+        %__MODULE__{kind: kind, message: message, hint: hint}
+
+      {id, env, k} ->
+        {calls, more} = stack(k, debug, file, script_nodes, nil, 0, [])
+
+        %__MODULE__{
+          kind: kind,
+          message: message,
+          hint: hint,
+          at: place(id, debug, file),
+          stack: calls,
+          more_calls: more,
+          variables: variables(id, env, debug)
+        }
+    end
   end
+
+  # A place inside a function of the library is shown as the place of the call
+  # that led into the library: that is where the script stands. The code of the
+  # library comes after the code of the script, from the node "first" on.
+  defp outside({id, _env, _k} = place, first) when id < first, do: place
+  defp outside({_id, _env, k}, first), do: caller(k, first)
+
+  defp caller([{:ret, env, call} | k], first) when call < first, do: {call, env, k}
+  defp caller([_frame | k], first), do: caller(k, first)
+  defp caller([], _first), do: nil
 
   defp place(id, debug, file) do
     {line, column} = elem(debug.places, id)
@@ -306,22 +344,38 @@ defmodule Ampule.Report do
 
   # The calls are read off the continuation: a frame that returns to a caller
   # names the call it belongs to. A call in tail position has taken the place of
-  # its caller and left no frame, as in Elixir.
-  defp stack([], _debug, _file, count, calls),
+  # its caller and left no frame, as in Elixir. The one that does leave a frame
+  # is a call from the script into the library.
+  #
+  # The calls inside the library are not entries. The call of the script that
+  # went into the library says which function of the library it went through:
+  # the one that made the outermost of those calls.
+  defp stack([], _debug, _file, _first, _inside, count, calls),
     do: {fold(Enum.reverse(calls)), max(count - @max_calls, 0)}
 
-  defp stack([{:ret, _env, call} | k], debug, file, count, calls) when count < @max_calls do
-    at = place(call, debug, file)
+  defp stack([{:ret, _env, call} | k], debug, file, first, _inside, count, calls)
+       when call >= first,
+       do: stack(k, debug, file, first, library(call, debug), count, calls)
 
-    stack(k, debug, file, count + 1, [
-      %{in: at.in, file: at.file, line: at.line, times: 1} | calls
-    ])
+  defp stack([{:ret, _env, call} | k], debug, file, first, inside, count, calls)
+       when count < @max_calls do
+    at = place(call, debug, file)
+    entry = %{in: at.in, file: at.file, line: at.line, times: 1, through: inside}
+    stack(k, debug, file, first, nil, count + 1, [entry | calls])
   end
 
-  defp stack([{:ret, _env, _call} | k], debug, file, count, calls),
-    do: stack(k, debug, file, count + 1, calls)
+  defp stack([{:ret, _env, _call} | k], debug, file, first, _inside, count, calls),
+    do: stack(k, debug, file, first, nil, count + 1, calls)
 
-  defp stack([_frame | k], debug, file, count, calls), do: stack(k, debug, file, count, calls)
+  defp stack([_frame | k], debug, file, first, inside, count, calls),
+    do: stack(k, debug, file, first, inside, count, calls)
+
+  # The function of the library that a call is written in, as a script calls
+  # it: without the number of its arguments, which can be that of a helper.
+  defp library(call, debug) do
+    function = elem(debug.spaces, elem(debug.owners, call))
+    debug.labels |> elem(function) |> String.split("/") |> hd()
+  end
 
   # The same call many times over, as in a function that calls itself, is one entry.
   defp fold([]), do: []
@@ -452,8 +506,16 @@ defmodule Ampule.Report do
   # A function or an operator of the language that was given a value it cannot
   # work on.
   defp sentence(:bad_argument, [name, needs, value], _limits)
-       when is_atom(name) and is_binary(needs),
+       when (is_atom(name) or is_binary(name)) and is_binary(needs),
        do: "#{name} needs #{needs}, but this is #{show(value)}"
+
+  # A function of the library that is one step, and was given more than one
+  # step may do.
+  defp sentence(:too_much_work, [name, cost, most], _limits)
+       when is_binary(name) and is_integer(cost) and is_integer(most) do
+    "#{name} is given more than it can work on in one call: " <>
+      "that would be the work of #{cost} steps, and one call can do the work of #{most}"
+  end
 
   defp sentence(:not_a_function, [a], _limits),
     do: "#{show(a)} is not a function, so it cannot be called"
@@ -487,6 +549,10 @@ defmodule Ampule.Report do
 
   defp sentence(:list_too_large, [most], _limits) when is_integer(most),
     do: "the list on the left of ++ has more than #{most} elements"
+
+  # A function of the library makes or copies no more than that in one step.
+  defp sentence(:list_too_large, [most, name], _limits) when is_integer(most) and is_binary(name),
+    do: "#{name} makes or copies #{most} elements at most in one call, and this would be more"
 
   defp sentence(:not_a_key, [key], _limits),
     do: "a key of a map is a number, an atom or a text, but this is #{show(key)}"

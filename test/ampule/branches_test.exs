@@ -444,7 +444,9 @@ defmodule Ampule.BranchesTest do
             {"&nope/1", "undefined function nope/1"},
             {"def double(x), do: x\n&double/2", "undefined function double/2"},
             {"&abs/2", "undefined function abs/2"},
-            {"&String.upcase/1", "module String is not available"}
+            {"&Strin.upcase/1", "module Strin is not available"},
+            {"&String.upcas/1", "String.upcas/1 is not a function of the library"},
+            {"&String.upcase/3", "String.upcase/3 is not a function of the library"}
           ] do
         assert diagnostic!(source).message == message, source
       end
@@ -465,7 +467,7 @@ defmodule Ampule.BranchesTest do
       # The program does not grow by the number of the arguments with each one.
       parameters = Enum.map_join(1..255, ", ", &"a#{&1}")
       source = "def g(#{parameters}), do: a1\n" <> String.duplicate("h = &g/255\n", 100)
-      {nodes, _functions, _main, _names} = compile!(source).code
+      {nodes, _functions, _library, _names} = compile!(source).code
 
       assert tuple_size(nodes) < 1_000
     end
@@ -522,7 +524,11 @@ defmodule Ampule.BranchesTest do
         )
 
       assert error.report.at == %{file: nil, line: 2, column: 17, in: "check/1"}
-      assert error.report.stack == [%{in: "the main flow", file: nil, line: 5, times: 1}]
+
+      assert error.report.stack == [
+               %{in: "the main flow", file: nil, line: 5, times: 1, through: nil}
+             ]
+
       assert error.report.variables == [{"x", "2"}]
     end
 

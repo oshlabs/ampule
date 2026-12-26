@@ -117,8 +117,9 @@ defmodule Ampule.Snapshot do
   defp frame({:ret, env, _call}, left), do: variables(:maps.next(:maps.iterator(env)), left)
   defp frame({:interp, _id, _rest, parts, _size}, left), do: all(parts, left)
 
-  defp frame({kind, _id, _rest, values}, left) when kind in [:build, :args, :cargs, :eargs],
-    do: all(values, left)
+  defp frame({kind, _id, _rest, values}, left)
+       when kind in [:build, :args, :cargs, :eargs, :largs],
+       do: all(values, left)
 
   defp frame({:applya, _id, function, _rest, values}, left), do: all([function | values], left)
   defp frame(_frame, left), do: left
@@ -321,7 +322,8 @@ defmodule Ampule.Snapshot do
     {{:interp, id, parts}, left}
   end
 
-  defp put_frame({kind, id, _rest, values}, left) when kind in [:build, :args, :cargs, :eargs] do
+  defp put_frame({kind, id, _rest, values}, left)
+       when kind in [:build, :args, :cargs, :eargs, :largs] do
     {values, left} = put_all(values, left)
     {{kind, id, values}, left}
   end
@@ -460,7 +462,7 @@ defmodule Ampule.Snapshot do
   defp checked(body, program) do
     {limits, steps, debt, effects, quotas, context, machine} = shape(decode(body))
     limits = limits(limits)
-    {nodes, _functions, _main, names} = Program.code(program)
+    {nodes, _functions, _library, names} = Program.code(program)
 
     # A run holds what its script writes out, which is within the limits that
     # the program was compiled with, and what it makes, which is within its own.
@@ -752,7 +754,8 @@ defmodule Ampule.Snapshot do
     end
   end
 
-  defp get_frame({kind, id, values}, left, d) when kind in [:build, :args, :cargs, :eargs] do
+  defp get_frame({kind, id, values}, left, d)
+       when kind in [:build, :args, :cargs, :eargs, :largs] do
     ids = parts!(kind, node!(id, d))
     {values, left} = get_all(values, left, d)
 
@@ -796,6 +799,7 @@ defmodule Ampule.Snapshot do
   defp parts!(:args, {:call, _function, ids, _tail?}), do: ids
   defp parts!(:cargs, {:command, _command, ids}), do: ids
   defp parts!(:eargs, {:effect, _effect, ids}), do: ids
+  defp parts!(:largs, {:lib, _called, ids}), do: ids
   defp parts!(:applya, {:apply, _function, ids, _tail?}), do: ids
   defp parts!(_kind, _node), do: damaged("a frame does not fit its node")
 

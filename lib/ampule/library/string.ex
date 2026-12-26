@@ -1,0 +1,527 @@
+defmodule Ampule.Library.String do
+  import Bitwise, only: [bsr: 2]
+
+  alias Ampule.Library
+  alias Ampule.Library.Docs
+  alias Ampule.Library.Tools
+  alias Ampule.Walk
+
+  @table [
+    {:native, "length(text)",
+     "The number of characters of a text. A character is what a reader takes for one: a letter with its accents counts once.",
+     [{~S|String.length("grüße")|, "5"}], "1 for every 2 bytes"},
+    {:native, "upcase(text)", "The text in capital letters.",
+     [{~S|String.upcase("grüße")|, ~S|"GRÜSSE"|}], "1 for every 2 bytes"},
+    {:native, "downcase(text)", "The text in small letters.",
+     [{~S|String.downcase("ÀB c")|, ~S|"àb c"|}], "1 for every 2 bytes"},
+    {:native, "capitalize(text)",
+     "The text with a capital letter as its first character and small letters after it.",
+     [{~S|String.capitalize("aMPULE")|, ~S|"Ampule"|}], "1 for every 2 bytes"},
+    {:native, "trim(text)", "The text without the whitespace at its start and at its end.",
+     [{~S|String.trim("  a b \n")|, ~S|"a b"|}], "1 for every 2 bytes"},
+    {:native, "trim_leading(text)", "The text without the whitespace at its start.",
+     [{~S|String.trim_leading("  a b ")|, ~S|"a b "|}], "1 for every 2 bytes"},
+    {:native, "trim_trailing(text)", "The text without the whitespace at its end.",
+     [{~S|String.trim_trailing("  a b ")|, ~S|"  a b"|}], "1 for every 2 bytes"},
+    {:native, "split(text)",
+     "The words of a text: the pieces between its whitespace, without empty ones.",
+     [{~S|String.split(" one  two\nthree ")|, ~S|["one", "two", "three"]|}],
+     "1 for every 2 bytes, and 1 for every piece"},
+    {:native, "split(text, pattern, options \\\\ [])",
+     "The pieces of a text between the places where a pattern is found. The pattern is a text, or a list of texts when there is more than one to split at. With `parts: 2` the text is split into that many pieces at most, and with `trim: true` the empty pieces are left out. An empty pattern splits the text into its characters.",
+     [
+       {~S|String.split("a,b,,c", ",")|, ~S|["a", "b", "", "c"]|},
+       {~S|String.split("a,b;c", [",", ";"])|, ~S|["a", "b", "c"]|},
+       {~S|String.split("key=a=b", "=", parts: 2)|, ~S|["key", "a=b"]|},
+       {~S|String.split("/usr/lib/", "/", trim: true)|, ~S|["usr", "lib"]|}
+     ], "1 for every 2 bytes, or 1 for every byte with an empty pattern, and 1 for every piece"},
+    {:native, "replace(text, pattern, replacement)",
+     "The text with a replacement at every place where a pattern is found. The pattern is a text or a list of texts.",
+     [
+       {~S|String.replace("a-b-c", "-", "+")|, ~S|"a+b+c"|},
+       {~S|String.replace("a-b_c", ["-", "_"], "")|, ~S|"abc"|}
+     ],
+     "1 for every 2 bytes, or 1 for every byte with an empty pattern, 4 for every place that is replaced, and 1 for every 16 bytes of the result. One call replaces as many places as a list that one call makes has elements"},
+    {:native, "contains?(text, pattern)",
+     "Whether a text has a pattern in it. With a list of texts, whether it has one of them.",
+     [
+       {~S|String.contains?("ampule", "pul")|, "true"},
+       {~S|String.contains?("ampule", ["x", "y"])|, "false"}
+     ], "1 for every 8 bytes"},
+    {:native, "starts_with?(text, prefix)",
+     "Whether a text starts with another, or with one of a list of texts.",
+     [
+       {~S|String.starts_with?("ampule", "amp")|, "true"},
+       {~S|String.starts_with?("ampule", ["x", "a"])|, "true"}
+     ], "1 for every 8 bytes of the prefix"},
+    {:native, "ends_with?(text, suffix)",
+     "Whether a text ends with another, or with one of a list of texts.",
+     [{~S|String.ends_with?("report.pdf", ".pdf")|, "true"}],
+     "1 for every 8 bytes of the suffix"},
+    {:native, "slice(text, range)",
+     "The characters of a text from one place to another, counted from 0. A negative place counts from the end.",
+     [
+       {~S|String.slice("ampule", 1..3)|, ~S|"mpu"|},
+       {~S|String.slice("ampule", 2..-1//1)|, ~S|"pule"|}
+     ],
+     "1 for every 2 bytes, twice that when a place is counted from the end, and 2 more for every byte when the range has a step"},
+    {:native, "slice(text, start, length)",
+     "That many characters of a text from a place on, counted from 0. A negative place counts from the end.",
+     [
+       {~S|String.slice("ampule", 0, 3)|, ~S|"amp"|},
+       {~S|String.slice("ampule", -2, 5)|, ~S|"le"|}
+     ], "1 for every 2 bytes, and twice that when the place is counted from the end"},
+    {:native, "at(text, index)",
+     "The character at a place of a text, counted from 0, or `nil` when the text is shorter. A negative place counts from the end.",
+     [{~S|String.at("ampule", 2)|, ~S|"p"|}, {~S|String.at("ampule", 9)|, "nil"}],
+     "1 for every 2 bytes, and twice that when the place is counted from the end"},
+    {:native, "first(text)", "The first character of a text, or `nil` for an empty one.",
+     [{~S|String.first("ampule")|, ~S|"a"|}], "1, and 1 for every 2 bytes of that character"},
+    {:native, "last(text)", "The last character of a text, or `nil` for an empty one.",
+     [{~S|String.last("ampule")|, ~S|"e"|}], "1 for every 2 bytes"},
+    {:native, "pad_leading(text, count, padding \\\\ \" \")",
+     "The text with a padding in front of it, so that it has that many characters. A text that is long enough stays as it is. The padding has 256 bytes at most.",
+     [
+       {~S|String.pad_leading("7", 3, "0")|, ~S|"007"|},
+       {~S|String.pad_leading("ampule", 3)|, ~S|"ampule"|}
+     ], "1 for every 2 bytes, and 1 for every 4 characters of the result"},
+    {:native, "pad_trailing(text, count, padding \\\\ \" \")",
+     "The text with a padding after it, so that it has that many characters.",
+     [{~S|String.pad_trailing("a", 3, ".")|, ~S|"a.."|}],
+     "1 for every 2 bytes, and 1 for every 4 characters of the result"},
+    {:native, "duplicate(text, count)", "The text that many times in a row.",
+     [{~S|String.duplicate("ab", 3)|, ~S|"ababab"|}], "1 for every 16 bytes of the result"},
+    {:native, "reverse(text)", "The characters of a text from the last to the first.",
+     [{~S|String.reverse("ampule")|, ~S|"elupma"|}], "4 for every byte"},
+    {:native, "to_integer(text)",
+     "The whole number that a text writes in digits. A text that is not one is an error: `Integer.parse/1` is for a text that may not be a number.",
+     [
+       {~S|String.to_integer("-42")|, "-42"},
+       {~S|String.to_integer("4 apples")|, :error,
+        ~S|String.to_integer needs a whole number in digits, but this is "4 apples"|}
+     ], "1 for every 4 digits, and more for a number of thousands of digits"},
+    {:native, "to_float(text)",
+     "The float that a text writes, with digits on both sides of its point. A text that is not one is an error: `Float.parse/1` is for a text that may not be a number.",
+     [{~S|String.to_float("2.5")|, "2.5"}, {~S|String.to_float("1.0e3")|, "1000.0"}],
+     "1 for every 8 bytes"}
+  ]
+
+  @moduledoc Docs.page(
+               "String",
+               """
+               The functions of the library that work on text.
+
+               A text is counted in characters as a reader sees them, so a letter with its
+               accents is one character, however many bytes it takes. `byte_size/1` of the
+               language gives the bytes. A character has less than 4,096 bytes: a text with
+               a longer one, a letter under two thousand accents, is refused by the functions
+               that go through a text character by character.
+
+               What is left out: everything that takes a regular expression, which comes with
+               the regular expressions of the language, and `String.to_atom/1`, because a
+               script cannot make an atom out of text.
+               """,
+               @table
+             )
+
+  # What String.split/1 splits at: the whitespace of Unicode that is not there
+  # to keep two words together. A test goes through every character that there
+  # is and compares.
+  @whitespace [" ", "\t", "\n", "\v", "\f", "\r", <<0x85::utf8>>, <<0x1680::utf8>>] ++
+                for(point <- 0x2000..0x200A, point != 0x2007, do: <<point::utf8>>) ++
+                [<<0x2028::utf8>>, <<0x2029::utf8>>, <<0x205F::utf8>>, <<0x3000::utf8>>]
+
+  @doc false
+  @spec __library__() :: %{functions: [Docs.entry()], script: String.t()}
+  def __library__, do: %{functions: Docs.entries(@table), script: ""}
+
+  @doc false
+  @spec call(atom, [term], Ampule.Limits.t()) :: Tools.result()
+  def call(:length, [text], limits) when is_binary(text) do
+    cost = half(text)
+
+    with {:ok, _place} <- walk(text, cost, "String.length", limits),
+         do: {:ok, String.length(text), cost}
+  end
+
+  def call(function, [text], limits) when function in [:upcase, :downcase] and is_binary(text) do
+    cost = half(text)
+
+    with :ok <- Tools.work(name(function), cost, limits),
+         do: Tools.text(cased(text, function, function), cost, limits)
+  end
+
+  def call(:capitalize, [text], limits) when is_binary(text) do
+    cost = half(text)
+
+    with :ok <- Tools.work("String.capitalize", cost, limits),
+         {:ok, _size} <- Tools.first(text, "String.capitalize"),
+         do: Tools.text(cased(text, :capitalize, :downcase), cost, limits)
+  end
+
+  def call(function, [text], limits)
+      when function in [:trim, :trim_leading, :trim_trailing] and is_binary(text),
+      do:
+        Tools.priced(name(function), half(text), limits, fn -> apply(String, function, [text]) end)
+
+  def call(:split, [text], limits) when is_binary(text),
+    do: split(text, @whitespace, true, :infinity, 0, limits)
+
+  def call(:split, [text, pattern], limits) when is_binary(text),
+    do: call(:split, [text, pattern, []], limits)
+
+  def call(:split, [text, pattern, options], limits) when is_binary(text) and is_list(options) do
+    with {:ok, extra} <- pattern("String.split", pattern, limits),
+         {:ok, trim, parts} <- split_options(options) do
+      split(text, pattern, trim, parts, extra, limits)
+    end
+  end
+
+  def call(:replace, [text, pattern, replacement], limits)
+      when is_binary(text) and is_binary(replacement) do
+    with {:ok, extra} <- pattern("String.replace", pattern, limits),
+         cost = split_cost(text, pattern, extra),
+         :ok <- Tools.work("String.replace", cost, limits),
+         :ok <- characters(text, pattern, "String.replace") do
+      replace(text, pattern, replacement, cost, limits)
+    end
+  end
+
+  def call(:contains?, [text, pattern], limits) when is_binary(text) do
+    with {:ok, extra} <- texts("String.contains?", pattern, limits) do
+      cost = bsr(byte_size(text), 3) + extra
+      Tools.priced("String.contains?", cost, limits, fn -> String.contains?(text, pattern) end)
+    end
+  end
+
+  def call(:starts_with?, [text, prefix], limits) when is_binary(text) do
+    with {:ok, extra} <- texts("String.starts_with?", prefix, limits),
+         do: {:ok, String.starts_with?(text, prefix), extra}
+  end
+
+  def call(:ends_with?, [text, suffix], limits) when is_binary(text) do
+    with {:ok, extra} <- texts("String.ends_with?", suffix, limits),
+         do: {:ok, String.ends_with?(text, suffix), extra}
+  end
+
+  def call(:slice, [text, %Range{first: first, last: last, step: step}], limits)
+      when is_binary(text) and is_integer(first) and is_integer(last) and is_integer(step) and
+             step > 0 do
+    # Taking every second character looks at them one by one, which is slower.
+    more = if step == 1, do: 0, else: 2 * byte_size(text)
+
+    with {:ok, count, cost} <- walks(text, first < 0 or last < 0, more, "String.slice", limits) do
+      {:ok, part(text, from_start(first, count), place(last, count), step), cost}
+    end
+  end
+
+  def call(:slice, [text, %Range{} = range], _limits) when is_binary(text),
+    do: {:error, :bad_argument, ["String.slice", "a range that counts up", range]}
+
+  def call(:slice, [text, start, length], limits)
+      when is_binary(text) and is_integer(start) and is_integer(length) and length >= 0 do
+    with {:ok, count, cost} <- walks(text, start < 0, 0, "String.slice", limits) do
+      {:ok, String.slice(text, from_start(start, count), length), cost}
+    end
+  end
+
+  def call(:at, [text, index], limits) when is_binary(text) and is_integer(index) do
+    with {:ok, count, cost} <- walks(text, index < 0, 0, "String.at", limits) do
+      place = place(index, count)
+      {:ok, if(place >= 0, do: String.at(text, place)), cost}
+    end
+  end
+
+  def call(:first, [text], _limits) when is_binary(text) do
+    with {:ok, size} <- Tools.first(text, "String.first"),
+         do: {:ok, if(size > 0, do: binary_part(text, 0, size)), 1 + bsr(size, 1)}
+  end
+
+  # Elixir looks for the last character from the start of a text. Here it starts
+  # at a place near the end, which is found on the way through the text.
+  def call(:last, [text], limits) when is_binary(text) do
+    cost = half(text)
+
+    with {:ok, place} <- walk(text, cost, "String.last", limits),
+         do: {:ok, String.last(binary_part(text, place, byte_size(text) - place)), cost}
+  end
+
+  def call(function, [text, count], limits) when function in [:pad_leading, :pad_trailing],
+    do: call(function, [text, count, " "], limits)
+
+  def call(function, [text, count, padding], limits)
+      when function in [:pad_leading, :pad_trailing] and is_binary(text) and is_integer(count) and
+             count >= 0 and is_binary(padding) do
+    if padding == "" or byte_size(padding) > 256 do
+      needs = "a padding of 1 to 256 bytes as its third argument"
+      {:error, :bad_argument, [name(function), needs, padding]}
+    else
+      pad(function, text, count, padding, limits)
+    end
+  end
+
+  def call(:duplicate, [text, count], limits)
+      when is_binary(text) and is_integer(count) and count >= 0 do
+    size = byte_size(text) * count
+
+    with :ok <- Tools.fits(size, limits),
+         do: {:ok, String.duplicate(text, count), bsr(size, 4)}
+  end
+
+  def call(:reverse, [text], limits) when is_binary(text) do
+    cost = 4 * byte_size(text)
+
+    with {:ok, _place} <- walk(text, cost, "String.reverse", limits),
+         do: {:ok, String.reverse(text), cost}
+  end
+
+  def call(:to_integer, [text], limits) when is_binary(text) do
+    case Library.Integer.parse(text, limits) do
+      {:ok, number, "", cost} -> {:ok, number, cost}
+      {:error, _reason, _values, _cost} = error -> error
+      _other -> {:error, :bad_argument, ["String.to_integer", "a whole number in digits", text]}
+    end
+  end
+
+  def call(:to_float, [text], limits) when is_binary(text) do
+    cost = bsr(byte_size(text), 3)
+
+    with :ok <- Tools.work("String.to_float", cost, limits) do
+      {:ok, String.to_float(text), cost}
+    end
+  rescue
+    ArgumentError ->
+      needs = "a float in digits, with a point"
+      {:error, :bad_argument, ["String.to_float", needs, text]}
+  end
+
+  def call(function, arguments, _limits), do: Library.refuse("String", function, arguments)
+
+  defp name(function), do: "String." <> Atom.to_string(function)
+
+  defp half(text), do: bsr(byte_size(text), 1)
+
+  # ------------------------------------------------------------ characters
+
+  # Before Elixir goes through the characters of a text: the work fits into one
+  # step, and no character is too long. Gives a place near the end of the text
+  # at which a character starts.
+  defp walk(text, cost, name, limits) do
+    with :ok <- Tools.work(name, cost, limits), do: Tools.characters(text, name)
+  end
+
+  # What going through a text once costs, and twice when a place is counted
+  # from its end: then the characters are counted first, and that number is
+  # given.
+  # A place that is counted from the end of a text of so many characters, as
+  # one that is counted from its start. Before the start it is below 0.
+  defp place(place, count) when place < 0, do: place + count
+  defp place(place, _count), do: place
+
+  # The same for the place where a part starts: a part starts at the start of
+  # the text at the earliest.
+  defp from_start(place, count), do: max(place(place, count), 0)
+
+  # The characters from one place to another, both counted from the start, and
+  # of those every one that the step of the range names.
+  defp part(_text, first, last, _step) when last < first, do: ""
+  defp part(text, first, last, 1), do: String.slice(text, first, last - first + 1)
+
+  defp part(text, first, last, step),
+    do: every(String.slice(text, first, last - first + 1), step, 0, "")
+
+  defp walks(text, from_end?, more, name, limits) do
+    cost = if from_end?, do: 2 * half(text) + more, else: half(text) + more
+
+    with {:ok, _place} <- walk(text, cost, name, limits),
+         do: {:ok, if(from_end?, do: String.length(text), else: 0), cost}
+  end
+
+  # Elixir changes the case of a text with some 70 bytes of memory for each of
+  # its bytes, so a long text goes to it in pieces. Each letter is changed by
+  # itself, whatever stands next to it, so a piece can end between any two. The
+  # first piece has all of the first character, which is the one that
+  # String.capitalize/1 looks at.
+  defp cased(text, first, others), do: cased(text, 0, first, others, [])
+
+  defp cased(text, from, function, others, done) do
+    stop = Tools.piece(text, from)
+    piece = apply(String, function, [binary_part(text, from, stop - from)])
+
+    if stop == byte_size(text),
+      do: IO.iodata_to_binary(:lists.reverse([piece | done])),
+      else: cased(text, stop, others, others, [piece | done])
+  end
+
+  # Every nth character of a text. What is taken grows as a text and not as a
+  # list of characters, which would take some 50 bytes for each of them.
+  defp every(text, step, left, taken) do
+    case String.next_grapheme_size(text) do
+      nil ->
+        taken
+
+      {size, rest} when left == 0 ->
+        every(rest, step, step - 1, <<taken::binary, binary_part(text, 0, size)::binary>>)
+
+      {_size, rest} ->
+        every(rest, step, left - 1, taken)
+    end
+  end
+
+  # ------------------------------------------------------------ patterns
+
+  # What a text is split at: a text, or a list of texts of which none is empty.
+  # Gives what getting the pattern ready costs.
+  defp pattern(_name, pattern, _limits) when is_binary(pattern),
+    do: {:ok, bsr(byte_size(pattern), 3)}
+
+  # No texts to split at: the text stays in one piece.
+  defp pattern(_name, [], _limits), do: {:ok, 0}
+
+  defp pattern(name, [_first | _rest] = patterns, limits) do
+    case bytes(patterns, 0, Tools.most(limits)) do
+      {:ok, bytes, count, true} -> {:ok, bsr(bytes, 3) + count}
+      _other -> not_a_pattern(name, patterns)
+    end
+  end
+
+  defp pattern(name, other, _limits), do: not_a_pattern(name, other)
+
+  defp not_a_pattern(name, pattern) do
+    needs = "a text, or a list of texts that are not empty, as its second argument"
+    {:error, :bad_argument, [name, needs, pattern]}
+  end
+
+  # What a text is looked for: a text or a list of texts.
+  defp texts(_name, text, _limits) when is_binary(text), do: {:ok, bsr(byte_size(text), 3)}
+
+  defp texts(name, list, limits) when is_list(list) do
+    case bytes(list, 0, Tools.most(limits)) do
+      {:ok, bytes, count, _none_empty?} ->
+        {:ok, bsr(bytes, 3) + count}
+
+      :error ->
+        {:error, :bad_argument, [name, "a text or a list of texts as its second argument", list]}
+    end
+  end
+
+  defp texts(name, other, _limits),
+    do: {:error, :bad_argument, [name, "a text or a list of texts as its second argument", other]}
+
+  # The bytes of the texts of a list and their number, and whether none of them
+  # is empty. A list that has something else in it, or that is very long, is
+  # not a list of patterns.
+  defp bytes(list, count, most), do: bytes(list, 0, count, true, most)
+
+  defp bytes([], bytes, count, full?, _most), do: {:ok, bytes, count, full?}
+
+  defp bytes([text | rest], bytes, count, full?, most) when is_binary(text) and count < most,
+    do: bytes(rest, bytes + byte_size(text), count + 1, full? and text != "", most)
+
+  defp bytes(_other, _bytes, _count, _full?, _most), do: :error
+
+  # ------------------------------------------------------------ splitting
+
+  # trim: and parts:, the first of each when one is written twice.
+  defp split_options(options) do
+    with {:ok, count} when count <= 8 <- Walk.count(options, 8),
+         {:ok, trim, parts} <- options(:lists.reverse(options), false, :infinity) do
+      {:ok, trim, parts}
+    else
+      _other ->
+        needs = "the options trim: true and parts: 2 as its third argument"
+        {:error, :bad_argument, ["String.split", needs, options]}
+    end
+  end
+
+  defp options([], trim, parts), do: {:ok, trim, parts}
+
+  defp options([{key, value} | rest], trim, parts) do
+    case {Tools.name(key), value} do
+      {"trim", value} when is_boolean(value) ->
+        options(rest, value, parts)
+
+      {"parts", value} when is_integer(value) and value > 0 ->
+        options(rest, trim, value)
+
+      {"parts", value} ->
+        if Tools.name(value) == "infinity", do: options(rest, trim, :infinity), else: :error
+
+      _other ->
+        :error
+    end
+  end
+
+  defp options(_other, _trim, _parts), do: :error
+
+  # A list that one call makes has a number of elements at most, so the text is
+  # split into one piece more than that at most: more pieces than that say that
+  # there would be too many.
+  defp split(text, pattern, trim, parts, extra, limits) do
+    most = Tools.most(limits)
+    cost = split_cost(text, pattern, extra)
+    wanted = if parts == :infinity or parts > most, do: most + 1, else: parts
+
+    with :ok <- Tools.work("String.split", cost, limits),
+         :ok <- characters(text, pattern, "String.split") do
+      pieces = String.split(text, pattern, trim: trim, parts: wanted)
+      count = length(pieces)
+
+      if count > most,
+        do: {:error, :list_too_large, [most, "String.split"], cost},
+        else: {:ok, pieces, cost + count}
+    end
+  end
+
+  # Replacing is splitting at the pattern and joining with the replacement. That
+  # way the size of the result is known before it is made, and what is made on
+  # the way there has a limit.
+  defp replace(text, pattern, replacement, cost, limits) do
+    most = Tools.most(limits)
+    pieces = String.split(text, pattern, parts: most + 2)
+    places = length(pieces) - 1
+    size = byte_size(text) - found(pieces, byte_size(text)) + places * byte_size(replacement)
+    cost = cost + 4 * places + bsr(max(size, 0), 4)
+
+    cond do
+      places > most ->
+        {:error, :list_too_large, [most, "String.replace"], cost}
+
+      size > limits.value_bytes ->
+        {:error, :value_too_large, [size, limits.value_bytes], cost}
+
+      true ->
+        {:ok, pieces |> Enum.intersperse(replacement) |> IO.iodata_to_binary(), cost}
+    end
+  end
+
+  # Splitting into characters looks for the end of each of them, which costs
+  # more than looking for a pattern.
+  defp split_cost(text, "", _extra), do: byte_size(text)
+  defp split_cost(text, _pattern, extra), do: half(text) + extra
+
+  # Only an empty pattern makes Elixir look for the characters of a text.
+  defp characters(text, "", name),
+    do: with({:ok, _place} <- Tools.characters(text, name), do: :ok)
+
+  defp characters(_text, _pattern, _name), do: :ok
+
+  # The bytes of the text that the pattern took: what the pieces do not have.
+  defp found([], left), do: left
+  defp found([piece | rest], left), do: found(rest, left - byte_size(piece))
+
+  # ------------------------------------------------------------ padding
+
+  defp pad(function, text, count, padding, limits) do
+    cost = half(text) + bsr(count, 2)
+
+    with {:ok, _place} <- walk(text, cost, name(function), limits),
+         missing = max(count - String.length(text), 0),
+         rounds = div(missing + String.length(padding) - 1, String.length(padding)),
+         :ok <- Tools.fits(byte_size(text) + rounds * byte_size(padding), limits) do
+      # The padding is made by itself, so that the text is gone through once.
+      filler = String.pad_leading("", missing, padding)
+      {:ok, if(function == :pad_leading, do: filler <> text, else: text <> filler), cost}
+    end
+  end
+end

@@ -34,7 +34,7 @@ defmodule Ampule.CompileErrorsTest do
      "undefined function ring/2", "did you mean ring/1?", {3, 1}},
     {"x = fn -> 1 end\nx(1)", "undefined function x/1",
      "x is a variable here, and a function value is called with x.()", {2, 1}},
-    {"foo()", "undefined function foo/0", nil, {1, 1}},
+    {"zap()", "undefined function zap/0", nil, {1, 1}},
     {"self()", "undefined function self/0", nil, {1, 1}},
     {"div(1)", "undefined function div/1", "did you mean div/2?", {1, 1}},
     {"_ + 1", "_ stands for anything in a pattern, and has no value to read", nil, {1, 1}},
@@ -192,7 +192,6 @@ end|, ~S|a text in a pattern cannot have #{} in it|, nil, {2, 3}},
           "@x",
           "def f(x \\\\ 1), do: x",
           "first..last//step = 1..3",
-          "&String.upcase/1",
           "import Foo"
         ] do
       test "#{inspect(source)} is refused" do
@@ -275,6 +274,18 @@ end|, ~S|a text in a pattern cannot have #{} in it|, nil, {2, 3}},
       assert {diagnostic.line, diagnostic.column} == {2, 8}
       assert diagnostic.excerpt == "y = \"ab\u{FFFD}\""
       assert String.valid?(Diagnostic.format(diagnostic))
+    end
+
+    test "has its column counted as Elixir's parser counts, in code points" do
+      # An e with an accent is one character and two code points.
+      diagnostic = diagnostic!("y = \"e\u{301}" <> <<0xFF>> <> "\"\n")
+      assert {diagnostic.line, diagnostic.column} == {1, 8}
+
+      # A line that is one character of a megabyte is not gone through for it.
+      long = "x = \"e" <> String.duplicate("\u{301}", 100_000) <> <<0xFF>>
+      diagnostic = diagnostic!(long)
+      assert {diagnostic.line, diagnostic.column} == {1, 100_007}
+      assert byte_size(diagnostic.excerpt) <= 1_600
     end
 
     test "is refused on the first line too" do
