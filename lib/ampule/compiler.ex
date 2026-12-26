@@ -31,6 +31,9 @@ defmodule Ampule.Compiler do
   #     {:command, name, arguments}        a call of a command of the dialect. When
   #                                        the program is linked, the name becomes
   #                                        what the machine needs to make the call
+  #     {:effect, name, arguments}         a call of an effect of the dialect. When
+  #                                        the program is linked, the name becomes
+  #                                        what a run needs to make the request
   #     {:context, name}                   @name
   #     {:apply, node, arguments, tail?}   f.(x)
   #     {:fn, function, arity, kept}       makes a function value that keeps the
@@ -90,10 +93,11 @@ defmodule Ampule.Compiler do
             function_count: 0,
             features: [],
             limits: nil,
-            # of the dialect: its commands by name and number of arguments, the
-            # names of its context, and its vocabulary by name when a script
-            # cannot make up atoms
+            # of the dialect: its commands and its effects by name and number of
+            # arguments, the names of its context, and its vocabulary by name
+            # when a script cannot make up atoms
             commands: %{},
+            effects: %{},
             context: %{},
             vocabulary: nil,
             # of the function that is being compiled
@@ -163,6 +167,7 @@ defmodule Ampule.Compiler do
       features: dialect.features,
       limits: limits,
       commands: Dialect.calls(dialect),
+      effects: Dialect.asks(dialect),
       context: Map.new(dialect.context, fn {name, _type} -> {Atom.to_string(name), true} end),
       vocabulary: if(dialect.atoms == :declared, do: Dialect.names(dialect))
     }
@@ -184,17 +189,23 @@ defmodule Ampule.Compiler do
   @doc ~S"""
   Makes the code ready to run in one dialect.
 
-  Every atom gets its form, from the names of the vocabulary, and every call of a
-  command gets what the machine needs to make it. The vocabulary comes along
-  with the code, for the values that commands give back.
+  Every atom gets its form, from the names of the vocabulary, every call of a
+  command gets what the machine needs to make it, and every call of an effect
+  what a run needs to make the request. The vocabulary comes along with the
+  code, for the values that the host hands to the script.
   """
-  @spec link(tuple, %{String.t() => atom}, %{{String.t(), non_neg_integer} => Dialect.command()}) ::
-          tuple
-  def link({nodes, functions, main}, names, commands) when is_map(names) and is_map(commands) do
+  @spec link(
+          tuple,
+          %{String.t() => atom},
+          %{{String.t(), non_neg_integer} => Dialect.command()},
+          %{{String.t(), non_neg_integer} => tuple}
+        ) :: tuple
+  def link({nodes, functions, main}, names, commands, effects)
+      when is_map(names) and is_map(commands) and is_map(effects) do
     nodes =
       nodes
       |> Tuple.to_list()
-      |> Enum.map(&(&1 |> link_command(commands) |> link_node(names)))
+      |> Enum.map(&(&1 |> link_call(commands, effects) |> link_node(names)))
       |> List.to_tuple()
 
     functions =
@@ -206,12 +217,15 @@ defmodule Ampule.Compiler do
     {nodes, functions, main, names}
   end
 
-  defp link_command({:command, name, arguments}, commands) do
+  defp link_call({:command, name, arguments}, commands, _effects) do
     command = Map.fetch!(commands, {name, length(arguments)})
     {:command, Command.spec(command), arguments}
   end
 
-  defp link_command(node, _commands), do: node
+  defp link_call({:effect, name, arguments}, _commands, effects),
+    do: {:effect, Map.fetch!(effects, {name, length(arguments)}), arguments}
+
+  defp link_call(node, _commands, _effects), do: node
 
   defp link_node({:atom, name}, names), do: {:lit, atom(name, names)}
   defp link_node({:field, node, name}, names), do: {:field, node, atom(name, names)}
@@ -267,6 +281,81 @@ defmodule Ampule.Compiler do
       _script_atom -> %Symbol{name: name}
     end
   end
+
+  @doc ~S"""
+  The code as it was before it was linked: every atom as its name, and every
+  command and effect as its name. This is the form in which a program is stored.
+  """
+  @spec unlink(tuple) :: tuple
+  def unlink({nodes, functions, main, _names}) do
+    nodes = nodes |> Tuple.to_list() |> Enum.map(&unlink_node/1) |> List.to_tuple()
+
+    functions =
+      functions
+      |> Tuple.to_list()
+      |> Enum.map(fn {arity, clauses} -> {arity, Enum.map(clauses, &unlink_clause/1)} end)
+      |> List.to_tuple()
+
+    {nodes, functions, main}
+  end
+
+  # nil, true and false are written out in the code as they are, so every other
+  # atom in it was a name.
+  defguardp is_named(atom) when is_atom(atom) and atom not in [nil, true, false]
+
+  defp unlink_node({:lit, atom}) when is_named(atom), do: {:atom, Atom.to_string(atom)}
+  defp unlink_node({:lit, %Symbol{name: name}}), do: {:atom, name}
+  defp unlink_node({:field, node, key}), do: {:field, node, name(key)}
+  defp unlink_node({:match, pattern, node}), do: {:match, unlink_pattern(pattern), node}
+
+  defp unlink_node({:case, subject, clauses}),
+    do: {:case, subject, Enum.map(clauses, &unlink_clause/1)}
+
+  defp unlink_node({:command, {_module, function, _params, _result, _cost, _label}, arguments}),
+    do: {:command, Atom.to_string(function), arguments}
+
+  defp unlink_node({:effect, {name, _params, _defaults, _type, _savepoint, _label}, arguments}),
+    do: {:effect, Atom.to_string(name), arguments}
+
+  defp unlink_node(node), do: node
+
+  defp unlink_clause({patterns, guard, body}) when is_list(patterns),
+    do: {Enum.map(patterns, &unlink_pattern/1), guard, body}
+
+  defp unlink_clause({pattern, guard, body}), do: {unlink_pattern(pattern), guard, body}
+
+  defp unlink_pattern({:plit, atom}) when is_named(atom), do: {:patom, Atom.to_string(atom)}
+  defp unlink_pattern({:psym, name}), do: {:patom, name}
+
+  defp unlink_pattern({:ptuple, size, patterns}),
+    do: {:ptuple, size, Enum.map(patterns, &unlink_pattern/1)}
+
+  defp unlink_pattern({:plist, patterns, tail}),
+    do: {:plist, Enum.map(patterns, &unlink_pattern/1), if(tail, do: unlink_pattern(tail))}
+
+  defp unlink_pattern({:pmap, pairs}) do
+    {:pmap,
+     Enum.map(pairs, fn
+       {atom, pattern} when is_named(atom) ->
+         {{:atom, Atom.to_string(atom)}, unlink_pattern(pattern)}
+
+       {%Symbol{name: name}, pattern} ->
+         {{:atom, name}, unlink_pattern(pattern)}
+
+       {key, pattern} ->
+         {key, unlink_pattern(pattern)}
+     end)}
+  end
+
+  defp unlink_pattern({:pprefix, text, pattern}), do: {:pprefix, text, unlink_pattern(pattern)}
+
+  defp unlink_pattern({:pboth, one, other}),
+    do: {:pboth, unlink_pattern(one), unlink_pattern(other)}
+
+  defp unlink_pattern(pattern), do: pattern
+
+  defp name(%Symbol{name: name}), do: name
+  defp name(atom) when is_atom(atom), do: Atom.to_string(atom)
 
   @spec fail(Syntax.position() | nil, String.t()) :: no_return
   defp fail(at, message), do: fail(at, message, nil)
@@ -327,6 +416,13 @@ defmodule Ampule.Compiler do
         fail(
           at,
           "#{cut(name)}/#{length(parameters)} is a command of this dialect, " <>
+            "and a function of a script cannot have its name"
+        )
+
+      is_map_key(st.effects, key) ->
+        fail(
+          at,
+          "#{cut(name)}/#{length(parameters)} is an effect of this dialect, " <>
             "and a function of a script cannot have its name"
         )
 
@@ -465,6 +561,11 @@ defmodule Ampule.Compiler do
 
   defp expr({:literal, at, value}, _tail?, _statement?, st),
     do: emit({:lit, literal(value, at, st)}, at, st)
+
+  # nil, true and false are the same values however they are written, as in
+  # Elixir, where :nil is nil.
+  defp expr({:atom, at, name}, _tail?, _statement?, st) when name in ["nil", "true", "false"],
+    do: emit({:lit, String.to_existing_atom(name)}, at, st)
 
   defp expr({:atom, at, name}, _tail?, _statement?, st),
     do: emit({:atom, declared(name, at, st)}, at, st)
@@ -703,6 +804,10 @@ defmodule Ampule.Compiler do
         {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
         emit({:command, name, ids}, at, st)
 
+      is_map_key(st.effects, {name, arity}) ->
+        {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
+        emit({:effect, name, ids}, at, st)
+
       true ->
         fail(at, "undefined function #{cut(name)}/#{arity}", call_hint(name, arity, st))
     end
@@ -791,17 +896,16 @@ defmodule Ampule.Compiler do
 
   defp call_hint(name, arity, st) do
     known =
-      Map.keys(st.table) ++ Map.keys(@operator_calls) ++ Enum.sort(Map.keys(st.commands))
+      Map.keys(st.table) ++
+        Map.keys(@operator_calls) ++
+        Enum.sort(Map.keys(st.commands)) ++ Enum.sort(Map.keys(st.effects))
 
     cond do
       lookup(name, st) != nil ->
         "#{cut(name)} is a variable here, and a function value is called with #{cut(name)}.()"
 
-      other =
-          Enum.find(known, fn {known_name, known_arity} ->
-            known_name == name and known_arity != arity
-          end) ->
-        "did you mean #{cut(name)}/#{elem(other, 1)}?"
+      nearest = nearest_arity(known, name, arity) ->
+        "did you mean #{cut(name)}/#{nearest}?"
 
       best = Suggest.closest(name, for({known_name, ^arity} <- known, do: known_name)) ->
         "did you mean #{best}/#{arity}?"
@@ -812,6 +916,15 @@ defmodule Ampule.Compiler do
 
       true ->
         nil
+    end
+  end
+
+  # The number of arguments that this name can be called with and that is
+  # closest to the number of the call.
+  defp nearest_arity(known, name, arity) do
+    case for({^name, other} <- known, other != arity, do: other) do
+      [] -> nil
+      others -> Enum.min_by(others, &{abs(&1 - arity), &1})
     end
   end
 
@@ -913,6 +1026,10 @@ defmodule Ampule.Compiler do
   end
 
   defp pat({:literal, at, value}, _reuse?, st), do: {{:plit, literal(value, at, st)}, st}
+
+  defp pat({:atom, _at, name}, _reuse?, st) when name in ["nil", "true", "false"],
+    do: {{:plit, String.to_existing_atom(name)}, st}
+
   defp pat({:atom, at, name}, _reuse?, st), do: {{:patom, declared(name, at, st)}, st}
 
   defp pat({:unary, at, operator, {:literal, _, number}}, _reuse?, st)
@@ -1008,6 +1125,10 @@ defmodule Ampule.Compiler do
 
   # A key in a map pattern is written out, or is a pinned variable.
   defp pattern_key({:literal, at, value}, st), do: {literal(value, at, st), st}
+
+  defp pattern_key({:atom, _at, name}, st) when name in ["nil", "true", "false"],
+    do: {String.to_existing_atom(name), st}
+
   defp pattern_key({:atom, at, name}, st), do: {{:atom, declared(name, at, st)}, st}
 
   defp pattern_key({:unary, at, operator, {:literal, _, number}}, st)

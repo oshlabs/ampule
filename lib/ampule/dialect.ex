@@ -32,16 +32,24 @@ defmodule Ampule.Dialect do
   | Declaration | Says |
   |---|---|
   | `defcommand/3` | a function of the host that scripts can call |
+  | `defeffect/2` | something the host does for a script while the script waits |
   | `context/1` | the values a script can read with `@name` |
   | `vocabulary/1` | atoms of the host that appear in none of the above |
 
-  Effects, events, entries and structs are not built yet.
+  Events, entries and structs are not built yet.
+
+  A command and an effect look alike in a script: both are called like a function.
+  They differ in who does the work. A command is a function that runs inside the
+  interpreter and gives its result at once. An effect has no code in the dialect: the
+  run stops, the host is handed a request, and the run goes on when the host answers
+  it, be that a millisecond or a month later.
 
   ## Types
 
-  The parameters and the result of a command and the values of the context have types.
-  Ampule checks every value against its type on the way into the host and on the way
-  out of it, so the code of a command is handed what its signature says.
+  The parameters and the result of a command, the parameters and the answer of an
+  effect and the values of the context have types. Ampule checks every value against
+  its type on the way into the host and on the way out of it, so the code of the host
+  is handed what a signature says.
 
   | Type | Accepts |
   |---|---|
@@ -79,8 +87,8 @@ defmodule Ampule.Dialect do
   has `nil`, `true`, `false`, `:ok` and `:error`.
 
   The vocabulary is derived, so that nothing is typed twice: it has the atoms that are
-  written in the types of the commands and the context, and those that the dialect
-  lists with `vocabulary/1`.
+  written in the types of the commands, the effects and the context, and those that
+  the dialect lists with `vocabulary/1`.
 
   ## Options
 
@@ -106,8 +114,8 @@ defmodule Ampule.Dialect do
   | `:regex` | `~r` and `=~` | off |
   | `:bits` | `<<value::size(n)>>` | off |
 
-  Values, variables, `=`, the operators, calls of commands and the context are always
-  there. Of the features in the table, `:with`, `:import`, `:raise`, `:regex` and
+  Values, variables, `=`, the operators, calls of commands and effects and the context
+  are always there. Of the features in the table, `:with`, `:import`, `:raise`, `:regex` and
   `:bits` have nothing behind them yet.
 
   A dialect without `:fn` and `:def` has no way to repeat anything, so every script
@@ -120,14 +128,16 @@ defmodule Ampule.Dialect do
 
   - Each command is an ordinary function of the module, with its `@doc` and a `@spec`
     made from its signature, so it can be called and tested from Elixir.
+  - An effect leaves no function behind: the host answers it where it runs the script.
   - `reference/1` gives a reference of the dialect for script authors. The same text is
     added to the documentation of the module.
   - `locals_without_parens/1` gives the names for the formatter.
 
-  ## What stays the part of a command
+  ## What stays the part of the host
 
-  Ampule checks what a command is handed and what it gives back. It cannot see what the
-  code of a command does with a value, so these points stay with whoever writes one:
+  Ampule checks what the code of the host is handed and what it gives back. It cannot
+  see what that code does with a value, so these points stay with whoever writes a
+  dialect and the host around it:
 
   - **Every argument was chosen by the author of the script.** Putting one into an SQL
     statement, a shell command, a file path or a URL needs the same care as any input
@@ -141,6 +151,11 @@ defmodule Ampule.Dialect do
     a cache or a table with a key that came from a script.
   - **A command that raises ends the run.** A failure that a script should be able to
     handle is a result, such as `{:error, reason}`.
+  - **An effect can be asked for twice.** A run that starts again from a stored state
+    repeats the requests it made after that state was stored. The host uses the number
+    of the request to notice, or performs effects that do no harm when repeated. An
+    effect that must not happen twice is declared with `savepoint: true`.
+  - **An effect that costs money or reaches people has a quota.**
 
   ## The description
 
@@ -161,6 +176,7 @@ defmodule Ampule.Dialect do
   """
 
   alias Ampule.Compiler
+  alias Ampule.Door
   alias Ampule.Limits
   alias Ampule.Type
 
@@ -188,7 +204,8 @@ defmodule Ampule.Dialect do
             limits: %Limits{},
             vocabulary: [],
             context: [],
-            commands: []
+            commands: [],
+            effects: []
 
   @typedoc "A part of the base language that a dialect can switch on or off."
   @type feature :: :if | :case | :with | :pipe | :fn | :def | :import | :raise | :regex | :bits
@@ -215,6 +232,21 @@ defmodule Ampule.Dialect do
         }
 
   @typedoc ~S"""
+  An effect: its name, its parameters with their types, the values of the parameters
+  that have a default, the type of the answer, how often one run can ask for it
+  (`nil` for no limit), whether a run is stored when it waits there, and its `@doc`.
+  """
+  @type effect :: %{
+          name: atom,
+          params: [{atom, type}],
+          defaults: keyword,
+          result: type,
+          quota: pos_integer | nil,
+          savepoint: boolean,
+          doc: String.t() | nil
+        }
+
+  @typedoc ~S"""
   The description of a dialect.
 
   - `:module`: the module that declares it, or `nil` for a description written by hand.
@@ -226,6 +258,7 @@ defmodule Ampule.Dialect do
     of its types included.
   - `:context`: the names a script can read with `@name`, each with its type.
   - `:commands`: the functions of the host that a script can call.
+  - `:effects`: what the host does for a script while the script waits.
   """
   @type t :: %__MODULE__{
           module: module | nil,
@@ -234,7 +267,8 @@ defmodule Ampule.Dialect do
           limits: Limits.t(),
           vocabulary: [atom],
           context: [{atom, type}],
-          commands: [command]
+          commands: [command],
+          effects: [effect]
         }
 
   # ------------------------------------------------------------ the declarations
@@ -246,9 +280,18 @@ defmodule Ampule.Dialect do
   """
   defmacro __using__(options) do
     quote do
-      import Ampule.Dialect, only: [defcommand: 2, defcommand: 3, context: 1, vocabulary: 1]
+      import Ampule.Dialect,
+        only: [
+          defcommand: 2,
+          defcommand: 3,
+          defeffect: 1,
+          defeffect: 2,
+          context: 1,
+          vocabulary: 1
+        ]
 
       Module.register_attribute(__MODULE__, :ampule_commands, accumulate: true)
+      Module.register_attribute(__MODULE__, :ampule_effects, accumulate: true)
       Module.register_attribute(__MODULE__, :ampule_context, accumulate: true)
       Module.register_attribute(__MODULE__, :ampule_vocabulary, accumulate: true)
 
@@ -309,7 +352,7 @@ defmodule Ampule.Dialect do
 
   """
   defmacro defcommand(signature, options \\ [], body) do
-    {name, params, result} = signature!(signature, __CALLER__)
+    {name, params, result} = signature!(signature, :command, __CALLER__)
 
     # With do: after a comma, the options and the body arrive as one list.
     {body, options} =
@@ -326,9 +369,9 @@ defmodule Ampule.Dialect do
       fail!(__CALLER__, "#{name}/#{length(params)}: a command has a body, as in do ... end")
     end
 
-    typed = for {param, type, _variable} <- params, do: {param, type}
-    variables = for {_param, _type, variable} <- params, do: variable
-    specs = for {_param, type, _variable} <- params, do: Type.spec(type, :from_script)
+    typed = for {param, type, _variable, _default} <- params, do: {param, type}
+    variables = for {_param, _type, variable, _default} <- params, do: variable
+    specs = for {_param, type, _variable, _default} <- params, do: Type.spec(type, :from_script)
 
     quote do
       @ampule_commands {unquote(name), unquote(Macro.escape(typed)),
@@ -337,6 +380,72 @@ defmodule Ampule.Dialect do
 
       @spec unquote(name)(unquote_splicing(specs)) :: unquote(Type.spec(result, :from_host))
       def unquote(name)(unquote_splicing(variables)), unquote(body)
+    end
+  end
+
+  @doc ~S"""
+  Declares an effect: something the host does for a script while the script waits.
+
+      @doc "Sends a message to somebody."
+      defeffect notify(to :: text(max: 200), message :: text(max: 2_000)) :: :ok, quota: 50
+
+  An effect has no body. When a script calls one, its run stops, and the host is handed
+  an `Ampule.Request` with the name of the effect and the arguments. The host does
+  what the effect stands for, in whatever way it likes, and gives the answer to
+  `Ampule.resume/3`. The call in the script then has that answer as its value. So the
+  same dialect can be run by a production host, by a test with fixed answers, and by
+  a notebook in which a person clicks the answers.
+
+  What Ampule does around it:
+
+  - **Before the request is made,** every argument is measured and checked against its
+    type, as for a command.
+  - **When the host answers,** the answer is taken into the script like the result of a
+    command, and is checked against the type that the effect declares. An answer
+    that is refused ends the run.
+  - **A parameter can have a default,** written with `\\` as in Elixir. The parameters
+    with a default are the last ones, and the request always has every argument.
+
+  ## Options
+
+  - `:quota`: how often one run can ask for this effect. A run that asks once more
+    pauses with `{:quota, name}`, and `Ampule.grant/2` can raise the quota of that run.
+    Without the option, only the steps of the run limit it.
+  - `:savepoint`: `true` says that a run is to be stored when it waits here, before
+    the host does what the effect stands for. The request carries the word, and the
+    host does the storing, with `Ampule.dump/2`. `false` by default.
+
+  ## Examples
+
+      iex> defmodule MyApp.Mail do
+      ...>   use Ampule.Dialect
+      ...>
+      ...>   @doc "Sends a message to somebody."
+      ...>   defeffect notify(to :: text(max: 200), message :: text(max: 2_000) \\ "hello") :: :ok,
+      ...>     quota: 50
+      ...> end
+      iex> {:ok, program} = Ampule.compile(~S|notify("ada")|, MyApp.Mail)
+      iex> {:waiting, request, run} = Ampule.run(program)
+      iex> request
+      %Ampule.Request{id: 1, effect: :notify, args: ["ada", "hello"], savepoint: false}
+      iex> {:done, :ok, _run} = Ampule.resume(run, :ok)
+
+  """
+  defmacro defeffect(signature, options \\ []) do
+    {name, params, result} = signature!(signature, :effect, __CALLER__)
+    {quota, savepoint} = effect_options!(options, name, params, __CALLER__)
+
+    typed = for {param, type, _variable, _default} <- params, do: {param, type}
+    defaults = for {param, _type, _variable, {:default, value}} <- params, do: {param, value}
+
+    quote do
+      @ampule_effects {unquote(name), unquote(Macro.escape(typed)),
+                       unquote(Macro.escape(defaults)), unquote(Macro.escape(result)),
+                       unquote(quota), unquote(savepoint), Ampule.Dialect.__doc__(__MODULE__),
+                       unquote(__CALLER__.line)}
+
+      # An effect leaves no function behind that would take the @doc.
+      Module.delete_attribute(__MODULE__, :doc)
     end
   end
 
@@ -420,6 +529,7 @@ defmodule Ampule.Dialect do
         module,
         Module.get_attribute(module, :ampule_options),
         module |> Module.get_attribute(:ampule_commands) |> Enum.reverse(),
+        module |> Module.get_attribute(:ampule_effects) |> Enum.reverse(),
         module |> Module.get_attribute(:ampule_context) |> Enum.reverse() |> Enum.concat(),
         module |> Module.get_attribute(:ampule_vocabulary) |> Enum.reverse(),
         env
@@ -454,34 +564,52 @@ defmodule Ampule.Dialect do
     do: raise(CompileError, file: file, line: line, description: message)
 
   # name(parameter :: type, ...) :: type
-  defp signature!({:"::", _meta, [{name, _, params}, result]}, env)
+  defp signature!({:"::", _meta, [{name, _, params}, result]}, kind, env)
        when is_atom(name) and (is_list(params) or is_atom(params)) do
     params = if is_list(params), do: params, else: []
     label = "#{name}/#{length(params)}"
 
-    if Compiler.word?(Atom.to_string(name), length(params)),
-      do: fail!(env, "a command cannot have the name #{name}, which is a word of the language")
+    if Compiler.word?(Atom.to_string(name), length(params)) do
+      fail!(env, "#{a(kind)} cannot have the name #{name}, which is a word of the language")
+    end
 
-    params = Enum.map(params, &param!(&1, label, env))
-    names = for {param, _type, _variable} <- params, do: param
+    params = Enum.map(params, &param!(&1, kind, label, env))
+    names = for {param, _type, _variable, _default} <- params, do: param
 
     if names != Enum.uniq(names),
       do: fail!(env, "#{label}: two parameters have the same name")
 
-    {name, params, type!(result, "#{label}: the result", env)}
+    # A call with fewer arguments leaves out the last parameters, so those are
+    # the ones that can have a default.
+    {_required, optional} = Enum.split_while(params, &(elem(&1, 3) == :none))
+
+    if Enum.any?(optional, &(elem(&1, 3) == :none)) do
+      fail!(env, "#{label}: the parameters with a default are the last ones")
+    end
+
+    result_name = if kind == :command, do: "the result", else: "the answer"
+    {name, params, type!(result, "#{label}: #{result_name}", env)}
   end
 
-  defp signature!({name, _meta, params}, env)
+  defp signature!({name, _meta, params}, kind, env)
        when is_atom(name) and (is_list(params) or is_atom(params)) do
     arity = if is_list(params), do: length(params), else: 0
 
     fail!(
       env,
-      "#{name}/#{arity}: a command says what it gives, as in defcommand #{name}(...) :: text do"
+      case kind do
+        :command ->
+          "#{name}/#{arity}: a command says what it gives, " <>
+            "as in defcommand #{name}(...) :: text do"
+
+        :effect ->
+          "#{name}/#{arity}: an effect says what the host answers, " <>
+            "as in defeffect #{name}(...) :: :ok"
+      end
     )
   end
 
-  defp signature!(_other, env) do
+  defp signature!(_other, :command, env) do
     fail!(
       env,
       "a command is declared with its name, its parameters and its result, as in " <>
@@ -489,20 +617,48 @@ defmodule Ampule.Dialect do
     )
   end
 
-  defp param!({:"::", _meta, [{param, _, context} = variable, type]}, label, env)
+  defp signature!(_other, :effect, env) do
+    fail!(
+      env,
+      "an effect is declared with its name, its parameters and the answer of the host, " <>
+        "as in defeffect notify(to :: text, message :: text) :: :ok"
+    )
+  end
+
+  defp a(:command), do: "a command"
+  defp a(:effect), do: "an effect"
+
+  defp param!({:"::", _meta, [{param, _, context} = variable, type]}, _kind, label, env)
        when is_atom(param) and is_atom(context) do
     type = type!(type, "#{label}: #{param}", env)
 
     if Type.unranged?(type),
       do: fail!(env, "#{label}: give a range for #{param}, for example 0..10_000")
 
-    {param, type, variable}
+    {param, type, variable, :none}
   end
 
-  defp param!({:\\, _meta, _}, label, env),
+  defp param!({:\\, _meta, _}, :command, label, env),
     do: fail!(env, "#{label}: a parameter of a command has no default")
 
-  defp param!({param, _meta, context}, label, env) when is_atom(param) and is_atom(context) do
+  # name :: type \\ value. The value is one that is written out, and is checked
+  # against the type when the vocabulary of the dialect is known.
+  defp param!({:\\, _meta, [typed, default]}, :effect, label, env) do
+    {param, type, variable, :none} = param!(typed, :effect, label, env)
+
+    if not Macro.quoted_literal?(default) do
+      fail!(
+        env,
+        "#{label}: the default of #{param} is a value that is written out, as in #{param} :: text \\\\ \"\""
+      )
+    end
+
+    {value, _binding} = Code.eval_quoted(default, [], env)
+    {param, type, variable, {:default, value}}
+  end
+
+  defp param!({param, _meta, context}, _kind, label, env)
+       when is_atom(param) and is_atom(context) do
     fail!(
       env,
       "#{label}: give #{param} a type, as in #{param} :: text. " <>
@@ -510,7 +666,7 @@ defmodule Ampule.Dialect do
     )
   end
 
-  defp param!(_other, label, env),
+  defp param!(_other, _kind, label, env),
     do: fail!(env, "#{label}: a parameter is written as name :: type")
 
   defp type!(quoted, what, env) do
@@ -535,6 +691,31 @@ defmodule Ampule.Dialect do
             "with a whole number of steps, as in cost: 50"
         )
     end
+  end
+
+  defp effect_options!(options, name, params, env) do
+    label = "#{name}/#{length(params)}"
+
+    if not (Keyword.keyword?(options) and Keyword.keys(options) -- [:quota, :savepoint] == []) do
+      fail!(
+        env,
+        "#{label}: the options of an effect are quota: with a whole number above 0 " <>
+          "and savepoint: with true or false"
+      )
+    end
+
+    quota = Keyword.get(options, :quota)
+    savepoint = Keyword.get(options, :savepoint, false)
+
+    if not (is_nil(quota) or
+              (is_integer(quota) and quota > 0 and quota <= Limits.ceiling(:run_steps))) do
+      fail!(env, "#{label}: quota: takes a whole number above 0, as in quota: 50")
+    end
+
+    if not is_boolean(savepoint),
+      do: fail!(env, "#{label}: savepoint: takes true or false")
+
+    {quota, savepoint}
   end
 
   defp context!(values, env) do
@@ -575,30 +756,11 @@ defmodule Ampule.Dialect do
 
   @doc false
   # The description of a dialect module, from what its declarations left behind.
-  @spec build!(module, term, [tuple], [{atom, type}], [term], Macro.Env.t()) :: t
-  def build!(module, options, commands, context, vocabulary, %Macro.Env{} = env) do
+  @spec build!(module, term, [tuple], [tuple], [{atom, type}], [term], Macro.Env.t()) :: t
+  def build!(module, options, commands, effects, context, vocabulary, %Macro.Env{} = env) do
     options = options!(options, env)
-
-    twice!(
-      for(
-        {name, params, _result, _cost, _doc, line} <- commands,
-        do: {{name, length(params)}, line}
-      ),
-      env,
-      fn {name, arity} -> "the command #{name}/#{arity} is declared twice" end
-    )
-
-    twice!(for({name, _type} <- context, do: {name, env.line}), env, fn name ->
-      "the context has #{inspect(name)} twice"
-    end)
-
-    listed = List.flatten(vocabulary)
-
-    case Enum.find(listed, &(not is_atom(&1) or &1 == :__struct__)) do
-      nil -> :ok
-      :__struct__ -> fail!(env, "the atom :__struct__ cannot be in a vocabulary")
-      other -> fail!(env, "a vocabulary is a list of atoms, got: #{inspect(other, limit: 5)}")
-    end
+    once!(commands, effects, context, env)
+    listed = listed!(vocabulary, env)
 
     dialect = %__MODULE__{
       module: module,
@@ -609,11 +771,92 @@ defmodule Ampule.Dialect do
       commands:
         for {name, params, result, cost, doc, _line} <- commands do
           %{name: name, params: params, result: result, cost: cost, doc: doc, module: module}
+        end,
+      effects:
+        for {name, params, defaults, result, quota, savepoint, doc, _line} <- effects do
+          %{
+            name: name,
+            params: params,
+            defaults: defaults,
+            result: result,
+            quota: quota,
+            savepoint: savepoint,
+            doc: doc
+          }
         end
     }
 
     known = Enum.uniq(listed ++ type_atoms(dialect)) -- @base_vocabulary
-    %{dialect | vocabulary: Enum.sort(known)}
+    dialect = %{dialect | vocabulary: Enum.sort(known)}
+    defaults!(effects, dialect, env)
+    dialect
+  end
+
+  # Every command, effect and name of the context is declared once.
+  defp once!(commands, effects, context, env) do
+    called =
+      for {name, params, _result, _cost, _doc, line} <- commands,
+          do: {{name, length(params)}, line}
+
+    twice!(called, env, fn {name, arity} -> "the command #{name}/#{arity} is declared twice" end)
+
+    # An effect with a default can be called with fewer arguments, so it takes
+    # its name with each of those numbers.
+    asked =
+      for {name, params, defaults, _result, _quota, _savepoint, _doc, line} <- effects,
+          arity <- (length(params) - length(defaults))..length(params),
+          do: {{name, arity}, line}
+
+    twice!(asked, env, fn {name, arity} -> "the effect #{name}/#{arity} is declared twice" end)
+
+    twice!(Enum.sort_by(called ++ asked, &elem(&1, 1)), env, fn {name, arity} ->
+      "#{name}/#{arity} is declared as a command and as an effect"
+    end)
+
+    twice!(for({name, _type} <- context, do: {name, env.line}), env, fn name ->
+      "the context has #{inspect(name)} twice"
+    end)
+  end
+
+  # The atoms that the vocabulary declarations list.
+  defp listed!(vocabulary, env) do
+    listed = List.flatten(vocabulary)
+
+    case Enum.find(listed, &(not is_atom(&1) or &1 == :__struct__)) do
+      nil -> listed
+      :__struct__ -> fail!(env, "the atom :__struct__ cannot be in a vocabulary")
+      other -> fail!(env, "a vocabulary is a list of atoms, got: #{inspect(other, limit: 5)}")
+    end
+  end
+
+  # A default is a value of the host that goes into a script, like an answer.
+  defp defaults!(effects, dialect, env) do
+    names = names(dialect)
+
+    for {name, params, defaults, _result, _quota, _savepoint, _doc, line} <- effects,
+        {param, value} <- defaults do
+      case default(value, Keyword.fetch!(params, param), names, dialect.limits) do
+        :ok -> :ok
+        {:error, why} -> fail!(env.file, line, "#{name}/#{length(params)}: #{param} #{why}")
+      end
+    end
+
+    :ok
+  end
+
+  # Whether a value can be the default of a parameter of that type.
+  defp default(value, type, names, limits) do
+    case Door.admit(value, names, limits) do
+      {:ok, admitted, _parts} ->
+        if Type.check(type, admitted),
+          do: :ok,
+          else:
+            {:error,
+             "must be #{Type.words(type)}, and its default is #{inspect(value, limit: 5)}"}
+
+      {:error, refusal} ->
+        {:error, "has a default that cannot be handed to a script: #{Door.words(refusal)}"}
+    end
   end
 
   defp twice!(named, env, words) do
@@ -697,11 +940,11 @@ defmodule Ampule.Dialect do
       Enum.map_join(@features, ", ", &inspect/1)
   end
 
-  defp type_atoms(%__MODULE__{context: context, commands: commands}) do
+  defp type_atoms(%__MODULE__{context: context, commands: commands, effects: effects}) do
     Enum.flat_map(context, fn {_name, type} -> Type.atoms(type) end) ++
-      Enum.flat_map(commands, fn command ->
-        Type.atoms(command.result) ++
-          Enum.flat_map(command.params, fn {_name, type} -> Type.atoms(type) end)
+      Enum.flat_map(commands ++ effects, fn called ->
+        Type.atoms(called.result) ++
+          Enum.flat_map(called.params, fn {_name, type} -> Type.atoms(type) end)
       end)
   end
 
@@ -727,6 +970,7 @@ defmodule Ampule.Dialect do
     settings!(dialect.atoms, dialect.limits)
     vocabulary!(dialect.vocabulary)
     declarations!(dialect.context, dialect.commands)
+    effects!(dialect)
     dialect
   end
 
@@ -758,8 +1002,10 @@ defmodule Ampule.Dialect do
       raise ArgumentError, "atoms: is :any or :declared, got: #{inspect(atoms, limit: 5)}"
     end
 
-    if not is_struct(limits, Limits) do
-      raise ArgumentError, "limits: is an %Ampule.Limits{}, got: #{inspect(limits, limit: 5)}"
+    if not Limits.valid?(limits) do
+      raise ArgumentError,
+            "limits: is an %Ampule.Limits{} as Ampule.Limits.new/1 makes it, " <>
+              "got: #{inspect(limits, limit: 5)}"
     end
 
     :ok
@@ -809,6 +1055,52 @@ defmodule Ampule.Dialect do
 
   defp command?(_other), do: false
 
+  defp effects!(%__MODULE__{effects: effects} = dialect) do
+    if not (is_list(effects) and Enum.all?(effects, &effect?/1)) do
+      raise ArgumentError,
+            "effects: is a list of effects, as the declaration defeffect makes them"
+    end
+
+    names = names(dialect)
+
+    for effect <- effects, {param, value} <- effect.defaults do
+      case default(value, Keyword.fetch!(effect.params, param), names, dialect.limits) do
+        :ok ->
+          :ok
+
+        {:error, why} ->
+          raise ArgumentError, "#{effect.name}/#{length(effect.params)}: #{param} #{why}"
+      end
+    end
+
+    :ok
+  end
+
+  defp effect?(%{
+         name: name,
+         params: params,
+         defaults: defaults,
+         result: result,
+         quota: quota,
+         savepoint: savepoint
+       }) do
+    is_atom(name) and is_boolean(savepoint) and quota?(quota) and Type.valid?(result) and
+      is_list(params) and Enum.all?(params, &context?/1) and defaults?(defaults, params)
+  end
+
+  defp effect?(_other), do: false
+
+  defp quota?(nil), do: true
+
+  defp quota?(quota),
+    do: is_integer(quota) and quota > 0 and quota <= Limits.ceiling(:run_steps)
+
+  # Defaults are for the last parameters, in their order.
+  defp defaults?(defaults, params) do
+    Keyword.keyword?(defaults) and length(defaults) <= length(params) and
+      Keyword.keys(defaults) == params |> Enum.take(-length(defaults)) |> Enum.map(&elem(&1, 0))
+  end
+
   @doc false
   # The vocabulary by name: the Elixir atom for every name that has one in this
   # dialect. Those are the atoms of every vocabulary, the ones the dialect lists,
@@ -825,6 +1117,46 @@ defmodule Ampule.Dialect do
   def calls(%__MODULE__{commands: commands}) do
     Map.new(commands, &{{Atom.to_string(&1.name), length(&1.params)}, &1})
   end
+
+  @doc false
+  # The effects by what a script asks for them with: the name and the number of
+  # arguments. An effect whose last parameters have a default is there once for
+  # every number of arguments that a call can have, with the values that such a
+  # call leaves out, in the form a script holds them in.
+  #
+  # What is given for each is what a run needs to make the request: the name,
+  # the parameters with their types, those values, the type of the answer,
+  # whether a run is stored there, and the name for messages, as in "notify/2".
+  @spec asks(t) :: %{
+          {String.t(), non_neg_integer} =>
+            {atom, [{atom, type}], [term], type, boolean, String.t()}
+        }
+  def asks(%__MODULE__{effects: []}), do: %{}
+
+  def asks(%__MODULE__{effects: effects} = dialect) do
+    names = names(dialect)
+
+    for effect <- effects, left_out <- 0..length(effect.defaults), into: %{} do
+      values =
+        effect.defaults
+        |> Enum.take(-left_out)
+        |> Enum.map(fn {_param, value} ->
+          {:ok, admitted, _parts} = Door.admit(value, names, dialect.limits)
+          admitted
+        end)
+
+      label = "#{effect.name}/#{length(effect.params)}"
+
+      {{Atom.to_string(effect.name), length(effect.params) - left_out},
+       {effect.name, effect.params, values, effect.result, effect.savepoint, label}}
+    end
+  end
+
+  @doc false
+  # How often a run can ask for each effect that has a quota.
+  @spec quotas(t) :: %{atom => pos_integer}
+  def quotas(%__MODULE__{effects: effects}),
+    do: for(%{name: name, quota: quota} <- effects, quota != nil, into: %{}, do: {name, quota})
 
   @doc ~S"""
   The names of a dialect that a script can call without brackets, as the formatter of
@@ -846,8 +1178,16 @@ defmodule Ampule.Dialect do
   """
   @spec locals_without_parens(module | t) :: [{atom, non_neg_integer}]
   def locals_without_parens(dialect) do
-    %__MODULE__{commands: commands} = fetch!(dialect)
-    Enum.uniq(for command <- commands, do: {command.name, length(command.params)})
+    %__MODULE__{commands: commands, effects: effects} = fetch!(dialect)
+
+    Enum.uniq(
+      for(command <- commands, do: {command.name, length(command.params)}) ++
+        for(
+          effect <- effects,
+          arity <- (length(effect.params) - length(effect.defaults))..length(effect.params),
+          do: {effect.name, arity}
+        )
+    )
   end
 
   # ------------------------------------------------------------ the reference
@@ -892,6 +1232,7 @@ defmodule Ampule.Dialect do
     [
       context_section(dialect, level),
       commands_section(dialect, level),
+      effects_section(dialect, level),
       language_section(dialect, level),
       limits_section(dialect, level)
     ]
@@ -942,6 +1283,44 @@ defmodule Ampule.Dialect do
     |> Enum.join("\n\n")
   end
 
+  defp effects_section(%__MODULE__{effects: []}, _level), do: nil
+
+  defp effects_section(%__MODULE__{effects: effects}, level) do
+    Enum.join(
+      [
+        heading(level, "Effects"),
+        "A script calls an effect like a function. The script then waits until the host " <>
+          "application has done it, and the call gives what the host answers."
+        | Enum.map(effects, &effect_entry(&1, level + 1))
+      ],
+      "\n\n"
+    )
+  end
+
+  defp effect_entry(effect, level) do
+    params =
+      Enum.map_join(effect.params, ", ", fn {name, type} ->
+        case Keyword.fetch(effect.defaults, name) do
+          {:ok, value} -> "#{name} :: #{Type.format(type)} \\\\ #{inspect(value, limit: 20)}"
+          :error -> "#{name} :: #{Type.format(type)}"
+        end
+      end)
+
+    open = for {name, type} <- effect.params, Type.open?(type), do: "`#{name}`"
+
+    [
+      heading(level, "`#{effect.name}(#{params}) :: #{Type.format(effect.result)}`"),
+      effect.doc && String.trim(effect.doc),
+      effect.quota && "One run of a script can ask for it #{times(effect.quota)}.",
+      open != [] && "A whole number inside #{and_list(open)} has no range."
+    ]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join("\n\n")
+  end
+
+  defp times(1), do: "once"
+  defp times(count), do: "#{count} times"
+
   defp and_list([one]), do: one
 
   defp and_list(several) do
@@ -973,7 +1352,8 @@ defmodule Ampule.Dialect do
 
     [
       heading(level, "Language"),
-      "Values, variables, patterns, the operators, the commands and the context are always there.",
+      "Values, variables, patterns, the operators, the commands, the effects and the context " <>
+        "are always there.",
       on != [] && "Switched on: #{Enum.join(on, ", ")}.",
       off != [] && "Switched off: #{Enum.join(off, ", ")}.",
       atoms

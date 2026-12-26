@@ -1,0 +1,838 @@
+defmodule Ampule.SnapshotTest do
+  @moduledoc false
+  use ExUnit.Case, async: true
+
+  import Ampule.Test.Script
+
+  alias Ampule.Dialect
+  alias Ampule.Error
+  alias Ampule.Program
+  alias Ampule.Report
+  alias Ampule.Request
+  alias Ampule.Run
+  alias Ampule.Symbol
+  alias Ampule.Test.Fuzz
+  alias Ampule.Test.Host
+  alias Ampule.Test.Toolbox
+
+  @context Toolbox.context()
+
+  defp program(source, opts \\ []),
+    do: compile!(source, Keyword.merge([dialect: Toolbox, file: "t.amp"], opts))
+
+  defp start(source, opts \\ []),
+    do: source |> program() |> Ampule.run([context: @context] ++ opts)
+
+  # Writes a run out and reads it back. The run that comes back is the same in
+  # everything.
+  defp stored!(%Run{} = run, opts \\ []) do
+    assert {:ok, snapshot} = Ampule.dump(run, Keyword.take(opts, [:sign]))
+    assert {:ok, loaded} = Ampule.load(snapshot, run.program, Keyword.take(opts, [:verify]))
+    assert loaded == run
+    loaded
+  end
+
+  # Lets a run go on one step at a time, and stores it at every stop.
+  defp stored_at_every_step(outcome, stops \\ 0)
+
+  defp stored_at_every_step({:paused, :slice, run}, stops),
+    do: stored_at_every_step(Ampule.continue(stored!(run), steps: 1), stops + 1)
+
+  defp stored_at_every_step({:waiting, request, run}, stops) do
+    loaded = stored!(run)
+    assert loaded.request == request
+    {:reply, answer} = Host.reply(request)
+    stored_at_every_step(Ampule.resume(loaded, answer, steps: 1), stops + 1)
+  end
+
+  defp stored_at_every_step(outcome, stops), do: {outcome, stops}
+
+  # What a snapshot without a signature holds, and a snapshot that holds
+  # something else, as somebody could make it who can write where the host keeps
+  # its snapshots.
+  defp state(<<"AMPR", 1, 0, _hash::binary-size(32), body::binary>>),
+    do: :erlang.binary_to_term(body)
+
+  defp forged(<<"AMPR", 1, 0, hash::binary-size(32), _body::binary>>, state),
+    do: <<"AMPR", 1, 0, hash::binary, :erlang.term_to_binary(state, minor_version: 2)::binary>>
+
+  defp forge(snapshot, change), do: forged(snapshot, change.(state(snapshot)))
+
+  # Calls a function of Ampule in a way that its spec does not allow.
+  defp misuse(function, arguments), do: apply(Ampule, function, arguments)
+
+  @rich ~S"""
+  def total(list, sum) do
+    case list do
+      [] -> sum
+      [first | rest] -> total(rest, sum + first)
+    end
+  end
+
+  def label_of(user) do
+    name = user.name
+    label = if user.age >= 18 and not (name == ""), do: "adult", else: "minor"
+    "#{name} (#{label}) #{-user.age}"
+  end
+
+  scale = 3
+  triple = fn n -> n * scale end
+  twice = fn f, n -> f.(f.(n)) end
+  user = %{name: ask("name?"), age: pick(20, 40)}
+  older = %{user | age: user.age + 1}
+  numbers = [triple.(1), add(2, 3) | [total([4, 5, 6], 0)]]
+  {first, _rest} = {numbers, :gold}
+  flag = @level > 2 or false
+  notify(@user, label_of(older))
+  review(%{numbers: first, flag: flag, half: half(3.0), nine: twice.(triple, 1), big: 1_000_000_000_000 * 1_000_000_000_000, tags: @tags})
+  """
+
+  describe "a run that waits" do
+    test "comes back as it was" do
+      {:waiting, request, run} = start("x = {1, :gold}\n[x, ask(\"who?\")]")
+      loaded = stored!(run)
+
+      assert %Run{status: :waiting, request: ^request} = loaded
+      assert Ampule.where(loaded) == Ampule.where(run)
+      assert {:done, [{1, :gold}, "ada"], done} = Ampule.resume(loaded, "ada")
+      assert {:done, [{1, :gold}, "ada"], straight} = Ampule.resume(run, "ada")
+      assert done.steps == straight.steps
+    end
+
+    test "is small when it is written out" do
+      {:waiting, %Request{effect: :review}, run} =
+        start("document = %{title: \"the plan\", pages: 3}\nreview(document)")
+
+      {:ok, snapshot} = Ampule.dump(run)
+
+      assert byte_size(snapshot) < 450
+    end
+
+    test "holds nothing of the program but its hash" do
+      {:waiting, _request, run} =
+        start(~S|ask("who?") <> "a text that the script does not hold yet"|)
+
+      {:ok, snapshot} = Ampule.dump(run)
+
+      assert <<"AMPR", 1, 0, hash::binary-size(32), _body::binary>> = snapshot
+      assert hash == run.program.hash
+      refute snapshot =~ "does not hold yet"
+      refute snapshot =~ "t.amp"
+    end
+
+    test "keeps its counters, its quotas and its limits" do
+      {:waiting, _request, run} =
+        ~S|[notify("a"), notify("b"), ask("c")]|
+        |> start(limits: [run_steps: 5_000, value_bytes: 2_000, integer_bits: 70])
+        |> Ampule.drive(fn
+          %Request{effect: :notify} -> {:reply, :ok}
+          %Request{effect: :ask} -> :park
+        end)
+
+      loaded = stored!(Ampule.grant(run, quota: [notify: 4], steps: 11))
+
+      assert loaded.effects == %{notify: 2, ask: 1}
+      assert loaded.quotas == %{notify: 7}
+      assert loaded.request.id == 3
+      assert loaded.steps == run.steps
+      assert %{run_steps: 5_011, value_bytes: 2_000, integer_bits: 70} = loaded.limits
+    end
+
+    test "keeps its context" do
+      {:waiting, _request, run} = start("ask(@user)\n{@user, @level, @tags, @settings.retries}")
+      loaded = stored!(run)
+
+      assert {:done, {"ada", 3, [:gold, %Symbol{name: "new"}], 2}, _run} =
+               Ampule.resume(loaded, "x")
+    end
+
+    test "can be stored at every step of a script, and ends as if it never was" do
+      program = program(@rich)
+      straight = program |> Ampule.run(context: @context) |> Ampule.drive(&Host.reply/1)
+      assert {:done, {:approved, "editors"}, _run} = straight
+
+      {stored, stops} = stored_at_every_step(Ampule.run(program, context: @context, steps: 1))
+
+      assert summary(stored) == summary(straight)
+      assert stops > 150
+    end
+
+    test "can be stored at every step of a loop with calls inside calls" do
+      source = ~S"""
+      def count(n) do
+        if n == 0, do: pick(0, 0), else: 1 + count(n - 1)
+      end
+
+      def spin(n, sum) do
+        if n == 0, do: sum, else: spin(n - 1, sum + fetch(n))
+      end
+
+      {count(6), spin(6, 0)}
+      """
+
+      program = program(source)
+      straight = program |> Ampule.run(context: @context) |> Ampule.drive(&Host.reply/1)
+      assert {:done, {6, 21}, _run} = straight
+
+      {stored, _stops} = stored_at_every_step(Ampule.run(program, context: @context, steps: 1))
+      assert summary(stored) == summary(straight)
+    end
+  end
+
+  describe "a run that is paused" do
+    test "comes back as it was, with what its script holds" do
+      source = ~S"""
+      def loop(n, held), do: loop(n + 1, held)
+
+      double = fn x -> x * 2 end
+      loop(0, {double, [1.5, -7, "text", :gold, :bronze, nil, true], %{1 => "one", "two" => 2, three: 3.0}, 1_267_650_600_228_229_401_496_703_205_376})
+      """
+
+      {:paused, :slice, run} = start(source, steps: 500)
+      loaded = stored!(run)
+
+      assert Ampule.where(loaded) == Ampule.where(run)
+
+      assert summary(Ampule.continue(loaded, steps: 777)) ==
+               summary(Ampule.continue(run, steps: 777))
+    end
+
+    test "comes back with the steps it owes" do
+      {:paused, :slice, run} =
+        start("x = [1, 2, 3, 4, 5, 6, 7, 8] == [1, 2, 3, 4, 5, 6, 7, 9]\nx", steps: 20)
+
+      loaded = stored!(run)
+
+      assert summary(Ampule.continue(loaded, steps: 1)) == summary(Ampule.continue(run, steps: 1))
+    end
+
+    test "at a quota comes back with the arguments that are worked out" do
+      outcome =
+        ~S|[notify("a"), notify("b"), notify("c"), notify(ask("to?"), "d")]|
+        |> start()
+        |> Ampule.drive(&Host.reply/1)
+
+      assert {:paused, {:quota, :notify}, run} = outcome
+      loaded = stored!(run)
+
+      assert Ampule.where(loaded).message == "the quota of notify/2 is used up"
+      assert {:paused, {:quota, :notify}, ^loaded} = Ampule.continue(loaded)
+
+      # The question is not asked again.
+      assert {:waiting, %Request{id: 5, effect: :notify, args: ["re: to?", "d"]}, _run} =
+               loaded |> Ampule.grant(quota: [notify: 1]) |> Ampule.continue()
+    end
+
+    test "with an answer that it has not worked on comes back with the answer" do
+      {:waiting, _request, run} = start(~S|ask("who?") <> "!"|, limits: [run_steps: 13])
+      {:paused, :budget, paused} = Ampule.resume(run, "ada")
+      loaded = stored!(paused)
+
+      assert {:done, "ada!", _run} = loaded |> Ampule.grant(steps: 100) |> Ampule.continue()
+    end
+
+    test "cannot be written out while it holds more than the limit" do
+      source = ~S"""
+      def grow(list, n), do: (if n == 0, do: list, else: grow(list ++ list, n - 1))
+      def spin(n, held), do: spin(n + 1, held)
+
+      spin(0, grow([1], 17))
+      """
+
+      {:paused, :budget, run} = start(source, limits: [run_steps: 200_000])
+
+      assert {:error, %Error{reason: :state_too_large} = error} = Ampule.dump(run)
+
+      assert error.message ==
+               "the run holds more than 100000 parts where it stands, so it cannot be stored now"
+
+      assert error.report.kind == :error
+      assert error.report.at.in == "spin/2"
+      assert run.status == :paused
+      assert {:paused, :budget, _run} = run |> Ampule.grant(steps: 10) |> Ampule.continue()
+    end
+
+    test "counts what is shared as often as it is held" do
+      source = ~S"""
+      def pair(value, n), do: (if n == 0, do: value, else: pair({value, value}, n - 1))
+      def spin(n, held), do: spin(n + 1, held)
+
+      spin(0, pair(1, 18))
+      """
+
+      # In memory this value is 18 pairs. Written out it is half a million parts.
+      {:paused, :slice, run} = start(source, steps: 500)
+
+      {work, result} = work(fn -> Ampule.dump(run) end)
+      assert {:error, %Error{reason: :state_too_large}} = result
+      assert work < 2_000_000
+    end
+  end
+
+  describe "dump/2" do
+    test "raises for a run that has ended, and for a key that is none" do
+      {:done, 3, done} = start("1 + 2")
+      {:error, _error, failed} = start("1 + nil")
+      {:waiting, _request, run} = start(~S|ask("x")|)
+
+      assert_raise ArgumentError,
+                   "dump is for a run that can go on, and this run has ended",
+                   fn ->
+                     Ampule.dump(done)
+                   end
+
+      assert_raise ArgumentError,
+                   "dump is for a run that can go on, and this run has failed",
+                   fn ->
+                     Ampule.dump(failed)
+                   end
+
+      for key <- ["", :key, 5] do
+        assert_raise ArgumentError,
+                     "the option :sign takes a key, as a binary that is not empty",
+                     fn -> misuse(:dump, [run, [sign: key]]) end
+      end
+
+      assert_raise ArgumentError, ~r/unknown keys \[:key\]/, fn ->
+        misuse(:dump, [run, [key: "x"]])
+      end
+    end
+  end
+
+  describe "a signature" do
+    setup do
+      {:waiting, _request, run} = start(~S|ask("who?") <> "!"|)
+      {:ok, signed} = Ampule.dump(run, sign: "the key of the host")
+      {:ok, plain} = Ampule.dump(run)
+      %{run: run, signed: signed, plain: plain}
+    end
+
+    test "is checked with the key it was made with", %{run: run, signed: signed} do
+      assert {:ok, loaded} = Ampule.load(signed, run.program, verify: "the key of the host")
+      assert loaded == run
+      assert Ampule.load(signed, run.program, verify: "another key") == {:error, :bad_signature}
+    end
+
+    test "is 32 bytes after the hash of the program", %{signed: signed, plain: plain} do
+      assert byte_size(signed) == byte_size(plain) + 32
+
+      assert <<"AMPR", 1, 1, _hash::binary-size(32), _mac::binary-size(32), body::binary>> =
+               signed
+
+      assert <<"AMPR", 1, 0, _hash::binary-size(32), ^body::binary>> = plain
+    end
+
+    test "is asked for by a host that verifies", %{run: run, plain: plain} do
+      assert Ampule.load(plain, run.program, verify: "the key of the host") ==
+               {:error, :bad_signature}
+    end
+
+    test "is not looked at by a host that does not verify", %{run: run, signed: signed} do
+      assert {:ok, loaded} = Ampule.load(signed, run.program)
+      assert loaded == run
+    end
+
+    test "does not fit a snapshot that was changed", %{run: run, signed: signed} do
+      size = byte_size(signed)
+
+      # One bit of every byte after the mark of the form: in the hash of the
+      # program, in the signature, and in what the snapshot holds.
+      for at <- 6..(size - 1) do
+        <<before::binary-size(^at), byte, rest::binary>> = signed
+        changed = <<before::binary, Bitwise.bxor(byte, 1), rest::binary>>
+
+        assert Ampule.load(changed, run.program, verify: "the key of the host") ==
+                 {:error, :bad_signature}
+      end
+    end
+
+    test "covers the program that the run belongs to", %{run: run, signed: signed} do
+      other = program(~S|ask("who?") <> "?"|)
+      <<head::binary-size(6), _hash::binary-size(32), rest::binary>> = signed
+      moved = <<head::binary, other.hash::binary, rest::binary>>
+
+      assert Ampule.load(moved, other, verify: "the key of the host") == {:error, :bad_signature}
+      assert Ampule.load(signed, run.program, verify: "the key of the host") |> elem(0) == :ok
+    end
+
+    test "needs a key that is one", %{run: run, signed: signed} do
+      for key <- ["", :key, 5] do
+        assert_raise ArgumentError,
+                     "the option :verify takes a key, as a binary that is not empty",
+                     fn -> misuse(:load, [signed, run.program, [verify: key]]) end
+      end
+    end
+  end
+
+  describe "the program of a snapshot" do
+    setup do
+      {:waiting, _request, run} = start(~S|ask("who?") <> "!"|)
+      {:ok, snapshot} = Ampule.dump(run)
+      %{run: run, snapshot: snapshot}
+    end
+
+    test "can come from a function that is given its hash", %{run: run, snapshot: snapshot} do
+      programs = %{run.program.hash => run.program}
+
+      assert {:ok, loaded} = Ampule.load(snapshot, &Map.get(programs, &1))
+      assert loaded == run
+
+      assert Ampule.load(snapshot, fn _hash -> nil end) ==
+               {:error, {:unknown_program, run.program.hash}}
+    end
+
+    test "is the one that the run was started with", %{run: run, snapshot: snapshot} do
+      other = program(~S|ask("who?") <> "?"|)
+
+      assert Ampule.load(snapshot, other) == {:error, {:unknown_program, run.program.hash}}
+
+      assert_raise ArgumentError,
+                   ~r/^the function given to load\/3 gives the program with the hash it is asked for, or nil, got: /,
+                   fn -> Ampule.load(snapshot, fn _hash -> other end) end
+
+      assert_raise ArgumentError, ~r/^the function given to load\/3 gives/, fn ->
+        misuse(:load, [snapshot, fn _hash -> :nope end])
+      end
+    end
+
+    test "can be the same script, compiled again", %{snapshot: snapshot} do
+      again = program(~S|ask("who?") <> "!"|, file: "another name.amp")
+
+      assert {:ok, loaded} = Ampule.load(snapshot, again)
+      assert {:done, "ada!", _run} = Ampule.resume(loaded, "ada")
+    end
+
+    test "can be loaded from where it was stored", %{run: run, snapshot: snapshot} do
+      {:ok, program} = run.program |> Program.dump() |> Program.load(Toolbox)
+
+      assert {:ok, loaded} = Ampule.load(snapshot, program)
+      assert {:done, "ada!", _run} = Ampule.resume(loaded, "ada")
+    end
+  end
+
+  describe "the dialect of a snapshot" do
+    @waits ~S"""
+    seen = @visits + 1
+    answer = wait_for("the key")
+    {seen, answer}
+    """
+
+    # The same script, stored with one dialect and loaded with another.
+    defp reloaded(before, later, context \\ %{visits: 7, name: "ada"}) do
+      {:waiting, _request, run} =
+        @waits |> compile!(dialect: before) |> Ampule.run(context: context)
+
+      {:ok, snapshot} = Ampule.dump(run)
+      Ampule.load(snapshot, compile!(@waits, dialect: later))
+    end
+
+    defp dialect(changes) do
+      struct!(
+        %Dialect{
+          context: [visits: {:integer, 0, 100}, name: {:text, 20}],
+          effects: [
+            %{
+              name: :wait_for,
+              params: [what: {:text, 100}],
+              defaults: [],
+              result: {:text, 100},
+              quota: 5,
+              savepoint: false,
+              doc: nil
+            }
+          ]
+        },
+        changes
+      )
+    end
+
+    test "can have gained a name of the context, an effect and a savepoint" do
+      later =
+        dialect(
+          context: [visits: {:integer, 0, 100}, name: {:text, 20}],
+          effects: [
+            %{hd(dialect([]).effects) | savepoint: true},
+            %{hd(dialect([]).effects) | name: :other}
+          ]
+        )
+
+      assert {:ok, loaded} = reloaded(dialect([]), later)
+      assert %Request{effect: :wait_for, args: ["the key"], savepoint: true} = loaded.request
+      assert {:done, {8, "x"}, _run} = Ampule.resume(loaded, "x")
+    end
+
+    test "can have lost a name of the context that the script does not read" do
+      later = dialect(context: [visits: {:integer, 0, 100}])
+
+      assert {:ok, loaded} = reloaded(dialect([]), later)
+      assert {:done, {8, "x"}, _run} = Ampule.resume(loaded, "x")
+    end
+
+    test "cannot have narrowed the type of a value that the run holds" do
+      later = dialect(context: [visits: {:integer, 0, 5}, name: {:text, 20}])
+
+      assert reloaded(dialect([]), later) ==
+               {:error, {:damaged, "the context has a value for @visits that is not of its type"}}
+    end
+
+    test "cannot have narrowed the type of an argument of the request" do
+      later = dialect(effects: [%{hd(dialect([]).effects) | params: [what: {:text, 3}]}])
+
+      assert reloaded(dialect([]), later) ==
+               {:error,
+                {:damaged, "the arguments of the request are not what the effect declares"}}
+    end
+
+    test "decides what an answer must be when the run goes on" do
+      later = dialect(effects: [%{hd(dialect([]).effects) | result: {:integer, 0, 9}}])
+
+      assert {:ok, loaded} = reloaded(dialect([]), later)
+      assert {:done, {8, 5}, _run} = Ampule.resume(loaded, 5)
+      assert {:error, %Error{reason: :bad_answer}, _run} = Ampule.resume(loaded, "x")
+    end
+
+    test "knows the atoms that the run holds as it knows them now" do
+      source = "x = :loud\nwait_for(\"it\")\nx"
+      before = dialect([])
+      later = dialect(vocabulary: [:loud])
+
+      {:waiting, _request, run} =
+        source |> compile!(dialect: before) |> Ampule.run(context: %{visits: 1, name: "a"})
+
+      {:ok, snapshot} = Ampule.dump(run)
+      {:ok, loaded} = Ampule.load(snapshot, compile!(source, dialect: later))
+
+      assert {:done, %Symbol{name: "loud"}, _run} = Ampule.resume(run, "x")
+      assert {:done, :loud, _run} = Ampule.resume(loaded, "x")
+    end
+  end
+
+  describe "load/3" do
+    setup do
+      {:waiting, _request, run} = start("x = {1, :gold}\n[ask(\"who?\"), @level, x]")
+      {:ok, snapshot} = Ampule.dump(run)
+      %{run: run, snapshot: snapshot, program: run.program}
+    end
+
+    test "refuses what is not a snapshot", %{snapshot: snapshot, program: program} do
+      <<"AMPR", 1, 0, rest::binary>> = snapshot
+
+      for binary <- [
+            "",
+            "AMP",
+            "AMPR",
+            "something else",
+            <<0, 1, 2>>,
+            "AMPP" <> <<1, 0>> <> rest,
+            <<"AMPR", 1, 2>> <> rest,
+            <<"AMPR", 1, 0, "short">>,
+            <<"AMPR", 1, 1>> <> binary_part(rest, 0, 40)
+          ] do
+        assert Ampule.load(binary, program) == {:error, :not_a_snapshot}
+      end
+    end
+
+    test "refuses a form of another version", %{snapshot: snapshot, program: program} do
+      <<"AMPR", 1, rest::binary>> = snapshot
+
+      assert Ampule.load(<<"AMPR", 2, rest::binary>>, program) == {:error, {:format, 2}}
+      assert Ampule.load(<<"AMPR", 0>>, program) == {:error, {:format, 0}}
+    end
+
+    test "refuses what cannot be decoded, without making an atom", %{
+      snapshot: snapshot,
+      program: program
+    } do
+      <<head::binary-size(38), body::binary>> = snapshot
+      name = "an_atom_that_#{System.unique_integer([:positive])}_nobody_made"
+
+      for {changed, why} <- [
+            {<<head::binary, "garbage">>, "it cannot be decoded"},
+            {<<head::binary>>, "it cannot be decoded"},
+            {<<head::binary, binary_part(body, 0, byte_size(body) - 1)::binary>>,
+             "it cannot be decoded"},
+            {<<head::binary, body::binary, 0>>, "there are bytes after its end"},
+            {<<head::binary, :erlang.term_to_binary(state(snapshot), compressed: 9)::binary>>,
+             "it is compressed"},
+            {<<head::binary, 131, 119, byte_size(name), name::binary>>, "it cannot be decoded"}
+          ] do
+        assert Ampule.load(changed, program) == {:error, {:damaged, why}}
+      end
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(name) end
+    end
+
+    test "says what is wrong with a state that is none", %{snapshot: snapshot, program: program} do
+      limits = fn change -> fn state -> put_elem(state, 0, change.(elem(state, 0))) end end
+      machine = fn change -> fn state -> put_elem(state, 6, change.(elem(state, 6))) end end
+
+      variables = fn change ->
+        machine.(fn wait -> put_elem(wait, 3, change.(elem(wait, 3))) end)
+      end
+
+      frames = fn change -> machine.(fn wait -> put_elem(wait, 4, change.(elem(wait, 4))) end) end
+      # The variable x, which is the first one.
+      value = fn value -> variables.(fn [slot, _x | rest] -> [slot, value | rest] end) end
+      many = List.duplicate(1, 60_000)
+
+      for {change, why} <- [
+            {fn _state -> :nope end, "it is not the state of a run"},
+            {fn state -> Tuple.delete_at(state, 0) end, "it is not the state of a run"},
+            {limits.(fn _limits -> :nope end), "the limits are not limits"},
+            {limits.(&Tuple.delete_at(&1, 0)), "the limits are not limits"},
+            {limits.(&put_elem(&1, 1, 0)), "a limit is not a limit"},
+            {limits.(&put_elem(&1, 3, -5)), "a limit is not a limit"},
+            {limits.(&put_elem(&1, 6, 1.5)), "a limit is not a limit"},
+            {limits.(&put_elem(&1, 4, 65_537)), "a limit is not a limit"},
+            {limits.(&put_elem(&1, 1, Integer.pow(2, 70))), "a limit is not a limit"},
+            {&put_elem(&1, 1, -1), "the steps are not a count"},
+            {&put_elem(&1, 1, "many"), "the steps are not a count"},
+            {&put_elem(&1, 2, :none), "the steps that are owed are not a count"},
+            {&put_elem(&1, 3, :none),
+             "an effect that was asked for is not an effect of the dialect with a count"},
+            {&put_elem(&1, 3, [{"nope", 1}]),
+             "an effect that was asked for is not an effect of the dialect with a count"},
+            {&put_elem(&1, 3, [{"ask", 0}]),
+             "an effect that was asked for is not an effect of the dialect with a count"},
+            {&put_elem(&1, 3, [{"ask", 1}, {"ask", 2}]),
+             "an effect that was asked for is there twice"},
+            {&put_elem(&1, 3, [{"notify", 1}]),
+             "the run waits for an effect that it has not asked for"},
+            {&put_elem(&1, 4, [{"ask", 1}, {"shout", 2}]),
+             "a quota is not an effect of the dialect with a count"},
+            {&put_elem(&1, 5, :none), "the context is not names with values"},
+            {&put_elem(&1, 5, ["level"]), "the context is not names with values"},
+            {&put_elem(&1, 5, [:level, 3]), "the context is not names with values"},
+            {&put_elem(&1, 5, ["level", 3, "level", 4]), "the context has a name twice"},
+            {&put_elem(&1, 5, ["level", 11]),
+             "the context has a value for @level that is not of its type"},
+            {&put_elem(&1, 5, ["level", self()]), "it holds something that a script cannot hold"},
+            {&put_elem(&1, 5, ["user", "ada"]),
+             "the context has no value for @level, which the program reads"},
+            {machine.(fn _wait -> :nope end), "it does not say where the run stands"},
+            {machine.(&put_elem(&1, 0, :stop)), "it does not say where the run stands"},
+            {machine.(&put_elem(&1, 1, 9_999)), "it names a node that the program does not have"},
+            {machine.(&put_elem(&1, 1, -1)), "it names a node that the program does not have"},
+            {machine.(&put_elem(&1, 1, 0)), "it names a node that is not a call of an effect"},
+            {machine.(&put_elem(&1, 2, [])),
+             "the arguments of the request are not what the effect declares"},
+            {machine.(&put_elem(&1, 2, [5])),
+             "the arguments of the request are not what the effect declares"},
+            {machine.(&put_elem(&1, 2, ["who?", "more"])),
+             "the arguments of the request are not what the effect declares"},
+            {machine.(&put_elem(&1, 2, :none)), "a list of values is not a list"},
+            {variables.(fn _variables -> :none end), "the variables are not slots with values"},
+            {variables.(fn variables -> variables ++ [7] end),
+             "the variables are not slots with values"},
+            {variables.(fn [_slot | rest] -> [:x | rest] end),
+             "the variables are not slots with values"},
+            {variables.(fn [slot, x | _rest] -> [slot, x, slot, x] end),
+             "the variables are not slots with values"},
+            {frames.(fn _frames -> :none end), "the continuation is not a list of frames"},
+            {frames.(fn frames -> frames ++ [:none] end),
+             "the continuation has something that is not a frame"},
+            {frames.(fn frames -> frames ++ [{:jump, 1}] end),
+             "the continuation has something that is not a frame"},
+            {frames.(fn frames -> frames ++ [{:if, 0}] end), "a frame does not fit its node"},
+            {frames.(fn frames -> frames ++ [{:if, 9_999}] end),
+             "it names a node that the program does not have"},
+            {frames.(fn frames -> frames ++ [{:ret, [], 0}] end),
+             "a frame does not fit its node"},
+            {frames.(fn frames -> frames ++ [{:seq, 0, 2}] end), "a frame does not fit its node"},
+            {frames.(fn [{:build, id, values} | rest] ->
+               [{:build, id, values ++ [1, 2, 3]} | rest]
+             end), "a frame has more values than its node has parts"},
+            {frames.(fn [{:build, id, values} | rest] -> [{:args, id, values} | rest] end),
+             "a frame does not fit its node"},
+            {value.(self()), "it holds something that a script cannot hold"},
+            {value.(make_ref()), "it holds something that a script cannot hold"},
+            {value.(&System.halt/0), "it holds something that a script cannot hold"},
+            {value.(:gold), "it holds something that a script cannot hold"},
+            {value.({1, 2}), "it holds something that a script cannot hold"},
+            {value.(%{1 => 2}), "it holds something that a script cannot hold"},
+            {value.([1 | 2]), "it holds something that a script cannot hold"},
+            {value.(<<1::3>>), "it holds something that a script cannot hold"},
+            {value.({:a, <<255>>}), "an atom has no name"},
+            {value.({:a, String.duplicate("x", 256)}), "an atom has no name"},
+            {value.({:a, :gold}), "an atom has no name"},
+            {value.({:t, :none}), "a list of values is not a list"},
+            {value.({:m, [1]}), "a map is not keys with values"},
+            {value.({:m, [1, 2, 1, 3]}), "a map has a key twice"},
+            {value.({:m, [[1], 2]}), "a map has a key that is not a number, an atom or a text"},
+            {value.({:f, 0, 0, []}),
+             "a function value is of a function that the program does not make"},
+            {value.({:f, 99, 1, []}),
+             "a function value is of a function that the program does not make"},
+            {value.(Integer.pow(2, 1_024)), "a whole number is over the limit"},
+            {value.(-Integer.pow(2, 1_024)), "a whole number is over the limit"},
+            {value.(String.duplicate("x", 1_048_577)), "a text is over the limit"},
+            {value.(many), "the run holds more parts than its limit"},
+            {value.({:t, [many, many]}), "the run holds more parts than its limit"},
+            {machine.(&put_elem(&1, 2, [many ++ many])),
+             "the run holds more parts than its limit"}
+          ] do
+        assert {why, Ampule.load(forge(snapshot, change), program)} ==
+                 {why, {:error, {:damaged, why}}}
+      end
+    end
+
+    test "a paused run that holds too much is refused without anything being built" do
+      source = ~S"""
+      def nest(d, n), do: (if n == 0, do: d, else: nest({d, d}, n - 1))
+      def spin(n), do: spin(n + 1)
+      x = nest(1, 60)
+      spin(0)
+      x
+      """
+
+      program = compile!(source, dialect: Toolbox)
+
+      # Written out, x has more parts than there are bytes in any memory. The
+      # process that is asked to store it has 2 MB.
+      outcome =
+        Fuzz.guarded(
+          fn ->
+            {:paused, :slice, run} = Ampule.run(program, steps: 2_000, context: Toolbox.context())
+            {:error, %Error{reason: reason}} = Ampule.dump(run)
+            {:total_heap_size, words} = Process.info(self(), :total_heap_size)
+            {reason, words < 100_000}
+          end,
+          max_heap_bytes: 2 * 1024 * 1024
+        )
+
+      assert {:ok, {:state_too_large, true}, _micros} = outcome
+    end
+
+    # A run holds what its script writes out, which is within the limits of the
+    # program, and what it makes, which is within its own.
+    test "checks a value against the limits of the snapshot and those of the program", %{
+      snapshot: snapshot,
+      program: program
+    } do
+      limit = fn state, at, value -> put_elem(state, 0, put_elem(elem(state, 0), at, value)) end
+
+      x = fn {limits, steps, debt, effects, quotas, context,
+              {:wait, id, args, [slot, _x | rest], k}},
+             value ->
+        {limits, steps, debt, effects, quotas, context,
+         {:wait, id, args, [slot, value | rest], k}}
+      end
+
+      load = &Ampule.load(forge(snapshot, &1), program)
+      over = {:error, {:damaged, "a whole number is over the limit"}}
+
+      # The program allows 1024 bits. A snapshot with a smaller limit can hold
+      # as much, and one with a larger limit can hold more.
+      assert {:ok, %Run{limits: %{integer_bits: 8}}} = load.(&limit.(&1, 4, 8))
+      assert {:ok, %Run{}} = load.(&(&1 |> limit.(4, 8) |> x.(256)))
+      assert {:ok, %Run{}} = load.(&(&1 |> limit.(4, 8) |> x.(Integer.pow(2, 1_024) - 1)))
+      assert load.(&(&1 |> limit.(4, 8) |> x.(Integer.pow(2, 1_024)))) == over
+      assert {:ok, %Run{}} = load.(&(&1 |> limit.(4, 2_048) |> x.(Integer.pow(2, 1_024))))
+      assert load.(&(&1 |> limit.(4, 2_048) |> x.(-Integer.pow(2, 2_048)))) == over
+
+      # The same holds for a text.
+      long = String.duplicate("x", 1_048_577)
+      assert {:ok, %Run{limits: %{value_bytes: 2}}} = load.(&limit.(&1, 3, 2))
+      assert load.(&x.(&1, long)) == {:error, {:damaged, "a text is over the limit"}}
+
+      assert {:ok, %Run{}} =
+               load.(&(&1 |> limit.(3, 2_000_000) |> limit.(6, 300_000) |> x.(long)))
+
+      assert load.(&limit.(&1, 6, 3)) ==
+               {:error, {:damaged, "the run holds more parts than its limit"}}
+
+      assert {:ok, %Run{}} = load.(&(&1 |> limit.(2, 1) |> x.(1)))
+    end
+
+    test "takes a run whose limits are smaller than those of its program" do
+      source = ~S"""
+      large = 1_000_000_000_000
+      long = "a text of more than sixteen bytes"
+      [ask("who?"), large, long]
+      """
+
+      {:waiting, _request, run} =
+        start(source, limits: [integer_bits: 16, value_bytes: 16, run_steps: 500])
+
+      loaded = stored!(run)
+      assert loaded.limits.integer_bits == 16
+
+      assert {:done, ["ada", 1_000_000_000_000, "a text of more than sixteen bytes"], _run} =
+               Ampule.resume(loaded, "ada")
+
+      # What the run makes is still held to its own limits.
+      {:waiting, _request, run} =
+        start("x = ask(\"who?\")\nx <> x <> x", limits: [value_bytes: 16])
+
+      assert {:error, %Ampule.Error{reason: :value_too_large}, _run} =
+               Ampule.resume(stored!(run), "abcdefgh")
+    end
+
+    test "takes a state that somebody else wrote if it is one", %{
+      run: run,
+      snapshot: snapshot,
+      program: program
+    } do
+      # The variable x with another value, more steps and a higher limit.
+      change = fn {limits, _steps, debt, effects, quotas, context,
+                   {:wait, id, args, [slot, _x | rest], frames}} ->
+        value = {:m, [{:a, "gold"}, 1, "k", {:t, [1.5, {:a, "bronze"}, [nil, true]]}]}
+
+        {put_elem(limits, 1, 123_456), 99, debt, effects, quotas, context,
+         {:wait, id, args, [slot, value | rest], frames}}
+      end
+
+      assert {:ok, loaded} = Ampule.load(forge(snapshot, change), program)
+      assert loaded.steps == 99
+      assert loaded.limits.run_steps == 123_456
+      assert loaded.request == run.request
+
+      assert {:done, ["ada", 3, x], _run} = Ampule.resume(loaded, "ada")
+      assert x == %{:gold => 1, "k" => {1.5, %Symbol{name: "bronze"}, [nil, true]}}
+    end
+
+    test "never raises, whatever byte of a snapshot is changed", %{
+      snapshot: snapshot,
+      program: program
+    } do
+      for at <- 0..(byte_size(snapshot) - 1), bit <- [1, 4, 128] do
+        <<before::binary-size(^at), byte, rest::binary>> = snapshot
+        changed = <<before::binary, Bitwise.bxor(byte, bit), rest::binary>>
+
+        case Ampule.load(changed, program) do
+          {:ok, %Run{status: :waiting} = loaded} ->
+            # What is taken is a run, and it goes on as one.
+            assert {kind, _what, %Run{}} = Ampule.resume(loaded, "ada", steps: 1_000)
+            assert kind in [:done, :error, :paused, :waiting]
+
+          {:error, reason} ->
+            assert match?(:not_a_snapshot, reason) or match?({:format, _version}, reason) or
+                     match?({:unknown_program, _hash}, reason) or match?({:damaged, _why}, reason)
+        end
+      end
+    end
+  end
+
+  describe "what a report says about a loaded run" do
+    test "is what it said before" do
+      source = ~S"""
+      def greet(name) do
+        answer = ask("how are you, #{name}?")
+        "#{name}: #{answer}"
+      end
+
+      greet("ada")
+      """
+
+      {:waiting, _request, run} = start(source)
+      loaded = stored!(run)
+
+      assert Report.format(Ampule.where(loaded), source: source) ==
+               Report.format(Ampule.where(run), source: source)
+
+      assert Ampule.where(loaded).stack == [
+               %{file: "t.amp", line: 6, in: "the main flow", times: 1}
+             ]
+    end
+  end
+end

@@ -35,9 +35,10 @@ This plan builds the library described in [design.md](design.md), in milestones 
    - Builds: `use Ampule.Dialect`, `defcommand` with types, `context`, `vocabulary`, features, the generated reference, `Ampule.eval`.
    - Done when: wrong arguments are refused before a command runs, and a command that raises gives a report with the part for the host developer.
    - Open: the choices made while building it are listed at the end of design section 13 and have not been reviewed. A dialect can already name the features `:with`, `:import`, `:raise`, `:regex` and `:bits`, whose constructs come with milestones 6, 10 and 11. The option `library:` comes with milestone 7.
-5. **Effects and snapshots**
+5. **Effects and snapshots** (done)
    - Builds: `defeffect`, requests, `resume`, `drive`, quotas, the budget for the life of a run, `grant`, `dump` and `load` with the full check and the signature, stored programs.
    - Done when: the document flow, with a map in place of the document, parks at a review, is stored, and finishes in a second Erlang VM that is started separately; damaged snapshots are refused without an exception.
+   - Open: the choices made while building it are listed at the end of design section 13 and have not been reviewed. A stored program cannot be signed (choice 38). Writing a run of the largest size out and reading it back takes up to 32 MB in the process that does it (design 8.6), which the runner of milestone 12 has to count in.
 6. **The rest of the language**
    - Builds: guards, `cond`, `with`, functions with several clauses, `&`, ranges, `raise`, the other small parts of Elixir in choice 1 of design 13, and the bit syntax as a feature that is off by default.
    - Done when: a long loop runs through every branching construct in constant memory.

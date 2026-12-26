@@ -29,12 +29,21 @@ defmodule Ampule.Machine do
   #     {:field, node}                    the map of map.name is being worked on
   #     {:args, node, rest, values}       the arguments of a call
   #     {:cargs, node, rest, values}      the arguments of a call of a command
+  #     {:eargs, node, rest, values}      the arguments of a call of an effect
   #     {:applyf, node}                   the function of f.(x) is being worked on
   #     {:applya, node, function, rest, values}
   #     {:ret, variables, call}           a call returns to its caller
   #
   # A frame names its node and reads the rest from the program, which keeps a
   # stored state small.
+  #
+  # ## Effects
+  #
+  # A call of an effect ends the call of the machine. Its arguments are worked
+  # on like those of any call, and then the machine hands back where it stands
+  # with those values. What happens next is not its business: the run checks the
+  # arguments, counts the quota and makes the request. The run goes on when the
+  # machine is given the answer, as the value of the call.
   #
   # ## Errors
   #
@@ -72,10 +81,24 @@ defmodule Ampule.Machine do
   defmacrop door(m), do: quote(do: :erlang.element(7, unquote(m)))
   defmacrop context(m), do: quote(do: :erlang.element(8, unquote(m)))
 
-  @typedoc "Where a run stands between two steps."
+  @typedoc ~S"""
+  Where a run stands between two steps.
+
+  - `:eval`: this node is worked on next.
+  - `:effect`: the arguments of the call of an effect at this node are there, and the
+    request has not been made.
+  - `:wait`: the request has been made, and the answer of the host is awaited.
+  - `:cont`: the answer is there, as the value of the call at this node.
+  """
   @type state ::
           {:eval, node :: non_neg_integer, env :: map, continuation :: list,
            depth :: non_neg_integer}
+          | {:effect, node :: non_neg_integer, values :: [term], env :: map, continuation :: list,
+             depth :: non_neg_integer}
+          | {:wait, node :: non_neg_integer, env :: map, continuation :: list,
+             depth :: non_neg_integer}
+          | {:cont, node :: non_neg_integer, value :: term, env :: map, continuation :: list,
+             depth :: non_neg_integer}
 
   @typedoc "Where an error happened: the node, the variables and the continuation."
   @type place :: {non_neg_integer, map, list} | nil
@@ -83,10 +106,14 @@ defmodule Ampule.Machine do
   @type result ::
           {:done, value :: term, steps_left :: integer}
           | {:paused, state, steps_left :: integer}
+          | {:effect, node :: non_neg_integer, values :: [term], env :: map, continuation :: list,
+             depth :: non_neg_integer, steps_left :: integer}
           | {:error, reason :: atom, values :: [term], place, steps_left :: integer}
 
   @doc "The state of a run that has not done anything yet."
-  @spec start(tuple) :: state
+  @spec start(tuple) ::
+          {:eval, node :: non_neg_integer, env :: map, continuation :: list,
+           depth :: non_neg_integer}
   def start({_nodes, functions, main, _names}) do
     {0, [{[], nil, body}]} = elem(functions, main)
     {:eval, body, %{}, [], 0}
@@ -99,19 +126,17 @@ defmodule Ampule.Machine do
   last operation cost more than was left.
   """
   @spec run(tuple, Limits.t(), map, state, integer) :: result
-  def run(
-        {nodes, functions, _main, names},
-        %Limits{} = limits,
-        context,
-        {:eval, id, env, k, depth},
-        steps
-      )
+  def run({nodes, functions, _main, names}, %Limits{} = limits, context, state, steps)
       when is_integer(steps) and is_map(context) do
     m =
       {nodes, functions, bsl(1, limits.integer_bits), limits.call_depth, limits.value_bytes,
        limits.compare_parts, {names, limits}, context}
 
-    eval(id, env, k, steps, depth, m)
+    case state do
+      {:eval, id, env, k, depth} -> eval(id, env, k, steps, depth, m)
+      {:cont, _id, value, env, k, depth} -> cont(value, env, k, steps, depth, m)
+      {:effect, id, values, env, k, depth} -> {:effect, id, values, env, k, depth, steps}
+    end
   rescue
     _exception -> {:error, :internal, [], nil, 0}
   catch
@@ -179,9 +204,8 @@ defmodule Ampule.Machine do
   # A function value keeps the variables that its body reads, and making it
   # costs a step for each of them.
   defp node(_id, env, k, gas, depth, m, {:fn, index, arity, kept}) do
-    kept = :maps.with(kept, env)
-    function = %Function{index: index, arity: arity, env: kept}
-    cont(function, env, k, gas - map_size(kept), depth, m)
+    function = %Function{index: index, arity: arity, env: :maps.with(kept, env)}
+    cont(function, env, k, gas - length(kept), depth, m)
   end
 
   defp node(_id, env, k, gas, depth, m, {:tuple, []}), do: cont({}, env, k, gas, depth, m)
@@ -207,6 +231,12 @@ defmodule Ampule.Machine do
 
   defp node(id, env, k, gas, depth, m, {:command, _spec, [first | rest]}),
     do: eval(first, env, [{:cargs, id, rest, []} | k], gas, depth, m)
+
+  defp node(id, env, k, gas, depth, _m, {:effect, _spec, []}),
+    do: {:effect, id, [], env, k, depth, gas}
+
+  defp node(id, env, k, gas, depth, m, {:effect, _spec, [first | rest]}),
+    do: eval(first, env, [{:eargs, id, rest, []} | k], gas, depth, m)
 
   # @name
   defp node(id, env, k, gas, depth, m, {:context, name}) do
@@ -261,6 +291,12 @@ defmodule Ampule.Machine do
 
   defp cont(value, env, [{:cargs, id, [next | rest], values} | k], gas, depth, m),
     do: eval(next, env, [{:cargs, id, rest, [value | values]} | k], gas, depth, m)
+
+  defp cont(value, env, [{:eargs, id, [], values} | k], gas, depth, _m),
+    do: {:effect, id, :lists.reverse(values, [value]), env, k, depth, gas}
+
+  defp cont(value, env, [{:eargs, id, [next | rest], values} | k], gas, depth, m),
+    do: eval(next, env, [{:eargs, id, rest, [value | values]} | k], gas, depth, m)
 
   # The last statement of a block leaves no frame, so that a call in it can be
   # a call in tail position.
@@ -561,8 +597,10 @@ defmodule Ampule.Machine do
     end
   end
 
+  # pattern = pattern. Each = costs a step, since any number of them can stand
+  # in a row.
   defp match({:pboth, one, other}, value, env, gas, m) do
-    case match(one, value, env, gas, m) do
+    case match(one, value, env, gas - 1, m) do
       {:ok, env, gas} -> match(other, value, env, gas, m)
       stop -> stop
     end

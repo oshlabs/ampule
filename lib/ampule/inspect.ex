@@ -10,7 +10,7 @@
 defimpl Inspect, for: Ampule.Run do
   @spec inspect(Ampule.Run.t(), Inspect.Opts.t()) :: String.t()
   def inspect(%{status: status, steps: steps}, _opts)
-      when status in [:paused, :done, :failed] and is_integer(steps),
+      when status in [:waiting, :paused, :done, :failed] and is_integer(steps),
       do: "#Ampule.Run<#{status}, #{steps} steps>"
 
   def inspect(_run, _opts), do: "#Ampule.Run<>"

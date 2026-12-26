@@ -18,6 +18,7 @@ defmodule AmpuleTest do
   doctest Ampule.Limits
   doctest Ampule.Program
   doctest Ampule.Report
+  doctest Ampule.Request
   doctest Ampule.Run
 
   # The misuse tests call through apply/3: the compiler sees that the calls cannot
@@ -197,7 +198,7 @@ defmodule AmpuleTest do
 
       for opts <- [[], [steps: 0], [steps: -1], [steps: 2.5], [steps: nil]] do
         assert_raise ArgumentError,
-                     ~r/^grant\/2 needs steps: with a whole number above 0, got: /,
+                     ~r/^grant\/2 needs steps: with a whole number above 0, /,
                      fn ->
                        misuse(:grant, [run, opts])
                      end
@@ -212,7 +213,7 @@ defmodule AmpuleTest do
       {:done, 3, done} = Ampule.run(compile!("1 + 2"))
 
       assert_raise ArgumentError,
-                   "grant is for a run that is paused, and this run has ended",
+                   "grant is for a run that can go on, and this run has ended",
                    fn ->
                      misuse(:grant, [done, [steps: 5]])
                    end

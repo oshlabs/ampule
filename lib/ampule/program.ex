@@ -22,23 +22,93 @@ defmodule Ampule.Program do
       iex> {one.hash == same.hash, one.hash == other.hash}
       {true, false}
 
+  ## Storing a program
+
+  A run can wait for weeks, and it finishes on the program it started with. A stored
+  run names that program by its hash, so the host keeps the programs of its runs:
+  `dump/1` turns one into a binary, and `load/3` turns the binary back.
+
+  A stored program does not depend on the text of its script being compiled again,
+  which a later version of Ampule or of Elixir may do differently. It does not hold
+  the dialect either. It keeps the names of what it uses, and `load/3` puts them
+  together with the dialect as it is on that day. So a dialect can gain commands
+  and effects while runs wait. A dialect that has lost something a program uses
+  is told so when the program is loaded, with the list of what is missing.
+
+      iex> dialect = %Ampule.Dialect{context: [price: :integer]}
+      iex> {:ok, program} = Ampule.compile("@price * 2", dialect, file: "double.amp")
+      iex> stored = Ampule.Program.dump(program)
+      iex> {:ok, loaded} = Ampule.Program.load(stored, dialect)
+      iex> {loaded.hash == program.hash, loaded.file}
+      {true, "double.amp"}
+      iex> {:done, 84, _run} = Ampule.run(loaded, context: %{price: 42})
+      iex> Ampule.Program.load(stored, %Ampule.Dialect{})
+      {:error, {:missing, [context: "price"]}}
+
   """
 
   alias Ampule.Compiler
   alias Ampule.Diagnostic
   alias Ampule.Dialect
+  alias Ampule.Limits
+  alias Ampule.Verifier
 
-  # The version of the form of the code, which is part of what the hash covers.
+  # The version of the form of the code, which is part of what the hash covers,
+  # and of the form of a stored program.
   @format 1
 
-  @enforce_keys [:hash, :dialect, :code, :debug]
-  defstruct [:hash, :dialect, :file, :code, :debug, warnings: [], format: @format]
+  @magic "AMPP"
+
+  @enforce_keys [:hash, :dialect, :code, :debug, :needs]
+  defstruct [:hash, :dialect, :file, :code, :debug, :needs, warnings: [], format: @format]
 
   @typedoc "The code of a program. A host must not rely on what is inside."
   @opaque code :: {nodes :: tuple, functions :: tuple, main :: non_neg_integer, names :: map}
 
   @typedoc "What error reports need: places in the text and names. A host must not rely on what is inside."
   @opaque debug :: map
+
+  @typedoc ~S"""
+  What a program uses of its dialect: the features of the language whose constructs
+  are in it, the commands and the effects that it calls, each with the number of
+  arguments of a call, and the names of the context that it reads.
+
+  A program runs in any dialect that has all of these.
+  """
+  @type needs :: %{
+          features: [Dialect.feature()],
+          commands: [{String.t(), non_neg_integer}],
+          effects: [{String.t(), non_neg_integer}],
+          context: [String.t()]
+        }
+
+  @typedoc ~S"""
+  Something that a stored program uses and the dialect does not have: a feature of
+  the language, a command or an effect with the number of arguments of a call, a name
+  of the context, or, in a dialect whose scripts cannot make up atoms, an atom.
+  """
+  @type missing ::
+          {:feature, Dialect.feature()}
+          | {:command, String.t(), non_neg_integer}
+          | {:effect, String.t(), non_neg_integer}
+          | {:context, String.t()}
+          | {:atom, String.t()}
+
+  @typedoc ~S"""
+  Why `load/3` refuses a binary.
+
+  - `:not_a_program`: it is not what `dump/1` makes.
+  - `{:format, version}`: it was written in a version of the form that this version of
+    Ampule does not read.
+  - `{:damaged, why}`: what is inside is not a program. The text says what is wrong,
+    for the host developer.
+  - `{:missing, list}`: the program uses things that the dialect does not have.
+  """
+  @type load_error ::
+          :not_a_program
+          | {:format, non_neg_integer}
+          | {:damaged, String.t()}
+          | {:missing, [missing, ...]}
 
   @typedoc ~S"""
   A compiled script.
@@ -49,6 +119,7 @@ defmodule Ampule.Program do
     the runs of this program, unless a run is given others.
   - `:file`: the name that diagnostics and reports show for the script.
   - `:code` and `:debug`: the compiled script and what error reports need.
+  - `:needs`: what the program uses of its dialect, see `t:needs/0`.
   - `:warnings`: findings that did not stop the compilation. Always empty for now.
   - `:format`: the version of the form of this struct.
   """
@@ -58,6 +129,7 @@ defmodule Ampule.Program do
           file: String.t() | nil,
           code: code,
           debug: debug,
+          needs: needs,
           warnings: [Diagnostic.t()],
           format: pos_integer
         }
@@ -73,14 +145,191 @@ defmodule Ampule.Program do
     # every command as its name. That is what the hash covers, so a program is the
     # same program in every dialect that has what it uses. What runs has each
     # name in its form for this dialect.
-    linked = Compiler.link(code, Dialect.names(dialect), Dialect.calls(dialect))
-    %__MODULE__{hash: hash(code), dialect: dialect, file: file, code: linked, debug: debug}
+    linked =
+      Compiler.link(code, Dialect.names(dialect), Dialect.calls(dialect), Dialect.asks(dialect))
+
+    %__MODULE__{
+      hash: hash(code),
+      dialect: dialect,
+      file: file,
+      code: linked,
+      debug: debug,
+      needs: needs(code)
+    }
+  end
+
+  # What the code uses of a dialect, read off the code as the compiler gives it.
+  defp needs({nodes, functions, _main}) do
+    nodes = Tuple.to_list(nodes)
+    made = for {:fn, index, _arity, _kept} <- nodes, uniq: true, do: index
+
+    features =
+      for {feature, true} <- [
+            if: Enum.any?(nodes, &match?({:if, _condition, _then, _otherwise}, &1)),
+            case: Enum.any?(nodes, &match?({:case, _subject, _clauses}, &1)),
+            fn: made != [],
+            # Function 0 is the main flow. The others are those of def and of fn.
+            def: tuple_size(functions) - 1 > length(made)
+          ],
+          do: feature
+
+    %{
+      features: features,
+      commands: called(nodes, :command),
+      effects: called(nodes, :effect),
+      context: Enum.sort(for {:context, name} <- nodes, uniq: true, do: name)
+    }
+  end
+
+  defp called(nodes, kind) do
+    Enum.sort(for {^kind, name, arguments} <- nodes, uniq: true, do: {name, length(arguments)})
   end
 
   # Before it is linked, the code holds tuples, lists, numbers, text and a fixed
   # set of atoms, and no maps, so its external form is the same wherever it is made.
   defp hash(code),
     do: :crypto.hash(:sha256, :erlang.term_to_binary({@format, code}, minor_version: 2))
+
+  @doc ~S"""
+  Turns a program into a binary, which `load/3` turns back into the program.
+
+  The binary holds the compiled script and what error reports need, and it starts
+  with the hash of the program. It does not hold the dialect or the limits.
+
+  ## Examples
+
+      iex> {:ok, program} = Ampule.compile("1 + 2", %Ampule.Dialect{})
+      iex> stored = Ampule.Program.dump(program)
+      iex> binary_part(stored, 5, 32) == program.hash
+      true
+
+  """
+  @spec dump(t) :: binary
+  def dump(%__MODULE__{hash: hash} = program) do
+    code = Compiler.unlink(program.code)
+    # The names are put back exactly, so this is the code that the hash was made of.
+    ^hash = hash(code)
+    body = :erlang.term_to_binary({program.file, code, program.debug}, minor_version: 2)
+    <<@magic, @format, hash::binary, body::binary>>
+  end
+
+  @doc ~S"""
+  Turns a binary that `dump/1` made back into a program, for a dialect.
+
+  The program has the same hash as the one that was stored, so the stored runs of that
+  one go on with it. Its limits are those of the dialect, or those given here, as
+  for `Ampule.compile/3`.
+
+  **Loading is a border,** as it is for a stored run. Whatever the binary holds,
+  `load/3` does not raise and makes no atom. The code is checked in full before it is
+  used: it is code that the compiler could have made, and it is the code that its hash
+  was made of. Then what it uses is looked up in the dialect: the features of the
+  language, the commands and the effects, the names of the context, and its atoms in a
+  dialect whose scripts cannot make up atoms.
+
+  ## Options
+
+  - `:limits`: limits that differ from those of the dialect, as for `Ampule.Limits.new/1`.
+
+  ## Examples
+
+      iex> {:ok, program} = Ampule.compile("if true, do: :yes", %Ampule.Dialect{})
+      iex> stored = Ampule.Program.dump(program)
+      iex> {:ok, loaded} = Ampule.Program.load(stored, %Ampule.Dialect{})
+      iex> loaded.hash == program.hash
+      true
+      iex> Ampule.Program.load(stored, %Ampule.Dialect{features: []})
+      {:error, {:missing, [feature: :if]}}
+      iex> Ampule.Program.load("something else", %Ampule.Dialect{})
+      {:error, :not_a_program}
+
+  """
+  @spec load(binary, module | Dialect.t(), keyword) :: {:ok, t} | {:error, load_error}
+  def load(binary, dialect, opts \\ []) when is_binary(binary) and is_list(opts) do
+    opts = Keyword.validate!(opts, limits: [])
+    dialect = Dialect.fetch!(dialect)
+    dialect = %{dialect | limits: Limits.merge(dialect.limits, opts[:limits])}
+
+    case binary do
+      <<@magic, @format, hash::binary-size(32), body::binary>> -> read(body, hash, dialect)
+      <<@magic, format, _rest::binary>> when format != @format -> {:error, {:format, format}}
+      _other -> {:error, :not_a_program}
+    end
+  end
+
+  # A stored program never makes load/3 raise: whatever fails in here in a way
+  # that nobody thought of is a refusal as well.
+  defp read(body, hash, dialect) do
+    with {:ok, {file, code, debug}} <- decode(body),
+         :ok <- verified(code, debug, hash, dialect.limits),
+         :ok <- complete(code, dialect) do
+      {:ok, new(dialect, file, code, debug)}
+    end
+  rescue
+    _exception -> {:error, {:damaged, "it is not a program that Ampule wrote"}}
+  catch
+    _kind, _reason -> {:error, {:damaged, "it is not a program that Ampule wrote"}}
+  end
+
+  # The verifier reads the binary: see Ampule.Verifier.decode/1 for why.
+  defp decode(body) do
+    case Verifier.decode(body) do
+      {:ok, {file, code, debug}} ->
+        if is_nil(file) or (is_binary(file) and String.valid?(file)),
+          do: {:ok, {file, code, debug}},
+          else: {:error, {:damaged, "the name of its file is not text"}}
+
+      {:ok, _other} ->
+        {:error, {:damaged, "it is not a program"}}
+
+      {:error, why} ->
+        {:error, {:damaged, why}}
+    end
+  end
+
+  defp verified(code, debug, hash, limits) do
+    case Verifier.check(code, debug, limits) do
+      :ok ->
+        if hash(code) == hash,
+          do: :ok,
+          else: {:error, {:damaged, "its code is not the code that its hash was made of"}}
+
+      {:error, why} ->
+        {:error, {:damaged, why}}
+    end
+  end
+
+  # What the code uses must be in the dialect as it is now.
+  defp complete(code, dialect) do
+    needs = needs(code)
+    commands = Dialect.calls(dialect)
+    effects = Dialect.asks(dialect)
+    context = Map.new(dialect.context, fn {name, _type} -> {Atom.to_string(name), true} end)
+
+    atoms =
+      if dialect.atoms == :declared do
+        names = Dialect.names(dialect)
+        for name <- Verifier.atoms(code), not is_map_key(names, name), do: {:atom, name}
+      else
+        []
+      end
+
+    missing =
+      for(feature <- needs.features, feature not in dialect.features, do: {:feature, feature}) ++
+        for(
+          {name, arity} <- needs.commands,
+          not is_map_key(commands, {name, arity}),
+          do: {:command, name, arity}
+        ) ++
+        for(
+          {name, arity} <- needs.effects,
+          not is_map_key(effects, {name, arity}),
+          do: {:effect, name, arity}
+        ) ++
+        for(name <- needs.context, not is_map_key(context, name), do: {:context, name}) ++ atoms
+
+    if missing == [], do: :ok, else: {:error, {:missing, missing}}
+  end
 
   @doc false
   @spec code(t) :: {nodes :: tuple, functions :: tuple, main :: non_neg_integer, names :: map}

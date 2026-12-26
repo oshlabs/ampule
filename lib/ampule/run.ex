@@ -4,15 +4,20 @@ defmodule Ampule.Run do
 
   Every function of `Ampule` that runs a script returns the run with its outcome,
   and takes it again to go on. A run is plain data. It holds no process, no
-  reference and no function of the host, so it can be kept for as long as needed.
+  reference and no function of the host, so it can be kept for as long as needed,
+  and `Ampule.dump/2` turns it into a binary that can be stored.
 
-  > #### Keep a paused run in the process that made it {: .warning}
+  > #### A paused run stays in the process that made it {: .warning}
   >
-  > A paused run holds the values of the script as the BEAM stores them, and a part
-  > that is used in several places is stored once. Sending the run to another process,
-  > or writing it out with `:erlang.term_to_binary/1`, repeats such a part every time it
+  > A run holds the values of the script as the BEAM stores them, and a part that is
+  > used in several places is stored once. Sending such a value to another process,
+  > or writing it out with `:erlang.term_to_binary/1`, repeats that part every time it
   > is used, and a hostile script can make that very large out of very little.
-  > Storing a run in a way that measures it first is not built yet.
+  >
+  > A run that **waits** has been measured: what it holds is no larger written out
+  > than the limit `:value_parts` allows, so it can be sent. A run that is **paused**
+  > has not been measured. `Ampule.dump/2` measures before it writes anything, and is
+  > the way to move a paused run or to store it.
 
   ## Examples
 
@@ -23,19 +28,31 @@ defmodule Ampule.Run do
 
   """
 
+  alias Ampule.Dialect
   alias Ampule.Limits
   alias Ampule.Machine
   alias Ampule.Program
   alias Ampule.Report
+  alias Ampule.Request
 
   @enforce_keys [:program, :status, :limits, :state]
-  defstruct [:program, :status, :limits, :state, steps: 0]
+  defstruct [
+    :program,
+    :status,
+    :limits,
+    :state,
+    request: nil,
+    steps: 0,
+    effects: %{},
+    quotas: %{}
+  ]
 
   @typedoc ~S"""
-  What a run is doing: `:paused` when it can go on, `:done` when the script has
-  ended, `:failed` when it ended with an error.
+  What a run is doing: `:waiting` when it has asked the host for an effect, `:paused`
+  when it can go on at once, `:done` when the script has ended, `:failed` when it
+  ended with an error.
   """
-  @type status :: :paused | :done | :failed
+  @type status :: :waiting | :paused | :done | :failed
 
   @typedoc false
   @type kept :: {Machine.state(), debt :: integer} | {:done} | {:failed, Report.t()}
@@ -48,14 +65,21 @@ defmodule Ampule.Run do
 
   - `:program`: the program it runs.
   - `:status`: see `t:status/0`.
+  - `:request`: what a run that waits has asked the host for, and `nil` otherwise.
   - `:steps`: the steps it has used so far.
-  - `:limits`: its limits. `Ampule.grant/2` raises the steps of a paused run.
+  - `:effects`: how often it has asked for each effect.
+  - `:quotas`: how often it can ask for each effect that has a quota. A run starts with
+    the quotas of its dialect, and `Ampule.grant/2` raises them for one run.
+  - `:limits`: its limits. `Ampule.grant/2` raises the steps of one run.
   - `:state`: what the interpreter keeps.
   """
   @type t :: %__MODULE__{
           program: Program.t(),
           status: status,
+          request: Request.t() | nil,
           steps: non_neg_integer,
+          effects: %{atom => pos_integer},
+          quotas: %{atom => pos_integer},
           limits: Limits.t(),
           state: state
         }
@@ -78,13 +102,32 @@ defmodule Ampule.Run do
       status: :paused,
       limits: limits,
       state: {{machine, 0}, context},
-      steps: steps
+      steps: steps,
+      quotas: Dialect.quotas(program.dialect)
     }
   end
 
   @doc false
-  # What the interpreter keeps: for a paused run where it stands and the steps
-  # that its last call took beyond its own, for a failed run the report.
+  # A run as it was when it was stored: one that is paused, or one that waits
+  # with this request.
+  @spec restore(Program.t(), Limits.t(), map, map) :: t
+  def restore(%Program{} = program, %Limits{} = limits, context, kept)
+      when is_map(context) and is_map(kept) do
+    %__MODULE__{
+      program: program,
+      status: if(kept.request, do: :waiting, else: :paused),
+      limits: limits,
+      state: {{kept.machine, kept.debt}, context},
+      steps: kept.steps,
+      effects: kept.effects,
+      quotas: kept.quotas,
+      request: kept.request
+    }
+  end
+
+  @doc false
+  # What the interpreter keeps: for a run that can go on where it stands and the
+  # steps that its last call took beyond its own, for a failed run the report.
   @spec kept(t) :: kept
   def kept(%__MODULE__{state: {kept, _context}}), do: kept
 
@@ -97,5 +140,30 @@ defmodule Ampule.Run do
   @spec keep(t, status, kept, non_neg_integer) :: t
   def keep(%__MODULE__{state: {_kept, context}} = run, status, kept, steps)
       when is_integer(steps),
-      do: %{run | status: status, state: {kept, context}, steps: steps}
+      do: %{run | status: status, state: {kept, context}, steps: steps, request: nil}
+
+  @doc false
+  # The run asks for an effect and waits. The request gets the next number of
+  # the run.
+  @spec wait(t, kept, non_neg_integer, atom, [term], boolean) :: t
+  def wait(%__MODULE__{state: {_kept, context}} = run, kept, steps, effect, args, savepoint)
+      when is_integer(steps) and is_atom(effect) and is_list(args) do
+    effects = Map.update(run.effects, effect, 1, &(&1 + 1))
+
+    request = %Request{
+      id: effects |> Map.values() |> Enum.sum(),
+      effect: effect,
+      args: args,
+      savepoint: savepoint
+    }
+
+    %{
+      run
+      | status: :waiting,
+        state: {kept, context},
+        steps: steps,
+        effects: effects,
+        request: request
+    }
+  end
 end

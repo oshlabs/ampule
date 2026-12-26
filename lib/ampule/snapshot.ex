@@ -1,0 +1,879 @@
+defmodule Ampule.Snapshot do
+  @moduledoc false
+  # A run as a binary, and back.
+  #
+  # ## The form
+  #
+  #     "AMPR", the version of the form (1 byte), 0 or 1 (1 byte),
+  #     the hash of the program (32 bytes),
+  #     with 1: an HMAC with SHA-256 over all of the rest but that byte (32 bytes),
+  #     the state, in the external term format of Erlang
+  #
+  # The state is where the run stands, the context, the limits and the counters
+  # of the run. The program is not in it: a snapshot names its program by the
+  # hash, and the host keeps programs.
+  #
+  # ## Writing
+  #
+  # A value of a script is written in a form of its own, for two reasons.
+  #
+  # An atom is written as its name. What is an atom of the vocabulary today may
+  # be a script atom when the snapshot is read, and the other way round, and a
+  # name that no vocabulary has must never become an atom of the VM.
+  #
+  # Writing a value out repeats every part of it that is used in several places,
+  # and a script can make that huge out of very little. So the walk that makes
+  # the written form counts the parts as it goes and gives up at the limit,
+  # before the external term format sees anything.
+  #
+  #     a number, a text, nil, true, false     as they are
+  #     an atom of either kind                 {:a, name}
+  #     a list                                 a list
+  #     a tuple                                {:t, elements}
+  #     a map                                  {:m, [key, value, ...]}
+  #     a function value                       {:f, function, arity, [slot, value, ...]}
+  #
+  # A frame of the continuation is written without what the program says anyway:
+  # the arguments that are still to be worked on are in the node of the call.
+  #
+  # ## Reading
+  #
+  # A snapshot is text from a stranger until the opposite is shown. Reading
+  # starts with the signature when the host asks for that. Then the state is
+  # decoded with the option :safe, so that no atom is made, and nothing of what
+  # comes out is used before it is checked: every node that the state names
+  # exists and is of the kind that its frame needs, every value is one that a
+  # script can hold, the counters are numbers, and the whole has no more parts
+  # than the limit. What is handed back is made anew from what was read.
+  #
+  # Nothing in here raises because of what a snapshot holds.
+
+  import Bitwise, only: [bsl: 2, bsr: 2]
+  import Ampule.Walk, only: [is_key: 1, is_plain_map: 1]
+
+  alias Ampule.Command
+  alias Ampule.Function
+  alias Ampule.Limits
+  alias Ampule.Program
+  alias Ampule.Request
+  alias Ampule.Run
+  alias Ampule.Symbol
+  alias Ampule.Type
+
+  @magic "AMPR"
+  @format 1
+
+  # No counter and no limit of a stored run is larger than this.
+  @most bsl(1, 60)
+
+  @typedoc "Why a binary is not a run that can be loaded."
+  @type refusal ::
+          :not_a_snapshot
+          | {:format, non_neg_integer}
+          | :bad_signature
+          | {:unknown_program, binary}
+          | {:damaged, String.t()}
+
+  # ------------------------------------------------------------ measuring
+
+  @doc ~S"""
+  Counts the parts of what a run holds where it stands: its variables and its
+  continuation, as large as they are when they are written out.
+
+  Gives `:over` for more than `cap` parts, without walking further than that.
+  """
+  @spec measure(map, list, non_neg_integer) :: {:ok, non_neg_integer} | :over
+  def measure(env, k, cap) when is_map(env) and is_list(k) and is_integer(cap) do
+    with left when is_integer(left) <- variables(:maps.next(:maps.iterator(env)), cap),
+         left when is_integer(left) and left >= 0 <- frames(k, left) do
+      {:ok, cap - left}
+    else
+      _over -> :over
+    end
+  end
+
+  # A variable is a part, and so is a frame.
+  defp variables(:none, left), do: left
+  defp variables(_entry, left) when left <= 0, do: :over
+
+  defp variables({_slot, value, iterator}, left) do
+    case held(value, left - 1) do
+      left when is_integer(left) -> variables(:maps.next(iterator), left)
+      :over -> :over
+    end
+  end
+
+  defp frames([], left), do: left
+  defp frames(_frames, left) when left <= 0, do: :over
+
+  defp frames([frame | rest], left) do
+    case frame(frame, left - 1) do
+      left when is_integer(left) -> frames(rest, left)
+      :over -> :over
+    end
+  end
+
+  defp frame({:op2r, _id, value}, left), do: held(value, left)
+  defp frame({:ret, env, _call}, left), do: variables(:maps.next(:maps.iterator(env)), left)
+  defp frame({:interp, _id, _rest, parts, _size}, left), do: all(parts, left)
+
+  defp frame({kind, _id, _rest, values}, left) when kind in [:build, :args, :cargs, :eargs],
+    do: all(values, left)
+
+  defp frame({:applya, _id, function, _rest, values}, left), do: all([function | values], left)
+  defp frame(_frame, left), do: left
+
+  defp all([], left), do: left
+
+  defp all([value | values], left) do
+    case held(value, left) do
+      left when is_integer(left) -> all(values, left)
+      :over -> :over
+    end
+  end
+
+  # The parts of a value, as the counted walk counts them, with one difference:
+  # a function value stays inside its run, so it is counted and not refused.
+  defp held(_value, left) when left <= 0, do: :over
+  defp held(value, left) when is_binary(value), do: left - 1 - bsr(byte_size(value), 3)
+  defp held([], left), do: left - 1
+
+  defp held([head | tail], left) do
+    case held(head, left - 1) do
+      left when is_integer(left) -> held(tail, left)
+      :over -> :over
+    end
+  end
+
+  defp held(value, left) when is_tuple(value),
+    do: held_elements(value, 1, tuple_size(value), left - 1)
+
+  defp held(%Symbol{name: name}, left) when is_binary(name),
+    do: left - 1 - bsr(byte_size(name), 3)
+
+  defp held(%Function{env: env}, left) when is_map(env),
+    do: variables(:maps.next(:maps.iterator(env)), left - 1)
+
+  defp held(value, left) when is_plain_map(value),
+    do: held_entries(:maps.next(:maps.iterator(value)), left - 1)
+
+  defp held(_value, left), do: left - 1
+
+  defp held_elements(_tuple, index, size, left) when index > size, do: left
+
+  defp held_elements(tuple, index, size, left) do
+    case held(:erlang.element(index, tuple), left) do
+      left when is_integer(left) -> held_elements(tuple, index + 1, size, left)
+      :over -> :over
+    end
+  end
+
+  defp held_entries(:none, left), do: left
+
+  defp held_entries({key, value, iterator}, left) do
+    with left when is_integer(left) <- held(key, left),
+         left when is_integer(left) <- held(value, left) do
+      held_entries(:maps.next(iterator), left)
+    end
+  end
+
+  # ------------------------------------------------------------ writing
+
+  @doc ~S"""
+  Writes a run that waits or is paused, signed with `key` when there is one.
+
+  Gives `:over` for a run that holds more parts than its limit `:value_parts`
+  allows, which can only be a paused one: a run that waits was measured when it
+  began to wait.
+  """
+  @spec dump(Run.t(), binary | nil) :: {:ok, binary} | :over
+  def dump(%Run{} = run, key) when is_binary(key) or is_nil(key) do
+    {machine, debt} = Run.kept(run)
+    cap = run.limits.value_parts
+
+    # A paused run can hold far more than may be written. Its state is counted
+    # first, by the walk that builds nothing, so that a run which is refused
+    # costs no memory.
+    if storable?(machine, cap), do: written(run, machine, debt, cap, key), else: :over
+  end
+
+  # A run that waits was measured when it began to wait.
+  defp storable?({:wait, _id, _env, _k, _depth}, _cap), do: true
+  defp storable?({:eval, _id, env, k, _depth}, cap), do: measure(env, k, cap) != :over
+
+  defp storable?({:effect, _id, values, env, k, _depth}, cap),
+    do: storable?(all(values, cap), env, k)
+
+  defp storable?({:cont, _id, value, env, k, _depth}, cap),
+    do: storable?(held(value, cap), env, k)
+
+  defp storable?(:over, _env, _k), do: false
+  defp storable?(left, env, k), do: measure(env, k, left) != :over
+
+  defp written(run, machine, debt, cap, key) do
+    limits = run.limits
+
+    state =
+      {{limits.source_bytes, limits.run_steps, limits.call_depth, limits.value_bytes,
+        limits.integer_bits, limits.compare_parts, limits.value_parts}, run.steps, debt,
+       counts(run.effects), counts(run.quotas), put_context(Run.context(run), cap),
+       put_machine(machine, run.request, cap)}
+
+    {:ok, seal(run.program.hash, :erlang.term_to_binary(state, minor_version: 2), key)}
+  catch
+    :over -> :over
+  end
+
+  defp seal(hash, body, nil), do: <<@magic, @format, 0, hash::binary, body::binary>>
+
+  defp seal(hash, body, key),
+    do: <<@magic, @format, 1, hash::binary, mac(key, hash, body)::binary, body::binary>>
+
+  defp mac(key, hash, body), do: :crypto.mac(:hmac, :sha256, key, [@magic, @format, hash, body])
+
+  defp counts(counts),
+    do: counts |> Enum.sort() |> Enum.map(fn {name, count} -> {Atom.to_string(name), count} end)
+
+  # Every value of the context passed the door when the run began, each within
+  # the limit.
+  defp put_context(context, cap) do
+    context
+    |> Enum.sort()
+    |> Enum.flat_map(fn {name, value} ->
+      {value, left} = put(value, cap)
+      whole!(left)
+      [name, value]
+    end)
+  end
+
+  defp put_machine({:eval, id, env, k, _depth}, _request, cap) do
+    {env, left} = put_env(env, cap)
+    {k, left} = put_frames(k, left)
+    whole!(left)
+    {:eval, id, env, k}
+  end
+
+  defp put_machine({:effect, id, values, env, k, _depth}, _request, cap) do
+    {values, left} = put_all(values, cap)
+    {env, left} = put_env(env, left)
+    {k, left} = put_frames(k, left)
+    whole!(left)
+    {:effect, id, values, env, k}
+  end
+
+  defp put_machine({:cont, id, value, env, k, _depth}, _request, cap) do
+    {value, left} = put(value, cap)
+    {env, left} = put_env(env, left)
+    {k, left} = put_frames(k, left)
+    whole!(left)
+    {:cont, id, value, env, k}
+  end
+
+  # The arguments of the request were measured apart from what the run holds,
+  # when the request was made.
+  defp put_machine({:wait, id, env, k, _depth}, %Request{args: args}, cap) do
+    {args, left} = put_all(args, cap)
+    whole!(left)
+    {env, left} = put_env(env, cap)
+    {k, left} = put_frames(k, left)
+    whole!(left)
+    {:wait, id, args, env, k}
+  end
+
+  # The last part can take the count below zero.
+  defp whole!(left) when left >= 0, do: :ok
+  defp whole!(_left), do: throw(:over)
+
+  defp put_env(env, left), do: put_entries(:maps.next(:maps.iterator(env)), left)
+
+  defp put_entries(:none, left), do: {[], left}
+  defp put_entries(_entry, left) when left <= 0, do: throw(:over)
+
+  defp put_entries({slot, value, iterator}, left) do
+    {value, left} = put(value, left - 1)
+    {rest, left} = put_entries(:maps.next(iterator), left)
+    {[slot, value | rest], left}
+  end
+
+  defp put_frames([], left), do: {[], left}
+  defp put_frames(_frames, left) when left <= 0, do: throw(:over)
+
+  defp put_frames([frame | rest], left) do
+    {frame, left} = put_frame(frame, left - 1)
+    {rest, left} = put_frames(rest, left)
+    {[frame | rest], left}
+  end
+
+  defp put_frame({:op2r, id, value}, left) do
+    {value, left} = put(value, left)
+    {{:op2r, id, value}, left}
+  end
+
+  defp put_frame({:ret, env, call}, left) do
+    {env, left} = put_env(env, left)
+    {{:ret, env, call}, left}
+  end
+
+  defp put_frame({:interp, id, _rest, parts, _size}, left) do
+    {parts, left} = put_all(parts, left)
+    {{:interp, id, parts}, left}
+  end
+
+  defp put_frame({kind, id, _rest, values}, left) when kind in [:build, :args, :cargs, :eargs] do
+    {values, left} = put_all(values, left)
+    {{kind, id, values}, left}
+  end
+
+  defp put_frame({:applya, id, function, _rest, values}, left) do
+    {function, left} = put(function, left)
+    {values, left} = put_all(values, left)
+    {{:applya, id, function, values}, left}
+  end
+
+  defp put_frame(frame, left), do: {frame, left}
+
+  defp put_all([], left), do: {[], left}
+
+  defp put_all([value | values], left) do
+    {value, left} = put(value, left)
+    {values, left} = put_all(values, left)
+    {[value | values], left}
+  end
+
+  defp put(_value, left) when left <= 0, do: throw(:over)
+  defp put(value, left) when is_binary(value), do: {value, left - 1 - bsr(byte_size(value), 3)}
+  defp put(value, left) when is_number(value), do: {value, left - 1}
+
+  defp put(value, left) when value == nil or value == true or value == false,
+    do: {value, left - 1}
+
+  defp put(value, left) when is_atom(value), do: {{:a, Atom.to_string(value)}, left - 1}
+  defp put([], left), do: {[], left - 1}
+
+  defp put([head | tail], left) do
+    {head, left} = put(head, left - 1)
+    {tail, left} = put(tail, left)
+    {[head | tail], left}
+  end
+
+  defp put(value, left) when is_tuple(value) do
+    {elements, left} = put_all(Tuple.to_list(value), left - 1)
+    {{:t, elements}, left}
+  end
+
+  defp put(%Symbol{name: name}, left) when is_binary(name),
+    do: {{:a, name}, left - 1 - bsr(byte_size(name), 3)}
+
+  defp put(%Function{index: index, arity: arity, env: env}, left) do
+    {env, left} = put_env(env, left - 1)
+    {{:f, index, arity, env}, left}
+  end
+
+  defp put(value, left) when is_plain_map(value) do
+    {entries, left} = put_pairs(:maps.next(:maps.iterator(value)), left - 1)
+    {{:m, entries}, left}
+  end
+
+  defp put_pairs(:none, left), do: {[], left}
+
+  defp put_pairs({key, value, iterator}, left) do
+    {key, left} = put(key, left)
+    {value, left} = put(value, left)
+    {rest, left} = put_pairs(:maps.next(iterator), left)
+    {[key, value | rest], left}
+  end
+
+  # ------------------------------------------------------------ reading
+
+  @doc ~S"""
+  Reads a run from a binary.
+
+  `program` is the program of the run, or a function that gives the program with
+  a hash, or nil when it has none. With a `key`, a snapshot that is not signed
+  with that key is refused before anything of it is decoded.
+  """
+  @spec load(binary, Program.t() | (binary -> Program.t() | nil), binary | nil) ::
+          {:ok, Run.t()} | {:error, refusal}
+  def load(<<@magic, @format, signed, hash::binary-size(32), rest::binary>>, program, key)
+      when signed in [0, 1] do
+    with {:ok, body} <- body(signed, hash, rest, key),
+         {:ok, program} <- program(program, hash) do
+      read(body, program)
+    end
+  end
+
+  def load(<<@magic, format, _rest::binary>>, _program, _key) when format != @format,
+    do: {:error, {:format, format}}
+
+  def load(_other, _program, _key), do: {:error, :not_a_snapshot}
+
+  defp body(0, _hash, body, nil), do: {:ok, body}
+  defp body(0, _hash, _body, _key), do: {:error, :bad_signature}
+  defp body(1, _hash, <<_mac::binary-size(32), body::binary>>, nil), do: {:ok, body}
+
+  defp body(1, hash, <<mac::binary-size(32), body::binary>>, key) do
+    if :crypto.hash_equals(mac, mac(key, hash, body)),
+      do: {:ok, body},
+      else: {:error, :bad_signature}
+  end
+
+  defp body(1, _hash, _short, _key), do: {:error, :not_a_snapshot}
+
+  defp program(%Program{hash: hash} = program, hash), do: {:ok, program}
+  defp program(%Program{}, hash), do: {:error, {:unknown_program, hash}}
+
+  defp program(find, hash) when is_function(find, 1) do
+    case find.(hash) do
+      %Program{hash: ^hash} = program ->
+        {:ok, program}
+
+      nil ->
+        {:error, {:unknown_program, hash}}
+
+      other ->
+        raise ArgumentError,
+              "the function given to load/3 gives the program with the hash it is asked for, " <>
+                "or nil, got: #{inspect(other, limit: 5)}"
+    end
+  end
+
+  @spec damaged(String.t()) :: no_return
+  defp damaged(why), do: throw({:damaged, why})
+
+  # The checks below refuse with a reason. Should one of them fail in a way that
+  # nobody thought of, that is a refusal as well: a snapshot never makes load/3
+  # raise.
+  defp read(body, %Program{} = program) do
+    checked(body, program)
+  rescue
+    _exception -> {:error, {:damaged, "it is not a state that Ampule wrote"}}
+  catch
+    {:damaged, why} -> {:error, {:damaged, why}}
+    _kind, _reason -> {:error, {:damaged, "it is not a state that Ampule wrote"}}
+  end
+
+  defp checked(body, program) do
+    {limits, steps, debt, effects, quotas, context, machine} = shape(decode(body))
+    limits = limits(limits)
+    {nodes, _functions, _main, names} = Program.code(program)
+
+    # A run holds what its script writes out, which is within the limits that
+    # the program was compiled with, and what it makes, which is within its own.
+    # The two differ when the host gives one run limits of its own. So a value
+    # is checked against the larger of the two.
+    written = program.dialect.limits
+
+    d = %{
+      nodes: nodes,
+      names: names,
+      made: made(nodes),
+      bytes: max(limits.value_bytes, written.value_bytes),
+      whole: bsl(1, max(limits.integer_bits, written.integer_bits)),
+      depth: limits.call_depth
+    }
+
+    known = Map.new(program.dialect.effects, &{Atom.to_string(&1.name), &1.name})
+    effects = counted(effects, known, "an effect that was asked for")
+    {machine, args} = machine(machine, d, limits.value_parts)
+
+    kept = %{
+      machine: machine,
+      debt: count(debt, "the steps that are owed"),
+      steps: count(steps, "the steps"),
+      effects: effects,
+      quotas: counted(quotas, known, "a quota"),
+      request: request(machine, args, effects, d)
+    }
+
+    {:ok, Run.restore(program, limits, context(context, program, d, limits.value_parts), kept)}
+  end
+
+  defp decode(<<131, 80, _rest::binary>>), do: damaged("it is compressed")
+
+  defp decode(body) do
+    {term, used} = :erlang.binary_to_term(body, [:safe, :used])
+    if used == byte_size(body), do: term, else: damaged("there are bytes after its end")
+  rescue
+    ArgumentError -> damaged("it cannot be decoded")
+  end
+
+  defp shape({_limits, _steps, _debt, _effects, _quotas, _context, _machine} = state), do: state
+  defp shape(_other), do: damaged("it is not the state of a run")
+
+  defp limits(
+         {source_bytes, run_steps, call_depth, value_bytes, integer_bits, compare_parts,
+          value_parts}
+       ) do
+    limits = %Limits{
+      source_bytes: source_bytes,
+      run_steps: run_steps,
+      call_depth: call_depth,
+      value_bytes: value_bytes,
+      integer_bits: integer_bits,
+      compare_parts: compare_parts,
+      value_parts: value_parts
+    }
+
+    if Limits.valid?(limits), do: limits, else: damaged("a limit is not a limit")
+  end
+
+  defp limits(_other), do: damaged("the limits are not limits")
+
+  defp count(count, _what) when is_integer(count) and count >= 0 and count < @most, do: count
+  defp count(_other, what), do: damaged("#{what} are not a count")
+
+  # The counters of the effects, by the names that the dialect has now.
+  defp counted(counts, known, what) when is_list(counts) do
+    counted =
+      Map.new(counts, fn
+        {name, count}
+        when is_map_key(known, name) and is_integer(count) and count > 0 and count < @most ->
+          {Map.fetch!(known, name), count}
+
+        _other ->
+          damaged("#{what} is not an effect of the dialect with a count")
+      end)
+
+    if map_size(counted) == length(counts),
+      do: counted,
+      else: damaged("#{what} is there twice")
+  end
+
+  defp counted(_other, _known, what),
+    do: damaged("#{what} is not an effect of the dialect with a count")
+
+  # The functions that the program makes function values of, with the number of
+  # their arguments.
+  defp made(nodes) do
+    for {:fn, index, arity, _kept} <- Tuple.to_list(nodes), into: %{}, do: {index, arity}
+  end
+
+  # The values of the context that the dialect still declares, each checked
+  # against its type. The program must find every name that it reads.
+  defp context(stored, program, d, cap) do
+    types = Map.new(program.dialect.context, fn {name, type} -> {Atom.to_string(name), type} end)
+    context = context(stored, types, d, cap, %{})
+
+    case Enum.find(program.needs.context, &(not is_map_key(context, &1))) do
+      nil -> context
+      name -> damaged("the context has no value for @#{name}, which the program reads")
+    end
+  end
+
+  defp context([], _types, _d, _cap, context), do: context
+
+  defp context([name, value | rest], types, d, cap, context) when is_binary(name) do
+    {value, left} = get(value, cap, d)
+    full!(left)
+
+    cond do
+      is_map_key(context, name) ->
+        damaged("the context has a name twice")
+
+      not is_map_key(types, name) ->
+        context(rest, types, d, cap, context)
+
+      Type.check(Map.fetch!(types, name), value) ->
+        context(rest, types, d, cap, Map.put(context, name, value))
+
+      true ->
+        damaged("the context has a value for @#{name} that is not of its type")
+    end
+  end
+
+  defp context(_other, _types, _d, _cap, _context),
+    do: damaged("the context is not names with values")
+
+  # Where the run stands. Gives the state of the machine, and for a run that
+  # waits the arguments of its request.
+  defp machine({:eval, id, env, k}, d, cap) do
+    _node = node!(id, d)
+    {env, left} = get_env(env, cap, d)
+    {k, depth, left} = get_frames(k, left, d)
+    full!(left)
+    {{:eval, id, env, k, depth}, nil}
+  end
+
+  defp machine({:effect, id, values, env, k}, d, cap) do
+    {_effect, ids} = effect!(id, d)
+    {values, left} = get_all(values, cap, d)
+    if length(values) != length(ids), do: damaged("an effect has the wrong number of arguments")
+    {env, left} = get_env(env, left, d)
+    {k, depth, left} = get_frames(k, left, d)
+    full!(left)
+    {{:effect, id, values, env, k, depth}, nil}
+  end
+
+  defp machine({:cont, id, value, env, k}, d, cap) do
+    {{_name, _params, _defaults, type, _savepoint, _label}, _ids} = effect!(id, d)
+    {value, left} = get(value, cap, d)
+    if not Type.check(type, value), do: damaged("the answer to an effect is not of its type")
+    {env, left} = get_env(env, left, d)
+    {k, depth, left} = get_frames(k, left, d)
+    full!(left)
+    {{:cont, id, value, env, k, depth}, nil}
+  end
+
+  defp machine({:wait, id, args, env, k}, d, cap) do
+    {{_name, params, _defaults, _type, _savepoint, _label}, _ids} = effect!(id, d)
+    {args, left} = get_all(args, cap, d)
+    full!(left)
+
+    if not (length(args) == length(params) and
+              match?({:ok, _left}, Command.arguments(params, args, cap))),
+       do: damaged("the arguments of the request are not what the effect declares")
+
+    {env, left} = get_env(env, cap, d)
+    {k, depth, left} = get_frames(k, left, d)
+    full!(left)
+    {{:wait, id, env, k, depth}, args}
+  end
+
+  defp machine(_other, _d, _cap), do: damaged("it does not say where the run stands")
+
+  # The request of a run that waits is made again from what the snapshot says:
+  # the effect of the node, the arguments, and the number, which is how many
+  # requests the run has made.
+  defp request({:wait, id, _env, _k, _depth}, args, effects, d) do
+    {{name, _params, _defaults, _type, savepoint, _label}, _ids} = effect!(id, d)
+
+    if not is_map_key(effects, name),
+      do: damaged("the run waits for an effect that it has not asked for")
+
+    %Request{
+      id: effects |> Map.values() |> Enum.sum(),
+      effect: name,
+      args: args,
+      savepoint: savepoint
+    }
+  end
+
+  defp request(_machine, _args, _effects, _d), do: nil
+
+  defp full!(left) when left >= 0, do: :ok
+  defp full!(_left), do: damaged("the run holds more parts than its limit")
+
+  defp node!(id, %{nodes: nodes}) when is_integer(id) and id >= 0 and id < tuple_size(nodes),
+    do: elem(nodes, id)
+
+  defp node!(_id, _d), do: damaged("it names a node that the program does not have")
+
+  defp effect!(id, d) do
+    case node!(id, d) do
+      {:effect, effect, ids} -> {effect, ids}
+      _other -> damaged("it names a node that is not a call of an effect")
+    end
+  end
+
+  defp get_env(entries, left, d), do: get_entries(entries, left, d, %{})
+
+  defp get_entries([], left, _d, env), do: {env, left}
+  defp get_entries(_entries, left, _d, _env) when left <= 0, do: full!(-1)
+
+  defp get_entries([slot, value | rest], left, d, env)
+       when is_integer(slot) and slot >= 0 and slot < @most and not is_map_key(env, slot) do
+    {value, left} = get(value, left - 1, d)
+    get_entries(rest, left, d, Map.put(env, slot, value))
+  end
+
+  defp get_entries(_other, _left, _d, _env),
+    do: damaged("the variables are not slots with values")
+
+  # Gives the frames, how deep the calls are nested, and what is left of the count.
+  defp get_frames(frames, left, d) do
+    {frames, depth, left} = get_frames(frames, left, d, [], 0)
+    if depth > d.depth, do: damaged("the calls are nested deeper than the limit")
+    {frames, depth, left}
+  end
+
+  defp get_frames([], left, _d, frames, depth), do: {:lists.reverse(frames), depth, left}
+  defp get_frames(_frames, left, _d, _done, _depth) when left <= 0, do: full!(-1)
+
+  defp get_frames([frame | rest], left, d, frames, depth) do
+    {frame, left} = get_frame(frame, left - 1, d)
+    depth = if elem(frame, 0) == :ret, do: depth + 1, else: depth
+    get_frames(rest, left, d, [frame | frames], depth)
+  end
+
+  defp get_frames(_other, _left, _d, _frames, _depth),
+    do: damaged("the continuation is not a list of frames")
+
+  defp get_frame({:seq, id, next} = frame, left, d) do
+    case node!(id, d) do
+      {:seq, ids} when is_integer(next) and next >= 2 and next <= tuple_size(ids) -> {frame, left}
+      _other -> damaged("a frame does not fit its node")
+    end
+  end
+
+  defp get_frame({kind, id} = frame, left, d)
+       when kind in [:match, :if, :case, :op1, :op2l, :logic, :field, :applyf] do
+    if fits?(kind, node!(id, d)),
+      do: {frame, left},
+      else: damaged("a frame does not fit its node")
+  end
+
+  defp get_frame({:op2r, id, value}, left, d) do
+    if not fits?(:op2l, node!(id, d)), do: damaged("a frame does not fit its node")
+    {value, left} = get(value, left, d)
+    {{:op2r, id, value}, left}
+  end
+
+  defp get_frame({:ret, env, call}, left, d) do
+    if not fits?(:ret, node!(call, d)), do: damaged("a frame does not fit its node")
+    {env, left} = get_env(env, left, d)
+    {{:ret, env, call}, left}
+  end
+
+  # The pieces of a text that is being put together.
+  defp get_frame({:interp, id, parts}, left, d) do
+    case node!(id, d) do
+      {:interp, ids} when is_list(parts) and length(parts) < length(ids) ->
+        {size, left} = pieces(parts, 0, left, d)
+        {{:interp, id, Enum.drop(ids, length(parts) + 1), Enum.map(parts, &whole/1), size}, left}
+
+      _other ->
+        damaged("a frame does not fit its node")
+    end
+  end
+
+  defp get_frame({kind, id, values}, left, d) when kind in [:build, :args, :cargs, :eargs] do
+    ids = parts!(kind, node!(id, d))
+    {values, left} = get_all(values, left, d)
+
+    if length(values) >= length(ids),
+      do: damaged("a frame has more values than its node has parts")
+
+    {{kind, id, Enum.drop(ids, length(values) + 1), values}, left}
+  end
+
+  defp get_frame({:applya, id, function, values}, left, d) do
+    ids = parts!(:applya, node!(id, d))
+    {function, left} = get(function, left, d)
+    {values, left} = get_all(values, left, d)
+
+    if length(values) >= length(ids),
+      do: damaged("a frame has more values than its node has parts")
+
+    {{:applya, id, function, Enum.drop(ids, length(values) + 1), values}, left}
+  end
+
+  defp get_frame(_other, _left, _d),
+    do: damaged("the continuation has something that is not a frame")
+
+  defp fits?(:match, {:match, _pattern, _value}), do: true
+  defp fits?(:if, {:if, _condition, _then, _otherwise}), do: true
+  defp fits?(:case, {:case, _subject, _clauses}), do: true
+  defp fits?(:op1, {:op1, _operator, _operand}), do: true
+  defp fits?(:op2l, {:op2, _operator, _left, _right}), do: true
+  defp fits?(:logic, {logic, _left, _right}), do: logic in [:and, :or, :andalso, :orelse]
+  defp fits?(:field, {:field, _map, _key}), do: true
+  defp fits?(:applyf, {:apply, _function, _args, _tail?}), do: true
+  defp fits?(:ret, {:call, _function, _args, _tail?}), do: true
+  defp fits?(:ret, {:apply, _function, _args, _tail?}), do: true
+  defp fits?(_kind, _node), do: false
+
+  # The nodes that a frame of this kind works through.
+  defp parts!(:build, {kind, ids}) when kind in [:tuple, :list, :cons, :map, :update], do: ids
+  defp parts!(:args, {:call, _function, ids, _tail?}), do: ids
+  defp parts!(:cargs, {:command, _command, ids}), do: ids
+  defp parts!(:eargs, {:effect, _effect, ids}), do: ids
+  defp parts!(:applya, {:apply, _function, ids, _tail?}), do: ids
+  defp parts!(_kind, _node), do: damaged("a frame does not fit its node")
+
+  # Gives the bytes of the pieces together and what is left of the count.
+  defp pieces([], size, left, d) when size <= d.bytes, do: {size, left}
+
+  defp pieces([piece | rest], size, left, d) when is_binary(piece) and left > 0,
+    do: pieces(rest, size + byte_size(piece), left - 1 - bsr(byte_size(piece), 3), d)
+
+  defp pieces(_other, _size, _left, _d),
+    do: damaged("the pieces of a text are not text within the limits")
+
+  defp get_all([], left, _d), do: {[], left}
+
+  defp get_all([value | values], left, d) do
+    {value, left} = get(value, left, d)
+    {values, left} = get_all(values, left, d)
+    {[value | values], left}
+  end
+
+  defp get_all(_other, _left, _d), do: damaged("a list of values is not a list")
+
+  # A value, made anew from what was read, with what is left of the count.
+  defp get(_term, left, _d) when left <= 0, do: full!(-1)
+
+  defp get(term, left, d) when is_integer(term) do
+    if term < d.whole and term > -d.whole,
+      do: {term, left - 1},
+      else: damaged("a whole number is over the limit")
+  end
+
+  defp get(term, left, _d) when is_float(term), do: {term, left - 1}
+
+  defp get(term, left, d) when is_binary(term) do
+    if byte_size(term) <= d.bytes,
+      do: {whole(term), left - 1 - bsr(byte_size(term), 3)},
+      else: damaged("a text is over the limit")
+  end
+
+  defp get(term, left, _d) when term == nil or term == true or term == false,
+    do: {term, left - 1}
+
+  defp get({:a, name}, left, d) do
+    cond do
+      not Symbol.name?(name) -> damaged("an atom has no name")
+      is_map_key(d.names, name) -> {Map.fetch!(d.names, name), left - 1}
+      true -> {%Symbol{name: whole(name)}, left - 1 - bsr(byte_size(name), 3)}
+    end
+  end
+
+  defp get([], left, _d), do: {[], left - 1}
+
+  defp get([head | tail], left, d) when is_list(tail) do
+    {head, left} = get(head, left - 1, d)
+    {tail, left} = get(tail, left, d)
+    {[head | tail], left}
+  end
+
+  defp get({:t, elements}, left, d) do
+    {elements, left} = get_all(elements, left - 1, d)
+    {:erlang.list_to_tuple(elements), left}
+  end
+
+  defp get({:m, entries}, left, d) do
+    {pairs, left} = get_pairs(entries, left - 1, d, [])
+    map = :maps.from_list(pairs)
+
+    if map_size(map) == length(pairs),
+      do: {map, left},
+      else: damaged("a map has a key twice")
+  end
+
+  defp get({:f, index, arity, entries}, left, d) do
+    if not (is_map_key(d.made, index) and Map.fetch!(d.made, index) == arity),
+      do: damaged("a function value is of a function that the program does not make")
+
+    {env, left} = get_env(entries, left - 1, d)
+    {%Function{index: index, arity: arity, env: env}, left}
+  end
+
+  defp get(_other, _left, _d), do: damaged("it holds something that a script cannot hold")
+
+  defp get_pairs([], left, _d, pairs), do: {pairs, left}
+
+  defp get_pairs([key, value | rest], left, d, pairs) do
+    {key, left} = get(key, left, d)
+    if not is_key(key), do: damaged("a map has a key that is not a number, an atom or a text")
+    {value, left} = get(value, left, d)
+    get_pairs(rest, left, d, [{key, value} | pairs])
+  end
+
+  defp get_pairs(_other, _left, _d, _pairs), do: damaged("a map is not keys with values")
+
+  # A text that is a slice of the snapshot would keep all of it in memory.
+  defp whole(text) do
+    if :binary.referenced_byte_size(text) > byte_size(text),
+      do: :binary.copy(text),
+      else: text
+  end
+end

@@ -8,13 +8,16 @@ defmodule Ampule.CompilerFuzzTest do
   #   - a diagnostic is one line of text of limited length, its place is in the
   #     text, and nothing of the inner workings shows in it;
   #   - the same text gives the same program;
-  #   - a program that it lets through runs under the rules of the interpreter.
+  #   - a program that it lets through runs under the rules of the interpreter;
+  #   - and that program comes back as it was when it is stored and loaded.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
   alias Ampule.Diagnostic
+  alias Ampule.Program
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
+  alias Ampule.Test.Host
   alias Ampule.Test.Toolbox
 
   @moduletag :fuzz
@@ -55,16 +58,19 @@ defmodule Ampule.CompilerFuzzTest do
     Fuzz.first_broken([
       {"the same text gave another program", fn -> again.hash != program.hash end},
       {"the same text gave other code", fn -> again.code != program.code end},
-      {"the program does not run by the rules", fn -> not runs?(program) end}
+      {"the program does not run by the rules", fn -> not runs?(program) end},
+      {"the program came back as another program after it was stored",
+       fn -> Program.load(Program.dump(program), Toolbox) != {:ok, program} end}
     ])
   end
 
   defp runs?(program) do
     limits = [run_steps: 3_000, call_depth: 100, value_bytes: 10_000]
 
-    case Ampule.run(program, limits: limits, context: Toolbox.context()) do
+    case Host.drive(Ampule.run(program, limits: limits, context: Toolbox.context())) do
       {:done, _value, _run} -> true
       {:paused, :budget, _run} -> true
+      {:paused, {:quota, :notify}, _run} -> true
       {:error, error, _run} -> error.reason != :internal
       _other -> false
     end

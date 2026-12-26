@@ -1,7 +1,9 @@
 defmodule Ampule.Test.Toolbox do
   @moduledoc ~S"""
   A dialect for the tests of dialects: commands with every kind of type, commands that
-  fail in every way, a context and a vocabulary.
+  fail in every way, effects, a context and a vocabulary.
+
+  `Ampule.Test.Host` answers its effects.
 
   A command that says so in its doc sends `{:ran, name, arguments}` to the process it
   runs in, which is the process that runs the script. A test can then see whether the
@@ -204,4 +206,24 @@ defmodule Ampule.Test.Toolbox do
       _other -> :ok
     end
   end
+
+  @doc "Asks the host a question."
+  defeffect ask(question :: text(max: 100)) :: text(max: 200)
+
+  @doc "Asks the host for a number between two others."
+  defeffect pick(low :: -1000..1000, high :: -1000..1000 \\ 100) :: integer
+
+  @doc "Tells somebody something. One run can do this three times."
+  defeffect notify(to :: text(max: 50), message :: text(max: 500) \\ "hello") :: :ok, quota: 3
+
+  @doc "Lets a person look at a document. A run is stored while it waits here."
+  defeffect review(document :: map, group :: text(max: 64) \\ "editors") ::
+              {:approved, text} | {:rejected, text},
+            savepoint: true
+
+  @doc "A place to store the run."
+  defeffect checkpoint() :: nil, savepoint: true
+
+  @doc "Hands anything to the host, and takes anything back."
+  defeffect fetch(what :: any) :: any
 end

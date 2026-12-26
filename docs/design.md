@@ -191,7 +191,7 @@ alice = %SIP.URI{user: "alice", host: "example.com"}
 ### 4.4 Storing a run and continuing it
 
 ```elixir
-snapshot = Ampule.dump(run)
+{:ok, snapshot} = Ampule.dump(run)
 # The host writes the binary to its database. The process, or the node, may stop now.
 
 {:ok, run} = Ampule.load(snapshot, program)
@@ -200,6 +200,8 @@ snapshot = Ampule.dump(run)
 ```
 
 **Measured.** In the trial, a run that waits inside a function with three variables, one of them a `SIP.URI`, was stored as 399 bytes. Another run, parked on a review and stored as 141 bytes, was continued in a second Erlang VM that was started separately, to show that a snapshot holds nothing that belongs to the VM which made it.
+
+**Built.** The library has this as a test. A flow of documents parks at a review. The program and the signed run are written to files, 439 bytes for the run with the document in its context. A second Erlang VM, which is given the files and has compiled and run nothing, loads both and finishes the run. A second test stores a run at each of its stops, more than 150 of them, and loads them all in such a VM.
 
 ### 4.5 An event
 
@@ -602,7 +604,8 @@ An effect has no body. When a script calls one, the interpreter stops and return
 - **The answer** is checked at the door and against the declared type when the host gives it.
 - **`quota: n`** limits how often one run can ask for this effect (section 9.2).
 - **`savepoint: true`** says that a run is stored when it waits here (section 8.4).
-- **A parameter can have a default,** written with `\\` as in Elixir.
+- **A parameter can have a default,** written with `\\` as in Elixir. Only the last parameters can have one. The default is a value of the host: it is checked against the type of the parameter when the dialect is compiled, and the request holds it like an argument that the script wrote. **(B32)**
+- **A name with a number of arguments is a command or an effect, not both.** An effect with defaults takes its name with every number of arguments that a call can have.
 
 A dialect that wants to let script authors decide where a run is stored declares an effect for it and answers it at once:
 
@@ -809,7 +812,7 @@ The options of `Ampule.compile/3` are `file:`, the name that diagnostics and rep
 
 ### 7.2 The program
 
-A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use one program at the same time, and it can be stored with `Ampule.Program.dump/1` and read back with `Ampule.Program.load/2`.
+A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use one program at the same time, and it can be stored with `Ampule.Program.dump/1` and read back with `Ampule.Program.load/3`.
 
 | Part | Content |
 |---|---|
@@ -823,13 +826,21 @@ A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use 
 | `warnings` | diagnostics that did not stop the compilation |
 | `format` | the version of the stored form |
 
+**A stored program (B38)** holds the version of its form, the hash, the name of the file, the code with every atom as its name, and what error reports need. It does not hold the dialect or the limits. `Ampule.Program.load/3` is given the dialect, and links the code to it as compiling does.
+
+Loading a program is a border, like loading a snapshot (section 8.6). The binary is decoded without making an atom. Every node, pattern, clause and function of the code is checked for its form and for what it refers to, and what is written out in it against the limits. The hash is made again from the code and compared. What the program needs is compared with the dialect. A program that is refused comes with a reason: `:not_a_program`, `{:format, version}`, `{:damaged, why}` or `{:missing, list}`. Nothing a stored program holds makes `load/3` raise.
+
+**The hash is not a signature.** Whoever can change a stored program can make the hash of the changed code. What protects the host is the check of the code: code that passes it can do nothing that a script could not do, under the same limits. A host that must know that a program is the one it compiled keeps it where script authors cannot write, or keeps the text and compiles it again.
+
+**Measured.** A script that compiles in 161 µs is stored in 6 µs as 1,532 bytes and loaded in 37 µs.
+
 ### 7.3 Identity
 
 - **The hash covers what the program does:** the nodes, the function table, the entries and handlers, and the names it needs from the dialect. It does not cover places in the text or names of variables. **(P11)** Formatting a script again or changing a comment gives the same hash, and any change of meaning gives another.
 - **Compiling is repeatable.** The same text, the same modules, the same dialect and the same Ampule version give the same program.
-- **A program lists what it needs from its dialect:** the commands and effects it calls with their number of arguments, the events it handles, the structs and fields it uses, the features, the context names. When a stored program is loaded, the list is checked against the dialect as it is at that moment. **(P11)** A dialect can therefore grow while runs wait. Taking away or changing something that a stored program uses is reported when the program is loaded, with the list of what is missing.
+- **A program lists what it needs from its dialect:** the commands and effects it calls with their number of arguments, the events it handles, the structs and fields it uses, the features, the context names, and its atoms when the dialect declares its atoms. When a stored program is loaded, the list is checked against the dialect as it is at that moment. **(P11)** A dialect can therefore grow while runs wait. Taking away or changing something that a stored program uses is reported when the program is loaded, with the list of what is missing.
 - **Atoms are stored as names.** A stored program and a stored run keep every atom as its name and give it its form again when loaded. The vocabulary can therefore change between storing and loading.
-- **The compiler gives every atom as its name, and the hash is made of that form.** **(B14)** A last pass, linking, gives each name its form in the dialect of the program: the Elixir atom for a name in the vocabulary, a script atom for any other. The same script has the same hash in every dialect, and the code that is hashed holds no atom that comes from a script.
+- **The compiler gives every atom as its name, and the hash is made of that form.** **(B14)** A last pass, linking, gives each name its form in the dialect of the program: the Elixir atom for a name in the vocabulary, a script atom for any other. The same script has the same hash in every dialect, and the code that is hashed holds no atom that comes from a script. Linking can be undone, which is how a program is stored. For that, `:nil`, `:true` and `:false` compile to the same code as `nil`, `true` and `false`, which they are in Elixir. **(B39)**
 - **The hash is a SHA-256** over the code in Erlang's external term format, with the version of that format fixed and with the version of the form of the code. The code holds tuples, lists, numbers, text and a fixed set of atoms. It holds no maps, because the order of a map in that format is not fixed. **(B5)**
 
 ### 7.4 Diagnostics
@@ -884,7 +895,7 @@ The interpreter is used through pure functions. They start no process, send no m
 | `Ampule.resume(run, answer, opts)` | waits | answers the request and runs on |
 | `Ampule.signal(run, event, value, opts)` | waits | delivers an event and runs on |
 | `Ampule.continue(run, opts)` | is paused | runs on |
-| `Ampule.grant(run, opts)` | is paused | adds to its budget: `steps: n`, or `quota: [notify: n]` for an effect |
+| `Ampule.grant(run, opts)` | is paused or waits | adds to its budget: `steps: n`, or `quota: [notify: n]` for an effect |
 
 Each of the first four returns an outcome:
 
@@ -924,14 +935,18 @@ end)
 
 A call to a command is worked off inside the interpreter (section 6.2). A call to an effect ends the call of the interpreter:
 
-1. The arguments are checked, and the quota of the effect is counted.
-2. The request gets the next number of the run: 1, 2, 3 and so on.
-3. The interpreter returns `{:waiting, %Ampule.Request{id: 7, effect: :ring, args: [...], savepoint: false}, run}`.
-4. The host performs the effect and calls `Ampule.resume/3` with the answer. The answer passes the door and is checked against the type of the effect.
+1. The arguments are worked out and checked, like those of a command.
+2. The quota of the effect is looked at. A run that has used it up pauses here. It keeps the arguments, and goes on from this point when the host has raised the quota. **(B33)**
+3. What the run holds is measured (section 8.6). A run that holds more than can be stored ends with the error `:state_too_large`.
+4. The request gets the next number of the run: 1, 2, 3 and so on. The number is the count of the requests that the run has made. **(B31)**
+5. The interpreter returns `{:waiting, %Ampule.Request{id: 7, effect: :ring, args: [...], savepoint: false}, run}`.
+6. The host performs the effect and calls `Ampule.resume/3` with the answer. The answer passes the door and is checked against the type of the effect. It costs the run a step for every part.
 
-An answer that is refused ends the run with an error at the place where the script waits, for instance `the answer of the host cannot be handed to a script: :process_identifier`. **(P17)** What was stored before stays valid (8.4).
+An answer that is refused ends the run with the error `:bad_answer` at the place where the script waits, for instance `the answer of the host cannot be handed to a script: :process_identifier`. **(P17)** What was stored before stays valid (8.4). The author of the script is shown that the host gave an answer that cannot be used, and the host developer is shown the answer.
 
-**Measured.** One resume in the same process costs 0.3 to 0.5 µs on top of the steps of the script.
+`Ampule.eval/2` has nobody who answers. A script that asks for an effect in it, or goes over a quota, ends with the error `:no_host`. **(B34)**
+
+**Measured.** One resume in the same process costs 0.3 to 0.5 µs on top of the steps of the script. In the library, a request that `Ampule.drive/3` answers costs 0.65 µs on top of the steps around it: a loop of 10,000 rounds takes 2.2 ms, and 8.7 ms when each round asks the host.
 
 ### 8.4 Waits, savepoints and starting again
 
@@ -989,7 +1004,9 @@ end
 
 `Ampule.dump/2` turns a run into a binary, and `Ampule.load/3` turns the binary and the program back into a run. **(P19)** In place of the program, `load/3` also takes a function from a hash to the program with that hash, for a host that keeps several versions.
 
-A snapshot holds the version of its format, the hash of the program, the state of the machine (node numbers, variables, continuation), the context, the counters (steps used, effects asked for, the next request number), the limits and the request that is open. It does not hold the program. The host keeps programs by their hash.
+A snapshot holds the version of its format, the hash of the program, the state of the machine (node numbers, variables, continuation), the context, the counters (steps used, effects asked for), the quotas, the limits and the arguments of the request that is open. It does not hold the program. The host keeps programs by their hash.
+
+**The form. (B37)** Four bytes that say what it is, `AMPR`. One byte for the version of the form. One byte that says whether it is signed. The 32 bytes of the hash. The 32 bytes of the signature, when there is one. Then the state, in Erlang's external term format. A value of a script is written in a form of its own: an atom of either kind as its name, and a tuple, a map and a function value each as a tagged tuple with a list. So no atom that comes from a script is in the binary, and no map, whose order in that format is not fixed.
 
 **Why snapshots are small.** The code is referred to by number, so a snapshot holds only values and node numbers.
 
@@ -999,11 +1016,25 @@ A snapshot holds the version of its format, the hash of the program, the state o
 
 **Measured.** A value of 4,000 words in memory became 4.2 MB when written out. A tuple that holds itself twice, 22 levels deep, is 33 MB written out.
 
+**A run that waits can always be stored. (B35)** What a run holds is measured when it asks for an effect, before the request is made: its variables and its calls, as large as they are written out, against the limit `value_parts`. The arguments of the request are measured apart, like those of a command. A run that holds more ends with the error `:state_too_large`. The walk is charged to the run, one step for every 4 parts. A run that waits is therefore never larger than the limit when it is written out or sent to another process, and `dump/2` does not fail on it. The alternative is to measure only when a run is stored. A host would then learn that a run cannot be stored after the request has gone out. The price is that a script cannot wait while it holds more than `value_parts`, so a dialect that sets that limit low sets it for waits as well.
+
+**A paused run is measured when it is stored. (B30)** It holds whatever its script was working on. `dump/2` counts first, with a walk that builds nothing, and gives `{:error, error}` with the reason `:state_too_large` for a run that holds too much. The run is as it was, and can go on to a place where it waits. So `dump/2` returns `{:ok, binary}` or that error. It raises for a run that has ended, which is a mistake of the host.
+
+**Measured.** A run that waits with one variable is written out in under 1 µs, as 203 bytes, and read back in 1.3 µs. One that waits with 5,000 rows in a variable is 484 KB, written out in 2 ms and read back in 6 ms. The signature adds 0.4 ms to each.
+
+**Measured.** Under the limit of 100,000 parts, a run that held nested tuples up to that limit was 476 KB written out. Writing it fitted into a process limited to 8 MB of memory, and writing it and reading it back into one limited to 32 MB. Refusing a paused run that holds a tuple of 2^60 parts fitted into 2 MB. Before `dump/2` counted first, a refusal built up to the limit and needed 32 MB.
+
 **Loading is a border.** `Ampule.load/3` treats every snapshot as text from a stranger and checks it in full. A signature proves in addition that the host wrote it.
 
 - It is decoded with the `:safe` option. That alone is not enough: in the trial, `binary_to_term` with `:safe` still decoded a callable `&System.halt/0`.
-- So everything is checked: the format version, that the hash is the hash of the given program, that every node number exists and is of the right kind for its frame, that every value passes the door (which also puts atoms into their form and checks structs against their shape and the host's check), and that the counters are within the limits.
-- `Ampule.dump(run, sign: key)` adds a signature (HMAC with SHA-256) and `Ampule.load(binary, program, verify: key)` checks it first. A host that keeps snapshots where a script author could change them must sign them.
+- So everything is checked: the format version, that the hash is the hash of the given program, that every node number exists and is of the right kind for its frame, that every value passes the door (which also puts atoms into their form and checks structs against their shape and the host's check), that the limits are limits (section 9.7), that the counters are numbers within them, and that the whole has no more parts than the limit. The run that is handed back is made anew from what was read.
+- **A value is checked against the larger of two limits:** that of the run and that of the program. A run holds what its script writes out, which is within the limits that the program was compiled with, and what it makes, which is within its own. The two differ when the host gives one run limits of its own. **(B41)**
+- **The context is checked against the dialect as it is now.** A name that the dialect no longer declares is dropped. A name that the program reads must be there, with a value of its type.
+- **A compressed binary is refused.** Its size says nothing about the size of what it holds.
+- `Ampule.dump(run, sign: key)` adds a signature (HMAC with SHA-256) over the hash and the state, and `Ampule.load(binary, program, verify: key)` checks it first, before anything is decoded. With `verify:`, a snapshot that is not signed is refused as well. Without it, a signed snapshot is read like any other.
+- **A refusal is a value.** `load/3` gives `{:ok, run}` or `{:error, reason}`, with `:not_a_snapshot`, `{:format, version}`, `:bad_signature`, `{:unknown_program, hash}` or `{:damaged, why}` as the reason. Nothing that a binary holds makes it raise or make an atom. **(B37)**
+
+**What a changed snapshot can do.** Whoever can write where snapshots are kept, and has no key, can change counters, limits and values within these rules: give a run more steps, or put other values into its variables. A state that passes the checks can also be one that no run reaches, for instance without a variable that the code reads next. Such a run ends with the error `:internal`. It does not raise, and it stays within its limits. A host that keeps snapshots where a script author could change them must sign them.
 
 **Why only plain data is in a run.** Native values do not survive being stored. In the trial, values were written to disk and read back in another VM:
 
@@ -1016,6 +1047,8 @@ A snapshot holds the version of its format, the hash of the program, the state o
 
 **Not in the trial:** the full check and the signature. The trial put the values of a stored state through the door when it was read back. It did not check node numbers and frames.
 
+**Tested.** Every bit of a snapshot is turned over in turn, and `load/3` gives a run or a reason each time. A fuzz test changes parts of the state of random runs and lets every run that is accepted go on (section 12.3).
+
 ### 8.7 Upgrades
 
 Things change while a run waits, sometimes for weeks. Each kind of change has its answer.
@@ -1026,6 +1059,7 @@ Things change while a run waits, sometimes for weeks. Each kind of change has it
 | A script module is edited | The same: the module is part of the program. Runs compiled afterwards get the new text. |
 | The dialect gains something | Nothing. Stored programs still load (section 7.3). |
 | The dialect loses or changes something a stored program uses | Loading that program fails with the list of what is missing. The dialect author keeps such things until the runs that use them are gone. |
+| The dialect loses a name of the context that no stored program reads | A stored run loads without that value. |
 | A struct changes shape | Stored state is checked when loaded, with a message such as `SIP.URI: missing :display`. The dialect can name a function that brings the old shape up to date (`upgrade:`, section 6.6). |
 | Ampule is upgraded | Programs and snapshots carry the version of their format. Before version 1.0 there is no promise. From 1.0 on, a newer Ampule of the same major version reads what an older one wrote. **(P20)** |
 | Elixir is upgraded | A stored program does not depend on the parser. The host keeps the compiled programs of waiting runs and does not compile their text again. |
@@ -1148,13 +1182,15 @@ The charges as they are built **(B9)**:
 | Ordering two texts with `<` and its relatives | 1 more for every 8 bytes of the shorter one |
 | Comparing with `==` and `!=` | 1 more for every part that is looked at (section 9.4). Two texts of different sizes cost 1, whatever their sizes. An entry of a map costs 1, and 1 for every 16 bytes of a key that is a text or a script atom. |
 | A clause that is tried and does not match | 1 more |
-| A pattern | nothing for a variable, `_` and a value that is written out, except 1 for every 64 bytes of a text; 1 for every element of a tuple, a list or a map that is looked at; for a pinned variable and for a name that stands a second time, the parts that the comparison looks at |
+| A pattern | nothing for a variable, `_` and a value that is written out, except 1 for every 64 bytes of a text; 1 for every element of a tuple, a list or a map that is looked at; 1 for every `=` inside a pattern; for a pinned variable and for a name that stands a second time, the parts that the comparison looks at |
 | A key of a map that is a text or a script atom, wherever a map is made, changed, read or matched | 1 more for every 16 bytes |
 | `++` | 1 more for every 4 elements of the list on the left, which is the one that is copied |
 | Making a function value | 1 more for every variable it keeps |
 | The result of a run on its way to the host | 1 for every part (section 9.4) |
 | A call of a command | 1 more for every part of the arguments, what the command says it costs with `cost:`, and 1 for every part of the result. A result that is refused as too large is charged the limit `value_parts`, which is the most that was walked. **(B29)** |
 | The context of a run | 1 for every part of its values, when the run starts **(B29)** |
+| A call of an effect | 1 more for every part of the arguments, as for a command, and 1 for every 4 parts of what the run holds where it waits (section 8.6) **(B35)** |
+| The answer of the host | 1 for every part |
 
 An operation is charged when it is done, so the count can go below zero. The run then pauses before the next node, and the next call pays what is owed (section 8.1).
 
@@ -1186,6 +1222,7 @@ Further rules:
 
 - **The caps of the first layer must add up to well below the process limit.** With a process limit of 8 MB, 5 to 9 of 30,000 random scripts were killed by the limit instead of getting an error. With 32 MB none were.
 - **A slice of a binary is copied at the door.** In the trial a slice of 65 bytes kept the 100 MB binary it came from alive.
+- **Storing costs memory in the process that does it,** in proportion to the limit `value_parts`: up to 32 MB for writing a run of 100,000 parts and reading it back (section 8.6). A process limit leaves room for that, or the run is stored by another process than the one that is limited.
 - **The bit syntax is off by default.** A dialect for binary protocols can switch it on. The interpreter then holds the size as a number before it builds anything, and checks it first.
 
 **Measured** for the bit syntax, with a limit of 1 MB for one value inside a process limited to 8 MB:
@@ -1347,6 +1384,10 @@ Each limit is a field of `%Ampule.Limits{}`. A dialect sets the limits for its r
 
 The fields that exist so far are `source_bytes`, `run_steps`, `call_depth`, `value_bytes`, `integer_bits`, `compare_parts` and `value_parts`. Their defaults are the trial values: 262,144 bytes, 1,000,000 steps, 10,000 calls, 1,048,576 bytes, 1024 bits, 300,000 parts and 100,000 parts. The steps of one call are not a field: each call is given them with `steps:`.
 
+**Every limit has a ceiling. (B40)** It is 1,000,000,000,000,000 for each, and 65,536 bits for `integer_bits`. `Ampule.Limits.new/1` raises above it, and a snapshot that names more is refused. So any sum of limits is a small number, and the largest whole number that the interpreter is asked for is one that the VM can make. `Ampule.Limits.valid?/1` says whether a term is limits within their ceilings.
+
+**Quotas are not in this struct. (B36)** They belong to the effects of a dialect. A run starts with them in `run.quotas`, where `Ampule.grant/2` raises them for that run.
+
 ### 9.8 Rules for the implementation
 
 Each rule below was a hole in the trial until it was measured. None of them can be seen from the code of Ampule, so they are written down here, and every new operation and library function is held against them.
@@ -1501,6 +1542,8 @@ paused: the steps of this run are used up
     variables there: n = 499, limit = 1000000
 ```
 
+A run that is paused at a quota says `paused: the quota of notify/2 is used up`, at the call that went over it.
+
 ### 10.6 Stepping
 
 Because a run can be continued with `steps: 1`, a tool can run a script one step at a time and ask where it stands after each. The trial printed a line whenever the line of the script changed:
@@ -1553,12 +1596,12 @@ Elixir stays ahead in the last three rows. Warnings and several errors are plann
 |---|---|
 | `Ampule` | Compiling and running: `compile/3`, `run/2`, `resume/3`, `signal/4`, `continue/2`, `grant/2`, `where/1`, `dump/2`, `load/3`, `drive/3`, `eval/2` |
 | `Ampule.Dialect` | `use Ampule.Dialect` and its declarations, the struct that describes a dialect, `reference/1` |
-| `Ampule.Program` | A compiled script: `dump/1`, `load/2`, `entries/1` |
+| `Ampule.Program` | A compiled script: `dump/1`, `load/3`, `entries/1` |
 | `Ampule.Run` | The state of a run |
 | `Ampule.Request` | What a script asks of the host |
 | `Ampule.Error`, `Ampule.Report` | An error of a run, and the report that describes a place in a run: `Ampule.Report.format/2` |
 | `Ampule.Diagnostic` | A finding of the compiler: `format/1` |
-| `Ampule.Limits` | The limits of section 9.7 |
+| `Ampule.Limits` | The limits of section 9.7: `new/1`, `merge/2`, `ceiling/1`, `valid?/1` |
 | `Ampule.Symbol` | A script atom as host code sees it |
 | `Ampule.Runner` | The process that owns a run (section 8.8) |
 | `Ampule.Regex` | The guarded regular expressions for commands (section 9.5) |
@@ -1587,9 +1630,16 @@ defmodule Ampule do
   @spec continue(Ampule.Run.t(), keyword) :: outcome
   @spec grant(Ampule.Run.t(), keyword) :: Ampule.Run.t()
   @spec where(Ampule.Run.t()) :: Ampule.Report.t()
-  @spec dump(Ampule.Run.t(), keyword) :: binary
+  @type load_error ::
+          :not_a_snapshot
+          | {:format, non_neg_integer}
+          | :bad_signature
+          | {:unknown_program, binary}
+          | {:damaged, String.t()}
+
+  @spec dump(Ampule.Run.t(), keyword) :: {:ok, binary} | {:error, Ampule.Error.t()}
   @spec load(binary, Ampule.Program.t() | (binary -> Ampule.Program.t() | nil), keyword) ::
-          {:ok, Ampule.Run.t()} | {:error, term}
+          {:ok, Ampule.Run.t()} | {:error, load_error}
   @spec drive(outcome, (Ampule.Request.t() -> {:reply, term} | :park), keyword) :: outcome
   @spec eval(source, keyword) ::
           {:ok, term} | {:error, Ampule.Error.t() | [Ampule.Diagnostic.t(), ...]}
@@ -1608,10 +1658,29 @@ defmodule Ampule.Run do
           status: status,
           request: Ampule.Request.t() | nil,
           steps: non_neg_integer,
-          effects: %{atom => non_neg_integer},
+          effects: %{atom => pos_integer},
+          quotas: %{atom => pos_integer},
           limits: Ampule.Limits.t(),
           state: state
         }
+end
+
+defmodule Ampule.Program do
+  @type missing ::
+          {:feature, atom}
+          | {:command, String.t(), non_neg_integer}
+          | {:effect, String.t(), non_neg_integer}
+          | {:context, String.t()}
+          | {:atom, String.t()}
+
+  @type load_error ::
+          :not_a_program
+          | {:format, non_neg_integer}
+          | {:damaged, String.t()}
+          | {:missing, [missing, ...]}
+
+  @spec dump(t) :: binary
+  @spec load(binary, Ampule.dialect(), keyword) :: {:ok, t} | {:error, load_error}
 end
 
 defmodule Ampule.Symbol do
@@ -1631,7 +1700,7 @@ defmodule Ampule.Diagnostic do
 end
 
 defmodule Ampule.Error do
-  @type t :: %__MODULE__{reason: term, message: String.t(), report: Ampule.Report.t()}
+  @type t :: %__MODULE__{reason: atom, message: String.t(), report: Ampule.Report.t()}
 end
 ```
 
@@ -1693,10 +1762,12 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   | Events and script modules | 20,000 scripts with handlers, events at random waits |
   | Atoms and structs | 200,000 random terms at the door; 40,000 scripts answered with random host values |
   | Error reports | 40,000 scripts |
+  | Stored runs and stored programs that somebody changed | not in the trial |
 
   A fuzz test passes when there is no exception, no internal error, nothing stopped from outside by the memory limit or the watchdog, every call of bounded steps within a time limit, no atom made from script text, every report small and with a place, and no broken value handed to the host.
 
   The generator of the trial has a known weakness: about nine in ten of its scripts end early on a type error, so long interactions are thinly covered. The real generator also makes scripts that are right in their types.
+- **A test with two Erlang VMs.** A run is stored by the VM of the tests and finished by a second one, which is started for it and is given the files alone (section 4.4).
 - **A short fuzz run in every build,** with fixed seeds and one new seed. Long runs are started with `mix fuzz`, and run every night once the build runs on a server.
 - **Every supported version of Elixir and OTP** is in the build matrix, with a test of the shapes that the parser gives (section 5.1).
 - **Tests of memory run under a limit of the operating system** and with bounded sizes (rule 4 in section 9.8).
@@ -1776,6 +1847,24 @@ Milestone 4, dialects:
 28. **The place of a name written as `name:`** (section 7.1). Until now such a name had the place of the list or the map around it. With `atoms: :declared` a key can be a mistake, and it is shown where it stands.
 29. **The charges of a call and of the context** (section 9.2). The design said that a call costs one step and the size of its arguments and its result. That a refused result is charged the whole limit, and that the context is charged at all, were open.
 
+Milestone 5, effects and snapshots:
+
+30. **`Ampule.dump/2` gives `{:ok, binary}` or an error** (sections 8.6, 11.2). The design had it give the binary. A paused run can hold more than may be written out, and that is the doing of the script, so it is not a reason to raise.
+31. **The number of a request is the count of the requests of its run** (section 8.3). The design said 1, 2, 3 and so on. No counter of its own is kept or stored.
+32. **A default belongs to the last parameters and is a value of the host** (section 6.3). The alternative is a default that is an expression of the script language, which would be code that no script author wrote.
+33. **A pause at a quota keeps the arguments** (section 8.3). The interpreter works the arguments out and hands the call to the run, which keeps the counts. The alternative is to look at the quota before the arguments, and then the interpreter has to know about quotas.
+34. **`Ampule.eval/2` gives the error `:no_host`** for a script that asks for an effect (sections 8.3, 11.3). The design said that such a script ends with an error and gave it no name.
+35. **What a run holds is measured at every wait, and charged** (sections 8.6, 9.2). The design said that the size is checked before a run is written out. Measured at the wait, a run that waits can always be stored and sent. The price is the charge, and that a script cannot wait while it holds more than `value_parts`.
+36. **Quotas are kept in the run** (section 9.7), and `Ampule.grant/2` takes a run that waits as well as one that is paused.
+37. **The form of a snapshot, and how a refusal is told** (section 8.6). Also here: a compressed binary is refused, a signed snapshot is read without `verify:`, a name of the context that the dialect has dropped is dropped, and a changed state that passes every check can end with the error `:internal`.
+38. **Stored programs** (section 7.2): their form, the check of the code, and that the hash is not a signature. A stored program cannot be signed. The alternative is a signature as for snapshots. A program is checked in full, can do no more than a script can, and can be made again from the text, so the host has less to lose.
+39. **`:nil`, `:true` and `:false` are `nil`, `true` and `false`** in the code (section 7.3). Until now they were kept as names, and came to the same value when a program was linked. The hash of a script that writes them so has changed.
+40. **Ceilings of the limits** (section 9.7). A fuzz test loaded a snapshot whose limit for whole numbers was 16 million bits, and the next answer of the host raised inside the VM. The alternative is to check a limit wherever it is used.
+41. **A value in a snapshot is checked against the larger of the limits of the run and of the program** (section 8.6). A fuzz test stored a run with limits below those of its program, which held a number that its script writes out, and the snapshot was refused.
+42. **`dump/2` counts before it writes** (section 8.6). The walk that writes also counts and gives up at the limit. Counting first costs a second walk for a paused run that is stored, and saves the memory for one that is refused.
+43. **A step for every `=` inside a pattern** (section 9.2). Without it, a pattern of many `=` around one value did work that nobody was charged for.
+44. **The hint for a wrong number of arguments names the nearest one** (section 10.2), now that an effect with defaults has several.
+
 ## 14. Later
 
 Not in the first version, in no particular order:
@@ -1789,6 +1878,7 @@ Not in the first version, in no particular order:
 - **Function values and regular expressions as arguments of commands.**
 - **Warnings and several errors in one compilation. Type checks from the types of the dialect.**
 - **A graceful limit on the total memory of a run** while it computes (section 9.3).
+- **Storing a run with less memory.** `dump/2` and `load/3` build the written form of a run in memory (section 8.6).
 - **A formatter for scripts.** Elixir's formatter makes an atom of every name in the text, so it must not run on a text from a stranger inside the VM of the host.
 - **Dialects that include other dialects,** and dialects built while the host runs.
 - **Moving a waiting run to a newer program.**

@@ -1,0 +1,588 @@
+defmodule Ampule.StoredProgramTest do
+  @moduledoc false
+  use ExUnit.Case, async: true
+
+  import Ampule.Test.Script
+
+  alias Ampule.Dialect
+  alias Ampule.Limits
+  alias Ampule.Program
+  alias Ampule.Test.Host
+  alias Ampule.Test.Toolbox
+  alias Ampule.Verifier
+
+  @context Toolbox.context()
+
+  @rich ~S"""
+  def total(list, sum) do
+    case list do
+      [] -> sum
+      [first | rest] -> total(rest, sum + first)
+    end
+  end
+
+  def label_of(%{name: name, age: age} = user, "pre" <> _rest, [_one, :two | _more], {_, _}, 5, -1.5, nil) do
+    label = if user.age >= 18 and not (name == ""), do: "adult", else: "minor"
+    "#{name} (#{label}) #{-age}"
+  end
+
+  scale = 3
+  triple = fn n -> n * scale end
+  user = %{name: ask("name?"), age: pick(20, 40)}
+  older = %{user | age: user.age + 1}
+  numbers = [triple.(1), add(2, 3) | [total([4, 5, 6], 0)]]
+  {first, _rest} = both = {numbers, :gold}
+  flag = @level > 2 or false
+  key = "k"
+  {^scale, _} = {3, 0}
+  %{^key => _, 1 => one, nil: _, bronze: _} = %{"k" => 1, 1 => 2, nil: 3, bronze: true}
+  notify(@user, label_of(older, "prefix", [1, :two], {older.age, 0}, 5, -1.5, nil))
+  review(%{numbers: first, flag: flag, half: half(3.0), both: both, one: one, atoms: [:nil, :true, :false, :silver, :"two words"]})
+  """
+
+  # A stored program without what it starts with, and one with other content,
+  # as somebody could make it who can write where the host keeps its programs.
+  # The hash is no secret: whoever changes the code can make the hash anew.
+  defp content(<<"AMPP", 1, _hash::binary-size(32), body::binary>>),
+    do: :erlang.binary_to_term(body)
+
+  defp stored({_file, code, _debug} = content, hash \\ nil) do
+    hash = hash || :crypto.hash(:sha256, :erlang.term_to_binary({1, code}, minor_version: 2))
+    <<"AMPP", 1, hash::binary, :erlang.term_to_binary(content, minor_version: 2)::binary>>
+  end
+
+  # Changes the code of a stored program, and gives it the hash of the new code.
+  defp forge(binary, change) do
+    {file, code, debug} = content(binary)
+    stored({file, change.(code), debug})
+  end
+
+  defp node_at({nodes, _functions, _main}, kind),
+    do: Enum.find_index(Tuple.to_list(nodes), &(elem(&1, 0) == kind))
+
+  # The code with another node in the place of the first one of a kind.
+  defp with_node({nodes, functions, main} = code, kind, change) do
+    at = node_at(code, kind) || flunk("the program has no node #{inspect(kind)}")
+    {put_elem(nodes, at, change.(elem(nodes, at))), functions, main}
+  end
+
+  describe "what a program needs" do
+    test "is read off its code" do
+      program = compile!(@rich, dialect: Toolbox)
+
+      assert program.needs == %{
+               features: [:if, :case, :fn, :def],
+               commands: [{"add", 2}, {"half", 1}],
+               effects: [{"ask", 1}, {"notify", 2}, {"pick", 2}, {"review", 1}],
+               context: ["level", "user"]
+             }
+    end
+
+    test "is nothing for a script that uses nothing" do
+      assert compile!(~S|x = 1 + 2; {x, [x], "#{x}"}|).needs ==
+               %{features: [], commands: [], effects: [], context: []}
+
+      assert compile!("f = fn -> 1 end\nf.()").needs.features == [:fn]
+      assert compile!("def f(), do: 1\nf()").needs.features == [:def]
+      assert compile!("if true, do: 1").needs.features == [:if]
+      assert compile!("case 1 do\n  _ -> 2\nend").needs.features == [:case]
+    end
+  end
+
+  describe "a stored program" do
+    test "comes back as the program it was" do
+      program = compile!(@rich, dialect: Toolbox, file: "rich.amp")
+      stored = Program.dump(program)
+
+      assert {:ok, loaded} = Program.load(stored, Toolbox)
+      assert loaded == program
+      assert Program.dump(loaded) == stored
+    end
+
+    test "starts with its mark, the version of its form and its hash" do
+      program = compile!("1 + 2")
+
+      assert <<"AMPP", 1, hash::binary-size(32), _body::binary>> = Program.dump(program)
+      assert hash == program.hash
+    end
+
+    test "does what the program did" do
+      program = compile!(@rich, dialect: Toolbox)
+      {:ok, loaded} = program |> Program.dump() |> Program.load(Toolbox)
+
+      run = fn program ->
+        program |> Ampule.run(context: @context) |> Ampule.drive(&Host.reply/1)
+      end
+
+      assert {:done, {:approved, "editors"}, _run} = run.(program)
+      assert summary(run.(loaded)) == summary(run.(program))
+    end
+
+    test "says the same about an error as the program did" do
+      source = "def f(x) do\n  y = x + 1\n  y + nil\nend\n\nf(1)"
+      program = compile!(source, file: "wrong.amp")
+      {:ok, loaded} = program |> Program.dump() |> Program.load(%Dialect{})
+
+      {:error, error, _run} = Ampule.run(loaded)
+
+      assert error.report.at == %{file: "wrong.amp", line: 3, column: 5, in: "f/1"}
+      assert error.report.variables == [{"x", "1"}, {"y", "2"}]
+      assert summary(Ampule.run(loaded)) == summary(Ampule.run(program))
+    end
+
+    test "holds neither the dialect nor the limits" do
+      program = compile!("@level + 1", dialect: Toolbox, limits: [run_steps: 77])
+      stored = Program.dump(program)
+
+      refute stored =~ "Toolbox"
+      refute stored =~ "retries"
+
+      assert {:ok, loaded} = Program.load(stored, Toolbox)
+      assert loaded.dialect.limits == Limits.new()
+      assert {:ok, limited} = Program.load(stored, Toolbox, limits: [run_steps: 77])
+      assert limited == program
+    end
+
+    test "takes the limits of the dialect it is loaded for" do
+      dialect = %Dialect{limits: Limits.new(call_depth: 5)}
+      stored = Program.dump(compile!("1"))
+
+      assert {:ok, program} = Program.load(stored, dialect)
+      assert %Limits{call_depth: 5, run_steps: 1_000_000} = program.dialect.limits
+
+      assert {:ok, program} = Program.load(stored, dialect, limits: [run_steps: 9])
+      assert %Limits{call_depth: 5, run_steps: 9} = program.dialect.limits
+    end
+
+    test "has the atoms of the dialect it is loaded for" do
+      source = "{:loud, :ok}"
+      stored = Program.dump(compile!(source))
+
+      assert {:ok, plain} = Program.load(stored, %Dialect{})
+      assert {:ok, known} = Program.load(stored, %Dialect{vocabulary: [:loud]})
+
+      assert {:done, {%Ampule.Symbol{name: "loud"}, :ok}, _run} = Ampule.run(plain)
+      assert {:done, {:loud, :ok}, _run} = Ampule.run(known)
+      assert plain.hash == known.hash
+    end
+
+    test "can be loaded for a dialect that has gained things" do
+      before = %Dialect{context: [price: :integer]}
+
+      later = %Dialect{
+        context: [price: :integer, name: {:text, nil}],
+        vocabulary: [:new],
+        commands: [
+          %{
+            name: :upcase,
+            params: [text: {:text, nil}],
+            result: {:text, nil},
+            cost: 0,
+            doc: nil,
+            module: String
+          }
+        ]
+      }
+
+      stored = Program.dump(compile!("@price * 2", dialect: before))
+
+      assert {:ok, loaded} = Program.load(stored, later)
+      assert {:done, 10, _run} = Ampule.run(loaded, context: %{price: 5, name: "x"})
+    end
+
+    test "raises for what is no dialect, and for options that are none" do
+      stored = Program.dump(compile!("1"))
+
+      assert_raise ArgumentError, ~r/is not a dialect/, fn -> Program.load(stored, String) end
+
+      assert_raise ArgumentError, ~r/unknown keys \[:file\]/, fn ->
+        Program.load(stored, %Dialect{}, file: "x")
+      end
+
+      assert_raise ArgumentError, ~r/:steps is not a limit/, fn ->
+        Program.load(stored, %Dialect{}, limits: [steps: 1])
+      end
+    end
+  end
+
+  describe "a stored program that needs what the dialect does not have" do
+    test "is refused with the list of what is missing" do
+      stored = Program.dump(compile!(@rich, dialect: Toolbox))
+      bare = %Dialect{features: [:case], atoms: :declared}
+      atoms = missing_atoms(stored, bare)
+
+      assert Enum.sort(atoms) ==
+               Enum.sort(
+                 ~w(name age numbers flag half both one atoms bronze gold two silver) ++
+                   ["two words"]
+               )
+
+      assert Program.load(stored, bare) ==
+               {:error,
+                {:missing,
+                 [
+                   {:feature, :if},
+                   {:feature, :fn},
+                   {:feature, :def},
+                   {:command, "add", 2},
+                   {:command, "half", 1},
+                   {:effect, "ask", 1},
+                   {:effect, "notify", 2},
+                   {:effect, "pick", 2},
+                   {:effect, "review", 1},
+                   {:context, "level"},
+                   {:context, "user"}
+                 ] ++ Enum.map(atoms, &{:atom, &1})}}
+    end
+
+    test "is refused for one thing as well" do
+      dialect = fn changes -> struct!(Toolbox.__dialect__(), changes) end
+
+      stored =
+        Program.dump(
+          compile!("def f(x), do: add(x, @level)\nif pick(1) > 0, do: f(1)", dialect: Toolbox)
+        )
+
+      assert {:ok, _program} = Program.load(stored, Toolbox)
+
+      assert Program.load(stored, dialect.(features: [:def])) ==
+               {:error, {:missing, [feature: :if]}}
+
+      assert Program.load(stored, dialect.(context: [user: {:text, 20}])) ==
+               {:error, {:missing, [context: "level"]}}
+
+      assert Program.load(stored, dialect.(commands: [])) ==
+               {:error, {:missing, [{:command, "add", 2}]}}
+
+      assert Program.load(stored, dialect.(effects: [])) ==
+               {:error, {:missing, [{:effect, "pick", 1}]}}
+
+      # The effect is still there, and can no longer be called with one argument.
+      no_default =
+        Enum.map(Toolbox.__dialect__().effects, fn
+          %{name: :pick} = effect -> %{effect | defaults: []}
+          effect -> effect
+        end)
+
+      assert Program.load(stored, dialect.(effects: no_default)) ==
+               {:error, {:missing, [{:effect, "pick", 1}]}}
+    end
+
+    test "is refused for an atom where scripts cannot make up atoms" do
+      stored = Program.dump(compile!("x = %{loud: 1}\n[x.loud, :silent, :ok, nil]"))
+
+      assert {:ok, _program} = Program.load(stored, %Dialect{})
+
+      assert Program.load(stored, %Dialect{atoms: :declared}) ==
+               {:error, {:missing, [atom: "loud", atom: "silent"]}}
+
+      assert Program.load(stored, %Dialect{atoms: :declared, vocabulary: [:loud]}) ==
+               {:error, {:missing, [atom: "silent"]}}
+
+      assert {:ok, _program} =
+               Program.load(stored, %Dialect{atoms: :declared, vocabulary: [:loud, :silent]})
+    end
+  end
+
+  # The atoms that a stored program has and a dialect does not, in the order in
+  # which load/3 names them.
+  defp missing_atoms(stored, dialect) do
+    {_file, code, _debug} = content(stored)
+    names = Dialect.names(dialect)
+    for name <- Verifier.atoms(code), not is_map_key(names, name), do: name
+  end
+
+  describe "load/3" do
+    setup do
+      %{stored: Program.dump(compile!(@rich, dialect: Toolbox, file: "rich.amp"))}
+    end
+
+    test "refuses what is not a stored program", %{stored: stored} do
+      <<"AMPP", 1, rest::binary>> = stored
+
+      for binary <- [
+            "",
+            "AMP",
+            "AMPP",
+            "something else",
+            <<"AMPR", 1>> <> rest,
+            <<"AMPP", 1, "short">>
+          ] do
+        assert Program.load(binary, Toolbox) == {:error, :not_a_program}
+      end
+
+      assert Program.load(<<"AMPP", 2, rest::binary>>, Toolbox) == {:error, {:format, 2}}
+      assert Program.load(<<"AMPP", 0>>, Toolbox) == {:error, {:format, 0}}
+    end
+
+    test "refuses what cannot be decoded, without making an atom", %{stored: stored} do
+      <<head::binary-size(37), body::binary>> = stored
+      name = "an_atom_that_#{System.unique_integer([:positive])}_nobody_made"
+
+      for {changed, why} <- [
+            {<<head::binary, "garbage">>, "it cannot be decoded"},
+            {<<head::binary>>, "it cannot be decoded"},
+            {<<head::binary, binary_part(body, 0, byte_size(body) - 1)::binary>>,
+             "it cannot be decoded"},
+            {<<head::binary, body::binary, 0>>, "there are bytes after its end"},
+            {<<head::binary, :erlang.term_to_binary(content(stored), compressed: 9)::binary>>,
+             "it is compressed"},
+            {<<head::binary, 131, 119, byte_size(name), name::binary>>, "it cannot be decoded"},
+            {<<head::binary, :erlang.term_to_binary(:nope)::binary>>, "it is not a program"},
+            {<<head::binary, :erlang.term_to_binary({1, 2})::binary>>, "it is not a program"}
+          ] do
+        assert Program.load(changed, Toolbox) == {:error, {:damaged, why}}
+      end
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(name) end
+    end
+
+    test "refuses code that is not the code of its hash", %{stored: stored} do
+      {file, code, debug} = content(stored)
+      changed = with_node(code, :lit, fn {:lit, _value} -> {:lit, 12_345} end)
+      <<"AMPP", 1, hash::binary-size(32), _body::binary>> = stored
+
+      assert Program.load(stored({file, changed, debug}, hash), Toolbox) ==
+               {:error, {:damaged, "its code is not the code that its hash was made of"}}
+
+      # With the hash of the new code it is another program, and a program.
+      assert {:ok, other} = Program.load(stored({file, changed, debug}), Toolbox)
+      assert other.hash != hash
+    end
+
+    test "refuses a name of the file that is no text", %{stored: stored} do
+      {_file, code, debug} = content(stored)
+
+      for file <- [:file, 5, <<255>>, ["a"]] do
+        assert Program.load(stored({file, code, debug}), Toolbox) ==
+                 {:error, {:damaged, "the name of its file is not text"}}
+      end
+
+      assert {:ok, %Program{file: nil}} = Program.load(stored({nil, code, debug}), Toolbox)
+    end
+
+    test "says what is wrong with code that the compiler could not have made", %{stored: stored} do
+      node = fn kind, change -> &with_node(&1, kind, change) end
+
+      nodes = fn change ->
+        fn {nodes, functions, main} -> {change.(nodes), functions, main} end
+      end
+
+      functions = fn change ->
+        fn {nodes, functions, main} -> {nodes, change.(functions), main} end
+      end
+
+      # The parameters of label_of, which has a pattern of every kind.
+      pattern = fn change ->
+        functions.(fn functions ->
+          at = Enum.find_index(Tuple.to_list(functions), &match?({7, _clauses}, &1))
+          {7, [{patterns, nil, body}]} = elem(functions, at)
+          put_elem(functions, at, {7, [{change.(patterns), nil, body}]})
+        end)
+      end
+
+      first = fn change -> pattern.(fn [first | rest] -> [change.(first) | rest] end) end
+
+      for {change, why} <- [
+            {fn _code -> :nope end, "it is not code"},
+            {fn {nodes, functions, _main} -> {nodes, functions, 1} end, "it is not code"},
+            {fn {nodes, functions, main} -> {Tuple.to_list(nodes), functions, main} end,
+             "it is not code"},
+            {fn {nodes, _functions, main} -> {nodes, {}, main} end, "it is not code"},
+            {functions.(&put_elem(&1, 0, :nope)),
+             "the table of functions has something that is not a function"},
+            {functions.(&put_elem(&1, 0, {1, [{[:pany], nil, 0}]})),
+             "the first function is not a main flow"},
+            {functions.(&put_elem(&1, 1, {2, []})), "a function has no clause"},
+            {functions.(&put_elem(&1, 1, {2, [:nope]})),
+             "a function has something that is not a clause"},
+            {functions.(&put_elem(&1, 1, {2, [{[:pany], nil, 0}]})),
+             "a clause has the wrong number of parameters"},
+            {functions.(&put_elem(&1, 1, {1, [{[:pany], :guard, 0}]})),
+             "a function has something that is not a clause"},
+            {functions.(&put_elem(&1, 1, {1, [{[:pany], nil, 99_999}]})),
+             "a node names a node that is not there"},
+            {functions.(&put_elem(&1, 1, {1, [{[:nope], nil, 0}]})),
+             "it has something that is not a pattern"},
+            {nodes.(&put_elem(&1, 0, :nope)), "it has something that is not a node"},
+            {nodes.(&put_elem(&1, 0, {:jump, 1})), "it has something that is not a node"},
+            {nodes.(&put_elem(&1, 0, {:lit, :gold})),
+             "a value that is written out is not a number or a text"},
+            {nodes.(&put_elem(&1, 0, {:lit, [1]})),
+             "a value that is written out is not a number or a text"},
+            {nodes.(&put_elem(&1, 0, {:lit, %Ampule.Symbol{name: "x"}})),
+             "a value that is written out is not a number or a text"},
+            {nodes.(&put_elem(&1, 0, {:lit, self()})),
+             "a value that is written out is not a number or a text"},
+            {nodes.(&put_elem(&1, 0, {:lit, Integer.pow(2, 1_024)})),
+             "a whole number is over the limit"},
+            {nodes.(&put_elem(&1, 0, {:lit, String.duplicate("x", 1_048_577)})),
+             "a text is over the limit"},
+            {node.(:atom, fn _node -> {:atom, :gold} end), "a name is not a name"},
+            {node.(:atom, fn _node -> {:atom, <<255>>} end), "a name is not a name"},
+            {node.(:atom, fn _node -> {:atom, "nil"} end),
+             "nil, true or false is written as a name"},
+            {node.(:atom, fn _node -> {:atom, "true"} end),
+             "nil, true or false is written as a name"},
+            {node.(:var, fn _node -> {:var, -1} end), "a variable is not a number"},
+            {node.(:var, fn _node -> {:var, "x"} end), "a variable is not a number"},
+            {node.(:list, fn _node -> {:list, :nope} end),
+             "the parts of a node are not a list of nodes"},
+            {node.(:list, fn _node -> {:list, [0, 99_999]} end),
+             "a node names a node that is not there"},
+            {node.(:list, fn _node -> {:list, [0, -1]} end),
+             "a node names a node that is not there"},
+            {node.(:cons, fn _node -> {:cons, [0]} end), "a list with a tail has no element"},
+            {node.(:map, fn _node -> {:map, [0, 0, 0]} end), "a map has a key without a value"},
+            {node.(:update, fn _node -> {:update, [0]} end), "a changed map has no entries"},
+            {node.(:update, fn _node -> {:update, [0, 0]} end), "a changed map has no entries"},
+            {node.(:field, fn {:field, id, _name} -> {:field, id, :age} end),
+             "a name is not a name"},
+            {node.(:match, fn {:match, _pattern, id} -> {:match, {:pvar, :x}, id} end),
+             "a variable is not a number"},
+            {node.(:seq, fn _node -> {:seq, {0}} end), "it has something that is not a node"},
+            {node.(:seq, fn _node -> {:seq, [0, 0]} end), "it has something that is not a node"},
+            {node.(:if, fn {:if, c, t, _o} -> {:if, c, t, 99_999} end),
+             "a node names a node that is not there"},
+            {node.(:case, fn {:case, subject, _clauses} -> {:case, subject, []} end),
+             "it has something that is not a node"},
+            {node.(:case, fn {:case, subject, _clauses} ->
+               {:case, subject, [{:pany, :guard, 0}]}
+             end), "a case has something that is not a clause"},
+            {node.(:op1, fn {:op1, _operator, id} -> {:op1, :spawn, id} end),
+             "it has something that is not a node"},
+            {node.(:op2, fn {:op2, _operator, l, r} -> {:op2, :send, l, r} end),
+             "it has something that is not a node"},
+            {node.(:op2, fn {:op2, operator, l, _r} -> {:op2, operator, l, 99_999} end),
+             "a node names a node that is not there"},
+            {node.(:call, fn {:call, _f, ids, tail?} -> {:call, 0, ids, tail?} end),
+             "a call names a function that is not there"},
+            {node.(:call, fn {:call, _f, ids, tail?} -> {:call, 99, ids, tail?} end),
+             "a call names a function that is not there"},
+            {node.(:call, fn {:call, f, ids, tail?} -> {:call, f, [0 | ids], tail?} end),
+             "a call has the wrong number of arguments"},
+            {node.(:call, fn {:call, f, ids, _tail?} -> {:call, f, ids, :yes} end),
+             "it has something that is not a node"},
+            {node.(:apply, fn {:apply, _f, ids, tail?} -> {:apply, 99_999, ids, tail?} end),
+             "a node names a node that is not there"},
+            {node.(:command, fn {:command, _name, ids} -> {:command, :add, ids} end),
+             "a name is not a name"},
+            {node.(:effect, fn {:effect, name, _ids} -> {:effect, name, :nope} end),
+             "the parts of a node are not a list of nodes"},
+            {node.(:context, fn _node -> {:context, :level} end), "a name is not a name"},
+            {node.(:fn, fn {:fn, _f, arity, kept} -> {:fn, 0, arity, kept} end),
+             "a call names a function that is not there"},
+            {node.(:fn, fn {:fn, f, arity, kept} -> {:fn, f, arity + 1, kept} end),
+             "a call has the wrong number of arguments"},
+            {node.(:fn, fn {:fn, f, arity, [slot]} -> {:fn, f, arity, [slot, slot]} end),
+             "a function value keeps a variable twice"},
+            {node.(:fn, fn {:fn, f, arity, _kept} -> {:fn, f, arity, [:x]} end),
+             "a variable is not a number"},
+            {first.(fn _pattern -> {:pvar, -1} end), "a variable is not a number"},
+            {first.(fn _pattern -> {:plit, :gold} end),
+             "a value that is written out is not a number or a text"},
+            {first.(fn _pattern -> {:patom, "false"} end),
+             "nil, true or false is written as a name"},
+            {first.(fn _pattern -> {:psym, "gold"} end),
+             "it has something that is not a pattern"},
+            {first.(fn _pattern -> {:ptuple, 3, [:pany]} end),
+             "it has something that is not a pattern"},
+            {first.(fn _pattern -> {:plist, [:pany], :nope} end),
+             "it has something that is not a pattern"},
+            {first.(fn _pattern -> {:pmap, [:nope]} end),
+             "a pattern of a map has something that is not an entry"},
+            {first.(fn _pattern -> {:pmap, [{{:atom, "nil"}, :pany}]} end),
+             "nil, true or false is written as a name"},
+            {first.(fn _pattern -> {:pmap, [{{:pin, :x}, :pany}]} end),
+             "a variable is not a number"},
+            {first.(fn _pattern -> {:pmap, [{[1], :pany}]} end),
+             "a value that is written out is not a number or a text"},
+            {first.(fn _pattern -> {:pprefix, :text, :pany} end),
+             "it has something that is not a pattern"},
+            {first.(fn _pattern -> {:pboth, :pany, :nope} end),
+             "it has something that is not a pattern"}
+          ] do
+        assert {why, Program.load(forge(stored, change), Toolbox)} ==
+                 {why, {:error, {:damaged, why}}}
+      end
+    end
+
+    test "says what is wrong with what error reports need", %{stored: stored} do
+      {file, code, debug} = content(stored)
+      {nodes, functions, _main} = code
+
+      for {change, why} <- [
+            {fn _debug -> :nope end, "it has not what error reports need"},
+            {&Map.delete(&1, :places), "it has not what error reports need"},
+            {&Map.put(&1, :more, 1), "it has not what error reports need"},
+            {&Map.put(&1, :places, Tuple.to_list(&1.places)),
+             "it has not what error reports need"},
+            {&Map.put(&1, :places, Tuple.insert_at(&1.places, 0, {1, 1})),
+             "what error reports need does not fit the code"},
+            {&Map.put(&1, :owners, Tuple.delete_at(&1.owners, 0)),
+             "what error reports need does not fit the code"},
+            {&Map.put(&1, :labels, Tuple.insert_at(&1.labels, 0, "f/1")),
+             "what error reports need does not fit the code"},
+            {&Map.put(&1, :places, put_elem(&1.places, 0, {0, 1})),
+             "a place is not a line and a column"},
+            {&Map.put(&1, :places, put_elem(&1.places, 0, :here)),
+             "a place is not a line and a column"},
+            {&Map.put(&1, :owners, put_elem(&1.owners, 0, tuple_size(functions))),
+             "a node is in a function that is not there"},
+            {&Map.put(&1, :spaces, put_elem(&1.spaces, 0, -1)),
+             "a node is in a function that is not there"},
+            {&Map.put(&1, :labels, put_elem(&1.labels, 0, :main)), "a name is not text"},
+            {&Map.put(&1, :labels, put_elem(&1.labels, 0, <<255>>)), "a name is not text"},
+            {&Map.put(&1, :slots, %{99 => []}), "the names of the variables are not by function"},
+            {&Map.put(&1, :slots, %{0 => :none}),
+             "the names of the variables are not by function"},
+            {&Map.put(&1, :slots, %{0 => [{0, "x"}]}), "a variable has no name"},
+            {&Map.put(&1, :slots, %{0 => [{0, :x, 0, 1}]}), "a name is not text"}
+          ] do
+        assert {why, Program.load(stored({file, code, change.(debug)}), Toolbox)} ==
+                 {why, {:error, {:damaged, why}}}
+      end
+
+      assert tuple_size(debug.places) == tuple_size(nodes)
+    end
+
+    test "never raises, whatever byte of a stored program is changed", %{stored: stored} do
+      for at <- 0..(byte_size(stored) - 1), bit <- [1, 16] do
+        <<before::binary-size(^at), byte, rest::binary>> = stored
+        changed = <<before::binary, Bitwise.bxor(byte, bit), rest::binary>>
+
+        case Program.load(changed, Toolbox) do
+          {:ok, %Program{}} ->
+            # Only what error reports need is not covered by the hash.
+            assert at >= 37
+
+          {:error, reason} ->
+            assert match?(:not_a_program, reason) or match?({:format, _version}, reason) or
+                     match?({:damaged, _why}, reason) or match?({:missing, _list}, reason)
+        end
+      end
+    end
+
+    test "takes code that somebody else wrote if it is code, and runs it within the limits", %{
+      stored: stored
+    } do
+      # A call that is marked as the last thing its function does, and is not.
+      forged =
+        forge(
+          stored,
+          &with_node(&1, :call, fn {:call, f, ids, _tail?} -> {:call, f, ids, true} end)
+        )
+
+      assert {:ok, program} = Program.load(forged, Toolbox)
+      assert Program.dump(program) == forged
+
+      outcome =
+        program
+        |> Ampule.run(context: @context, limits: [run_steps: 5_000])
+        |> Ampule.drive(&Host.reply/1)
+
+      assert {kind, _what, %Ampule.Run{}} = outcome
+      assert kind in [:done, :error, :paused]
+    end
+  end
+end

@@ -75,11 +75,19 @@ defmodule Ampule.Command do
     end
   end
 
-  # The arguments share one count: together they have no more parts than one
-  # value may have.
-  defp arguments([], [], left), do: {:ok, left}
+  @doc ~S"""
+  Measures the arguments of a call and checks each against the type of its
+  parameter. An effect is handed its arguments in the same way.
 
-  defp arguments([{name, type} | params], [value | values], left) do
+  The arguments share one count: together they have no more parts than one
+  value may have. Gives what is left of the count, or the reason why an
+  argument is refused with the values for the message.
+  """
+  @spec arguments([{atom, Type.t()}], [term], integer) ::
+          {:ok, integer} | {:error, atom, [term], integer}
+  def arguments([], [], left), do: {:ok, left}
+
+  def arguments([{name, type} | params], [value | values], left) do
     case Walk.size(value, left) do
       {:ok, parts} ->
         if Type.check(type, value),

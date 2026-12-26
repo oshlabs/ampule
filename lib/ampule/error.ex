@@ -28,8 +28,9 @@ defmodule Ampule.Error do
   | `:value_too_large`, `:list_too_large` | asked for a text over the limit `:value_bytes`, or joined a list of more elements than a value may have parts |
   | `:comparison_too_large` | compared values of more parts than the limit `:compare_parts` |
   | `:result_too_large`, `:result_cannot_leave` | ended with a value of more parts than the limit `:value_parts`, or with a function in it |
-  | `:bad_argument` | called a command with an argument that is not of the type of its parameter |
-  | `:argument_too_large`, `:argument_cannot_leave` | called a command with arguments of more parts than the limit `:value_parts`, or with a function in them |
+  | `:bad_argument` | called a command or an effect with an argument that is not of the type of its parameter |
+  | `:argument_too_large`, `:argument_cannot_leave` | called a command or an effect with arguments of more parts than the limit `:value_parts`, or with a function in them |
+  | `:state_too_large` | asked for an effect while it held more than the limit `:value_parts` allows a run to hold where it waits. `Ampule.dump/2` gives an error with this reason for a paused run that holds as much, and that run can go on. |
 
   Some errors are not the doing of the script:
 
@@ -38,6 +39,8 @@ defmodule Ampule.Error do
   | `:command_failed` | A command raised, threw or exited. The field `:host` of the report says what, for the host developer. |
   | `:bad_result` | A command gave back a value that a script cannot hold, or one that is not of the type it declares. |
   | `:bad_context` | The host started the run with a value of the context that is not of its type. Nothing of the script ran. |
+  | `:bad_answer` | The host answered a request with a value that a script cannot hold, or one that is not of the type that the effect declares. |
+  | `:no_host` | The script asked for an effect, and nobody answers. Only `Ampule.eval/2` gives this error: a run waits instead. |
   | `:out_of_steps` | The script used up the steps of its run. Only `Ampule.eval/2` gives this error: a run pauses instead. |
   | `:internal` | The interpreter failed. That is a mistake in Ampule. |
 

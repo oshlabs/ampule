@@ -79,6 +79,15 @@ defmodule Ampule.StepsTest do
       assert steps(kept) == 12 + 2 + (1 + 2 * 2)
     end
 
+    test "a pattern that is two patterns costs a step for every = in it" do
+      one = "case 1 do\n  a -> a\nend"
+      four = "case 1 do\n  a = b = c = d -> a + b + c + d\nend"
+      plain = "case 1 do\n  a -> a + a + a + a\nend"
+
+      assert steps(four) - steps(plain) == 3
+      assert steps(plain) > steps(one)
+    end
+
     test "making a function value costs a step for every variable it keeps" do
       assert steps("a = 1\nb = 2\nc = 3\nfn -> 0 end\n0") == 9
       assert steps("a = 1\nb = 2\nc = 3\nfn -> a + b end\n0") == 9 + 2

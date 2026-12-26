@@ -31,7 +31,10 @@ defmodule Ampule.Test.Script do
   """
   @type summary ::
           {:done, value :: term, steps :: non_neg_integer}
-          | {:paused, :slice | :budget, steps :: non_neg_integer, report :: String.t()}
+          | {:waiting, {id :: pos_integer, effect :: atom, args :: [term]},
+             steps :: non_neg_integer, report :: String.t()}
+          | {:paused, :slice | :budget | {:quota, atom}, steps :: non_neg_integer,
+             report :: String.t()}
           | {:error, reason :: atom, steps :: non_neg_integer, report :: String.t()}
 
   @doc """
@@ -113,6 +116,9 @@ defmodule Ampule.Test.Script do
   Runs a program in calls of the given numbers of steps, one after the other and
   again from the first, until it does not pause for the steps of a call any more.
 
+  With `answer:` and a function that gives the answer to a request, a run that waits
+  is answered and goes on in the same way. The other options go to `Ampule.run/2`.
+
   ## Examples
 
       iex> program = Ampule.Test.Script.compile!("1 + 2 + 3")
@@ -123,16 +129,31 @@ defmodule Ampule.Test.Script do
   """
   @spec in_slices(Program.t(), [pos_integer, ...], keyword) :: Ampule.outcome()
   def in_slices(%Program{} = program, [first | rest] = slices, opts \\ []) do
-    go_on(Ampule.run(program, [steps: first] ++ opts), rest, slices)
+    {answer, opts} = Keyword.pop(opts, :answer)
+    go_on(Ampule.run(program, [steps: first] ++ opts), rest, slices, answer)
   end
 
-  defp go_on({:paused, :slice, run}, [], slices),
-    do: go_on({:paused, :slice, run}, slices, slices)
+  @doc """
+  Lets an outcome go on in calls of the given numbers of steps, as `in_slices/3` does
+  from the start. The function gives the answer to a request, and can be `nil` for a
+  run that is to stay where it waits.
+  """
+  @spec go_on(
+          Ampule.outcome(),
+          [pos_integer],
+          [pos_integer, ...],
+          (Ampule.Request.t() -> term) | nil
+        ) ::
+          Ampule.outcome()
+  def go_on(outcome, [], slices, answer), do: go_on(outcome, slices, slices, answer)
 
-  defp go_on({:paused, :slice, run}, [steps | rest], slices),
-    do: go_on(Ampule.continue(run, steps: steps), rest, slices)
+  def go_on({:paused, :slice, run}, [steps | rest], slices, answer),
+    do: go_on(Ampule.continue(run, steps: steps), rest, slices, answer)
 
-  defp go_on(outcome, _rest, _slices), do: outcome
+  def go_on({:waiting, request, run}, [steps | rest], slices, answer) when answer != nil,
+    do: go_on(Ampule.resume(run, answer.(request), steps: steps), rest, slices, answer)
+
+  def go_on(outcome, _rest, _slices, _answer), do: outcome
 
   @doc """
   Runs a function and gives the work it did with its result. The work is counted in
@@ -170,6 +191,11 @@ defmodule Ampule.Test.Script do
   @spec summary(Ampule.outcome()) :: summary
   def summary({:done, value, run}), do: {:done, value, run.steps}
 
+  def summary({:waiting, request, run}) do
+    {:waiting, {request.id, request.effect, request.args}, run.steps,
+     Report.format(Ampule.where(run))}
+  end
+
   def summary({:paused, why, run}),
     do: {:paused, why, run.steps, Report.format(Ampule.where(run))}
 
@@ -178,8 +204,12 @@ defmodule Ampule.Test.Script do
 
   defp describe({:done, value, _run}, _source), do: "the script ended with #{inspect(value)}"
 
+  defp describe({:waiting, _request, run}, source),
+    do: "the script waits:\n" <> Report.format(Ampule.where(run), source: source)
+
   defp describe({:paused, why, run}, source),
-    do: "the script paused (#{why}):\n" <> Report.format(Ampule.where(run), source: source)
+    do:
+      "the script paused (#{inspect(why)}):\n" <> Report.format(Ampule.where(run), source: source)
 
   defp describe({:error, error, _run}, source), do: Report.format(error.report, source: source)
 end

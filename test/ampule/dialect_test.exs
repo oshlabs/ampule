@@ -54,13 +54,26 @@ defmodule Ampule.DialectTest do
 
     test "has the atoms of its types and the ones it lists in its vocabulary" do
       assert Toolbox.__dialect__().vocabulary ==
-               [:age, :gold, :name, :off, :on, :retries, :secure, :silver, :timeout]
+               [
+                 :age,
+                 :approved,
+                 :gold,
+                 :name,
+                 :off,
+                 :on,
+                 :rejected,
+                 :retries,
+                 :secure,
+                 :silver,
+                 :timeout
+               ]
 
       names = Dialect.names(Toolbox.__dialect__())
       assert names["timeout"] == :timeout
       assert names["gold"] == :gold
       assert names["ok"] == :ok
-      assert map_size(names) == 9 + 5
+      assert names["approved"] == :approved
+      assert map_size(names) == 11 + 5
       refute is_map_key(names, "host")
     end
 
@@ -404,7 +417,10 @@ vocabulary [:a, "b"]|)
           {[features: [:if, :loops]], ":loops is not a feature. The features are"},
           {[features: :if], ":if is not a feature. The features are"},
           {[atoms: :none], "atoms: is :any or :declared, got: :none"},
-          {[limits: [run_steps: 5]], "limits: is an %Ampule.Limits{}, got: [run_steps: 5]"},
+          {[limits: [run_steps: 5]],
+           "limits: is an %Ampule.Limits{} as Ampule.Limits.new/1 makes it, got: [run_steps: 5]"},
+          {[limits: %Ampule.Limits{integer_bits: 100_000}],
+           "limits: is an %Ampule.Limits{} as Ampule.Limits.new/1 makes it, got: %Ampule.Limits{"},
           {[vocabulary: :busy], "a vocabulary is a list of atoms, got: :busy"},
           {[vocabulary: [:busy, "free"]], ~S(a vocabulary is a list of atoms, got: "free")},
           {[vocabulary: [:__struct__]], "the atom :__struct__ cannot be in a vocabulary"},
@@ -552,7 +568,7 @@ vocabulary [:a, "b"]|)
 
                ## Language
 
-               Values, variables, patterns, the operators, the commands and the context are always there.
+               Values, variables, patterns, the operators, the commands, the effects and the context are always there.
 
                Switched on: `if`, `case`.
 

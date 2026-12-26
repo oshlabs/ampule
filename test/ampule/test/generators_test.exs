@@ -7,6 +7,7 @@ defmodule Ampule.Test.GeneratorsTest do
 
   alias Ampule.Limits
   alias Ampule.Test.Generators
+  alias Ampule.Test.Host
   alias Ampule.Test.Toolbox
 
   doctest Ampule.Test.Generators
@@ -32,6 +33,7 @@ defmodule Ampule.Test.GeneratorsTest do
     "a call",
     "a call in tail position",
     "a call of a command",
+    "a call of an effect",
     "a call of a function value",
     "a call of a function value in tail position",
     "a float",
@@ -109,6 +111,7 @@ defmodule Ampule.Test.GeneratorsTest do
     :number_too_large,
     :result_cannot_leave,
     :result_too_large,
+    :state_too_large,
     :value_too_large,
     :wrong_arity
   ]
@@ -148,16 +151,20 @@ defmodule Ampule.Test.GeneratorsTest do
         |> Generators.sample(1_500, 1)
         |> Enum.zip(Stream.cycle(@limits))
         |> Enum.map(fn {source, limits} ->
-          case Ampule.run(compile!(source), limits: limits, context: Toolbox.context()) do
+          outcome = Ampule.run(compile!(source), limits: limits, context: Toolbox.context())
+
+          case Host.drive(outcome) do
             {:done, _value, _run} -> :done
             {:paused, :budget, _run} -> :paused
+            {:paused, {:quota, :notify}, _run} -> :quota
             {:error, error, _run} -> error.reason
           end
         end)
 
       counts = Enum.frequencies(ends)
 
-      assert Enum.sort(Map.keys(counts) -- [:done, :paused]) == @reasons
+      assert Enum.sort(Map.keys(counts) -- [:done, :paused, :quota]) == @reasons
+      assert counts.quota > 0
 
       # A generator whose scripts all fail at their first operation tests little.
       # About one in six of these runs ends well, and about one in six is still
@@ -173,7 +180,7 @@ defmodule Ampule.Test.GeneratorsTest do
 
       ends =
         for source <- scripts do
-          case Ampule.run(compile!(source), context: Toolbox.context()) do
+          case Host.finish(Ampule.run(compile!(source), context: Toolbox.context())) do
             {:done, _value, _run} -> :done
             {:error, error, _run} -> error.reason
           end
@@ -304,6 +311,7 @@ defmodule Ampule.Test.GeneratorsTest do
 
   defp words({:fn, _function, _arity, _kept}), do: ["fn"]
   defp words({:command, _command, _arguments}), do: ["a call of a command"]
+  defp words({:effect, _effect, _arguments}), do: ["a call of an effect"]
   defp words({:context, _name}), do: ["a value of the context"]
 
   # A pattern in words, and the patterns in it.

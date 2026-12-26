@@ -1,7 +1,7 @@
 defmodule Ampule.ReportFuzzTest do
   @moduledoc false
-  # Reports of random scripts that fail or pause, under small limits so that
-  # they do so in many places. A report describes a run to a person, and must
+  # Reports of random scripts that fail, pause or wait, under small limits so
+  # that they do so in many places. A report describes a run to a person, and must
   # be safe to make, keep and print whatever the script holds:
   #
   #   - it has a place, and the place is in the script;
@@ -17,6 +17,7 @@ defmodule Ampule.ReportFuzzTest do
   alias Ampule.Report
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
+  alias Ampule.Test.Host
   alias Ampule.Test.Script
   alias Ampule.Test.Toolbox
 
@@ -55,16 +56,25 @@ defmodule Ampule.ReportFuzzTest do
       {:ok, program} ->
         first = Ampule.run(program, steps: steps, limits: limits, context: @context)
 
-        with :kept <- report_of(first, source),
+        with :kept <- reports_of(first, source, 4),
              :kept <- unchanged_by_reports(first, program, limits),
              {:paused, :slice, run} <- first do
-          report_of(Ampule.continue(run), source)
+          reports_of(Ampule.continue(run), source, 4)
         else
           broken when is_binary(broken) -> broken
           _ended -> :kept
         end
     end
   end
+
+  # The report of an outcome, and of those that follow when the host answers a
+  # run that waits.
+  defp reports_of({:waiting, request, run} = outcome, source, answers) when answers > 0 do
+    with :kept <- report_of(outcome, source),
+         do: reports_of(Ampule.resume(run, Host.answer(request)), source, answers - 1)
+  end
+
+  defp reports_of(outcome, source, _answers), do: report_of(outcome, source)
 
   defp report_of({:done, _value, run}, _source) do
     if Ampule.where(run) == %Report{kind: :done, message: "the run has ended"},
@@ -73,6 +83,9 @@ defmodule Ampule.ReportFuzzTest do
   end
 
   defp report_of({:paused, _why, run}, source), do: report(Ampule.where(run), :paused, source)
+
+  defp report_of({:waiting, _request, run}, source),
+    do: report(Ampule.where(run), :waiting, source)
 
   defp report_of({:error, error, run}, source) do
     cond do
@@ -177,8 +190,10 @@ defmodule Ampule.ReportFuzzTest do
   # A run does the same whether somebody looks at it on the way or not.
   defp unchanged_by_reports({:paused, :slice, run}, program, limits) do
     _report = Ampule.where(run)
-    looked_at = Script.summary(Ampule.continue(run))
-    undisturbed = Script.summary(Ampule.run(program, limits: limits, context: @context))
+    looked_at = Script.summary(Host.drive(Ampule.continue(run)))
+
+    undisturbed =
+      Script.summary(Host.drive(Ampule.run(program, limits: limits, context: @context)))
 
     if looked_at == undisturbed, do: :kept, else: "a run that was looked at ended elsewhere"
   end
@@ -214,5 +229,11 @@ defmodule Ampule.ReportFuzzTest do
              "host"
 
     assert rules(source, [run_steps: 1_000], 2) == :kept
+    assert rules("x = ask(\"a\")\ny = ask(x)\ny <> 1", [run_steps: 1_000], 500) == :kept
+
+    {:ok, waits} = Ampule.compile("x = 1\nask(\"a\")", Toolbox, file: "fuzz.amp")
+    {:waiting, _request, run} = Ampule.run(waits, context: @context)
+    assert report(Ampule.where(run), :waiting, "x = 1\nask(\"a\")") == :kept
+    assert report(Ampule.where(run), :paused, "x = 1\nask(\"a\")") =~ "of kind"
   end
 end

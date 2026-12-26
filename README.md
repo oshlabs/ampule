@@ -8,13 +8,15 @@ and memory, and can be stopped wherever it waits, stored, and continued later.
 **Status:** under construction. The [design](docs/design.md) says what is being built, and the
 [plan](docs/plan.md) lists the milestones and how far they are.
 
-What runs so far is the core of the base language, its values, and dialects: numbers, text,
-atoms, lists, tuples, maps, variables, patterns, `if`, `case`, functions and tail calls. A script
-is compiled, runs for as many steps as it is given, can be paused and continued, and every error
-says where in the script it happened. An atom that a script makes up never becomes an atom of the
-VM, and what a script gives back is measured before the host gets it. An application declares the
-commands and the context of its own dialect. Effects, stored runs, the library and script modules
-come with the next milestones.
+What runs so far is the core of the base language, its values, dialects, effects and stored
+runs: numbers, text, atoms, lists, tuples, maps, variables, patterns, `if`, `case`, functions and
+tail calls. A script is compiled, runs for as many steps as it is given, can be paused and
+continued, and every error says where in the script it happened. An atom that a script makes up
+never becomes an atom of the VM, and what a script gives back is measured before the host gets
+it. An application declares the commands, the effects and the context of its own dialect. A
+script that calls an effect hands the host a request and waits, and a run that waits can be
+stored as a small binary and finished later, in another VM. The library, structs, events and
+script modules come with the next milestones.
 
 ```elixir
 defmodule MyApp.Dialplan do
@@ -61,6 +63,36 @@ sees the number:
     script:1:1: in the main flow
 ```
 
+A command is worked off inside the interpreter. An effect is what the host does for a script, in
+its own time: the script stops there, and the host answers when it can. In between, the run is
+plain data that can be stored.
+
+```elixir
+defmodule MyApp.Reviews do
+  use Ampule.Dialect
+
+  @doc "Asks a group of people to review a document. A run is stored while it waits here."
+  defeffect review(title :: text(max: 200), group :: text(max: 64)) :: :approved | :rejected,
+    savepoint: true
+end
+
+{:ok, program} = Ampule.compile(~S|{"The plan", review("The plan", "editors")}|, MyApp.Reviews)
+
+# The script asks the host, and waits.
+{:waiting, request, run} = Ampule.run(program)
+%Ampule.Request{id: 1, effect: :review, args: ["The plan", "editors"], savepoint: true} = request
+
+# The run as a binary of 215 bytes, signed with a key of the host.
+{:ok, snapshot} = Ampule.dump(run, sign: "a key of the host")
+
+# Days later, in another Erlang VM:
+{:ok, run} = Ampule.load(snapshot, program, verify: "a key of the host")
+{:done, {"The plan", :approved}, _run} = Ampule.resume(run, :approved)
+```
+
+A snapshot comes back from wherever the host kept it, so `Ampule.load/3` checks all of it and
+refuses what is damaged or changed, with a reason and without raising.
+
 ## Development
 
 Ampule is developed on Elixir 1.20 and Erlang/OTP 29.
@@ -90,7 +122,7 @@ starts only by hand. The comment at its top says how to make it run for every pu
 | `lib/` | The library. |
 | `test/` | Unit tests, doctests and property tests, laid out like `lib/`. |
 | `test/fuzz/` | Fuzz tests. Each is a property that runs once for each seed and is tagged `:fuzz`. |
-| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, and `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. |
+| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. |
 | `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
 | `docs/` | The design and the plan. |
 

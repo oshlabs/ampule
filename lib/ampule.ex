@@ -10,12 +10,14 @@ defmodule Ampule do
   > #### Under construction {: .warning}
   >
   > The [design](design.md) describes the whole library, and the [plan](plan.md) says how
-  > far the work is. What exists is the core, its values and dialects: a script of
-  > numbers, text, atoms, lists, tuples, maps, variables, patterns, `if`, `case`, `def`
-  > and `fn` can be compiled and run, paused after any number of steps and continued,
-  > and every error says where in the script it happened. An application can declare
-  > the commands and the context of its own dialect. Effects, stored runs, the library
-  > and script modules come with the next milestones.
+  > far the work is. What exists is the core, its values, dialects, effects and stored
+  > runs: a script of numbers, text, atoms, lists, tuples, maps, variables, patterns,
+  > `if`, `case`, `def` and `fn` can be compiled and run, paused after any number of
+  > steps and continued, and every error says where in the script it happened. An
+  > application can declare the commands, the effects and the context of its own
+  > dialect, and a run that waits for the host can be stored and finished later, in
+  > another VM. The library, structs, events and script modules come with the next
+  > milestones.
 
   ## Compiling and running
 
@@ -132,22 +134,99 @@ defmodule Ampule do
   call. `Ampule.Dialect` describes the declarations, the types and the options of a
   dialect.
 
+  ## Effects
+
+  A command is worked off inside the interpreter. An effect is not: a dialect declares
+  it without a body, and a script that calls it stops and hands the host a request. The
+  host does what is asked, in whatever way and for however long it takes, and gives the
+  answer to `resume/3`. The script goes on with the answer as the value of the call.
+
+      iex> defmodule MyApp.Reviews do
+      ...>   use Ampule.Dialect
+      ...>
+      ...>   @doc "Asks a group of people to review a document."
+      ...>   defeffect review(title :: text(max: 200), group :: text(max: 64)) :: :approved | :rejected,
+      ...>     savepoint: true
+      ...>
+      ...>   @doc "Sends a message to somebody."
+      ...>   defeffect notify(to :: text(max: 200), message :: text(max: 2_000)) :: :ok, quota: 50
+      ...> end
+      iex> source = ~S\"""
+      ...> verdict = review("The plan", "editors")
+      ...> notify("ada@example.com", "The plan was #{verdict}")
+      ...> verdict
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, MyApp.Reviews)
+      iex> {:waiting, request, run} = Ampule.run(program)
+      iex> {request.id, request.effect, request.args, request.savepoint}
+      {1, :review, ["The plan", "editors"], true}
+      iex> {:waiting, request, run} = Ampule.resume(run, :approved)
+      iex> {request.id, request.effect, request.args}
+      {2, :notify, ["ada@example.com", "The plan was approved"]}
+      iex> {:done, :approved, _run} = Ampule.resume(run, :ok)
+
+  The arguments of a call are checked against the signature of the effect before the
+  request leaves the interpreter, and the answer is checked on its way in, so a script
+  never holds what its dialect does not declare. A quota says how often one run can ask
+  for an effect: a run that asks more often pauses, and the host adds to the quota with
+  `grant/2` or gives the run up. `drive/3` answers requests with a function, for tests
+  and simple hosts.
+
+  ## Storing a run
+
+  A run that waits is plain data, and `dump/2` writes it out as a small binary: the
+  values that the script holds and where it stands, with the hash of the program in
+  place of the program. `load/3` reads it back, in this VM or in another one, an hour
+  or a month later. A run can therefore outlive the process, the node and the release
+  that started it.
+
+      iex> defmodule MyApp.Doorbell do
+      ...>   use Ampule.Dialect
+      ...>
+      ...>   @doc "Waits until somebody rings, and gives their name."
+      ...>   defeffect ring() :: text(max: 100)
+      ...> end
+      iex> source = ~S\"""
+      ...> greeting = "hello"
+      ...> "#{greeting} #{ring()}"
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, MyApp.Doorbell)
+      iex> {:waiting, _request, run} = Ampule.run(program)
+      iex> {:ok, snapshot} = Ampule.dump(run, sign: "a key of the host")
+      iex> byte_size(snapshot) < 300
+      true
+      iex> {:ok, run} = Ampule.load(snapshot, program, verify: "a key of the host")
+      iex> {:done, "hello ada", _run} = Ampule.resume(run, "ada")
+      iex> Ampule.load(snapshot <> "?", program, verify: "a key of the host")
+      {:error, :bad_signature}
+
+  The host keeps the program as well: as the text of the script, which compiles to the
+  same program again, or as what `Ampule.Program.dump/1` makes of it.
+
+  A snapshot comes back from wherever the host kept it, and somebody else may have
+  written there. `load/3` therefore checks all of it and refuses what is damaged with a
+  reason, without raising. A snapshot that was signed cannot be changed unnoticed.
+
   ## Errors
 
   A mistake in the text of a script is found by `compile/3` and comes back as a list of
   `Ampule.Diagnostic`. A mistake that shows only while the script runs ends the run with
   an `Ampule.Error`, whose report says where it happened, which calls led there and what
-  the variables held. `where/1` gives the same kind of report for a run that is paused.
+  the variables held. `where/1` gives the same kind of report for a run that is paused
+  or waits.
 
   A command that raises ends the run with an error too. What it raised is kept in the
   report for the host developer, apart from what the author of the script is shown: see
   `Ampule.Report`.
 
   No function of this module raises because of something a script does. They raise
-  `ArgumentError` for a mistake of the host: an option that does not exist, or
-  continuing a run that has ended.
+  `ArgumentError` for a mistake of the host: an option that does not exist, continuing a
+  run that has ended, or answering a run that does not wait.
   """
 
+  import Bitwise, only: [bsr: 2]
+
+  alias Ampule.Command
   alias Ampule.Compiler
   alias Ampule.Diagnostic
   alias Ampule.Dialect
@@ -158,7 +237,9 @@ defmodule Ampule do
   alias Ampule.Program
   alias Ampule.Render
   alias Ampule.Report
+  alias Ampule.Request
   alias Ampule.Run
+  alias Ampule.Snapshot
   alias Ampule.Syntax
   alias Ampule.Type
 
@@ -172,16 +253,44 @@ defmodule Ampule do
   What a call that runs a script returns. The run always comes along.
 
   - `{:done, value, run}`: the script has ended, and this is its result.
+  - `{:waiting, request, run}`: the script asks for an effect. The host does what the
+    request says, and `resume/3` goes on with the answer.
   - `{:paused, :slice, run}`: the steps given to this call with `steps:` are used up.
     `continue/2` goes on.
   - `{:paused, :budget, run}`: the steps for the whole life of the run are used up.
     `grant/2` adds steps, and `continue/2` goes on.
+  - `{:paused, {:quota, effect}, run}`: the run asks for this effect more often than
+    its quota allows. `grant/2` raises the quota, and `continue/2` goes on.
   - `{:error, error, run}`: the run ended with an error and cannot go on.
+
+  Budgets pause and caps fail. A run that has used up its steps or a quota still has
+  its whole state, so the host can look where it stands and let it go on. A run that
+  reaches a cap on size or depth has asked for something that cannot be done.
   """
   @type outcome ::
           {:done, term, Run.t()}
-          | {:paused, :slice | :budget, Run.t()}
+          | {:waiting, Request.t(), Run.t()}
+          | {:paused, :slice | :budget | {:quota, effect :: atom}, Run.t()}
           | {:error, Error.t(), Run.t()}
+
+  @typedoc ~S"""
+  Why `load/3` refuses a binary.
+
+  - `:not_a_snapshot`: it is not what `dump/2` makes.
+  - `{:format, version}`: it was written in a version of the form that this version of
+    Ampule does not read.
+  - `:bad_signature`: `load/3` was given a key, and the binary is not signed with it.
+  - `{:unknown_program, hash}`: it is a run of the program with this hash, which is not
+    the program that was given, or which the function that was given does not have.
+  - `{:damaged, why}`: what is inside is not the state of a run of that program. The
+    text says what is wrong, for the host developer.
+  """
+  @type load_error ::
+          :not_a_snapshot
+          | {:format, non_neg_integer}
+          | :bad_signature
+          | {:unknown_program, binary}
+          | {:damaged, String.t()}
 
   @doc ~S"""
   Compiles the text of a script for a dialect.
@@ -243,7 +352,7 @@ defmodule Ampule do
   ## Options
 
   - `:steps`: the most steps this call may take. Without it the call runs until the
-    script ends or the budget of the run is used up.
+    script ends, asks for an effect, or has used up the budget of the run.
   - `:limits`: limits for this run that differ from those of the program.
   - `:context`: the values that the script reads with `@name`, as a map or a keyword
     list. It has a value for every name that the dialect declares with
@@ -358,7 +467,8 @@ defmodule Ampule do
 
   Without a dialect the script is in the bare language, and reads the values of the
   option `:context` with `@name`. A script that uses up the steps of its run ends with
-  an error here, since nothing of the run is kept that could go on.
+  an error here, since nothing of the run is kept that could go on, and so does a
+  script that asks for an effect, since nobody is there to answer.
 
   ## Options
 
@@ -388,21 +498,23 @@ defmodule Ampule do
   @spec eval(source, keyword) :: {:ok, term} | {:error, Error.t() | [Diagnostic.t(), ...]}
   def eval(source, opts \\ []) when is_binary(source) and is_list(opts) do
     opts = Keyword.validate!(opts, context: %{}, dialect: nil, limits: [], file: nil)
+    dialect = dialect_for(opts[:dialect], opts[:context])
 
-    dialect =
-      case opts[:dialect] do
-        nil -> %Dialect{context: for({name, _value} <- pairs!(opts[:context]), do: {name, :any})}
-        dialect -> dialect
-      end
-
-    with {:ok, program} <- compile(source, dialect, file: opts[:file], limits: opts[:limits]) do
-      case run(program, context: opts[:context]) do
-        {:done, value, _run} -> {:ok, value}
-        {:error, error, _run} -> {:error, error}
-        {:paused, _why, run} -> {:error, out_of_steps(run)}
-      end
-    end
+    with {:ok, program} <- compile(source, dialect, file: opts[:file], limits: opts[:limits]),
+         do: evaluated(run(program, context: opts[:context]))
   end
+
+  # Without a dialect, a script can read whatever the context holds.
+  defp dialect_for(nil, context),
+    do: %Dialect{context: for({name, _value} <- pairs!(context), do: {name, :any})}
+
+  defp dialect_for(dialect, _context), do: dialect
+
+  defp evaluated({:done, value, _run}), do: {:ok, value}
+  defp evaluated({:error, error, _run}), do: {:error, error}
+  defp evaluated({:waiting, _request, run}), do: {:error, nobody_answers(run)}
+  defp evaluated({:paused, {:quota, _effect}, run}), do: {:error, nobody_answers(run)}
+  defp evaluated({:paused, _why, run}), do: {:error, out_of_steps(run)}
 
   defp pairs!(context) do
     pairs =
@@ -432,10 +544,23 @@ defmodule Ampule do
     }
   end
 
+  defp nobody_answers(run) do
+    {machine, _debt} = Run.kept(run)
+    {_name, label} = effect(run.program, elem(machine, 1))
+    message = "the script asks for the effect #{label}, and eval/2 has nobody who answers"
+
+    %Error{
+      reason: :no_host,
+      message: message,
+      report: %{where(run) | kind: :error, message: message}
+    }
+  end
+
   @doc ~S"""
   Lets a paused run go on.
 
-  Raises `ArgumentError` for a run that has ended.
+  Raises `ArgumentError` for a run that has ended, and for one that waits: that one
+  goes on with `resume/3`.
 
   ## Options
 
@@ -466,14 +591,164 @@ defmodule Ampule do
   end
 
   @doc ~S"""
-  Adds steps to the budget of a paused run.
+  Answers the request of a run that waits, and lets the run go on.
 
-  It changes the limit `:run_steps` of this run and nothing else: `continue/2` lets the
-  run go on. Raises `ArgumentError` for a run that has ended.
+  The answer becomes the value of the call of the effect in the script. It is taken
+  into the script like the result of a command: only plain data gets through, and it
+  is checked against the type that the effect declares. An answer that is refused ends
+  the run with an error at the place where the script waits. The run that was handed
+  in is still what it was, as every value in Elixir is: a host that keeps it, or a
+  snapshot of it, can answer again.
+
+  Raises `ArgumentError` for a run that does not wait.
 
   ## Options
 
-  - `:steps`: the number of steps to add. Required.
+  - `:steps`: the most steps this call may take, as for `run/2`.
+
+  ## Examples
+
+      iex> defmodule MyApp.Ask do
+      ...>   use Ampule.Dialect
+      ...>   defeffect ask(question :: text(max: 100)) :: text(max: 100)
+      ...> end
+      iex> {:ok, program} = Ampule.compile(~S|"hello " <> ask("your name?")|, MyApp.Ask)
+      iex> {:waiting, request, run} = Ampule.run(program)
+      iex> {request.effect, request.args}
+      {:ask, ["your name?"]}
+      iex> {:done, "hello ada", _run} = Ampule.resume(run, "ada")
+      iex> {:error, error, _run} = Ampule.resume(run, 42)
+      iex> error.message
+      "the host answered ask/1 with a value that is not what the dialect declares"
+
+  """
+  @spec resume(Run.t(), term, keyword) :: outcome
+  def resume(%Run{} = run, answer, opts \\ []) when is_list(opts) do
+    opts = Keyword.validate!(opts, steps: nil)
+    slice = steps!(opts[:steps])
+
+    if run.status != :waiting do
+      raise ArgumentError,
+            "resume is for a run that waits for an answer, and this run " <> status_words(run)
+    end
+
+    {{:wait, id, env, k, depth}, debt} = Run.kept(run)
+    {nodes, _functions, _main, names} = Program.code(run.program)
+    {:effect, {_name, _params, _defaults, type, _savepoint, label}, _arguments} = elem(nodes, id)
+
+    case Door.admit(answer, names, run.limits) do
+      {:ok, value, parts} ->
+        if Type.check(type, value) do
+          machine = {:cont, id, value, env, k, depth}
+          advance(Run.keep(run, :paused, {machine, debt}, run.steps + parts), slice)
+        else
+          host = %{
+            message:
+              "#{label} is declared to be answered with #{Type.format(type)}, " <>
+                "and the host answered #{Render.text(value, 100)}",
+            stack: []
+          }
+
+          failed(:bad_answer, [label, :type, host], {id, env, k}, run, run.steps + parts)
+        end
+
+      {:error, refusal} ->
+        host = %{
+          message:
+            "the answer to #{label} is a value that a script cannot hold: " <>
+              Door.words(refusal),
+          stack: []
+        }
+
+        walked = if refusal == :too_large, do: run.limits.value_parts, else: 0
+        failed(:bad_answer, [label, refusal, host], {id, env, k}, run, run.steps + walked)
+    end
+  end
+
+  @doc ~S"""
+  Answers the requests of a run with a function, for as long as the function has an
+  answer.
+
+  It takes an outcome and gives an outcome, so it stands behind `run/2`, `resume/3` or
+  `continue/2` in a pipe. For an outcome that waits, the function is given the request.
+  `{:reply, answer}` answers it, and the run goes on, to its next request perhaps.
+  `:park` leaves the run waiting. Every other outcome comes back as it is.
+
+  With a function that knows its dialect, this is the whole of a host for tests,
+  notebooks and simple applications.
+
+  Raises `ArgumentError` when the function gives something else.
+
+  ## Options
+
+  - `:steps`: the most steps that each answer may take, as for `resume/3`. A run that
+    uses them up comes back as `{:paused, :slice, run}`.
+
+  ## Examples
+
+      iex> defmodule MyApp.Quiz do
+      ...>   use Ampule.Dialect
+      ...>   defeffect ask(question :: text(max: 100)) :: integer
+      ...>   defeffect review(total :: 0..100) :: boolean
+      ...> end
+      iex> {:ok, program} = Ampule.compile(~S|review(ask("2 + 2?") + ask("3 + 3?"))|, MyApp.Quiz)
+      iex> answers = %{"2 + 2?" => 4, "3 + 3?" => 6}
+      iex> {:waiting, request, run} =
+      ...>   program
+      ...>   |> Ampule.run()
+      ...>   |> Ampule.drive(fn
+      ...>     %Ampule.Request{effect: :ask, args: [question]} -> {:reply, answers[question]}
+      ...>     %Ampule.Request{effect: :review} -> :park
+      ...>   end)
+      iex> {request.id, request.effect, request.args}
+      {3, :review, [10]}
+      iex> {:done, true, _run} = Ampule.resume(run, true)
+
+  """
+  @spec drive(outcome, (Request.t() -> {:reply, term} | :park), keyword) :: outcome
+  def drive(outcome, answer, opts \\ []) when is_function(answer, 1) and is_list(opts) do
+    opts = Keyword.validate!(opts, steps: nil)
+    _checked = steps!(opts[:steps])
+    driven(outcome, answer, opts)
+  end
+
+  defp driven({:waiting, %Request{} = request, %Run{} = run} = outcome, answer, opts) do
+    case answer.(request) do
+      {:reply, value} ->
+        driven(resume(run, value, opts), answer, opts)
+
+      :park ->
+        outcome
+
+      other ->
+        raise ArgumentError,
+              "the function of drive/3 gives {:reply, answer} or :park, " <>
+                "got: #{inspect(other, limit: 5)}"
+    end
+  end
+
+  defp driven({kind, _what, %Run{}} = outcome, _answer, _opts)
+       when kind in [:done, :paused, :error],
+       do: outcome
+
+  defp driven(other, _answer, _opts) do
+    raise ArgumentError,
+          "drive/3 takes what run/2, resume/3 or continue/2 returned, " <>
+            "got: #{inspect(other, limit: 5)}"
+  end
+
+  @doc ~S"""
+  Adds to the budget of a run: steps, or requests of an effect that has a quota.
+
+  It changes the limit `:run_steps` of this run or its quotas, and nothing else:
+  `continue/2` lets a paused run go on. Raises `ArgumentError` for a run that has
+  ended, and for an effect that has no quota.
+
+  ## Options
+
+  - `:steps`: the number of steps to add.
+  - `:quota`: the number of requests to add, by the name of the effect, as in
+    `quota: [notify: 10]`.
 
   ## Examples
 
@@ -486,28 +761,226 @@ defmodule Ampule do
       iex> run.steps
       150
 
+  A run that has asked for an effect as often as its quota allows pauses before the
+  next request:
+
+      iex> defmodule MyApp.Alerts do
+      ...>   use Ampule.Dialect
+      ...>   defeffect alert(text :: text(max: 100)) :: :ok, quota: 1
+      ...> end
+      iex> {:ok, program} = Ampule.compile(~S|[alert("one"), alert("two")]|, MyApp.Alerts)
+      iex> always = fn _request -> {:reply, :ok} end
+      iex> {:paused, {:quota, :alert}, run} = program |> Ampule.run() |> Ampule.drive(always)
+      iex> {run.effects, run.quotas}
+      {%{alert: 1}, %{alert: 1}}
+      iex> run = Ampule.grant(run, quota: [alert: 5])
+      iex> {:done, [:ok, :ok], _run} = run |> Ampule.continue() |> Ampule.drive(always)
+
   """
   @spec grant(Run.t(), keyword) :: Run.t()
   def grant(%Run{} = run, opts) when is_list(opts) do
-    opts = Keyword.validate!(opts, [:steps])
-    run = paused!(run, "grant")
+    opts = Keyword.validate!(opts, [:steps, :quota])
 
-    case opts[:steps] do
-      steps when is_integer(steps) and steps > 0 ->
-        %{run | limits: %{run.limits | run_steps: run.limits.run_steps + steps}}
+    if run.status not in [:paused, :waiting] do
+      raise ArgumentError,
+            "grant is for a run that can go on, and this run " <> status_words(run)
+    end
 
-      other ->
+    if opts == [] do
+      raise ArgumentError,
+            "grant/2 needs steps: with a whole number above 0, " <>
+              "or quota: with a number for an effect, as in quota: [notify: 10]"
+    end
+
+    Enum.reduce(opts, run, fn
+      {:steps, steps}, run when is_integer(steps) and steps > 0 ->
+        %{run | limits: Limits.merge(run.limits, run_steps: run.limits.run_steps + steps)}
+
+      {:steps, other}, _run ->
         raise ArgumentError,
               "grant/2 needs steps: with a whole number above 0, got: #{inspect(other)}"
+
+      {:quota, quota}, run ->
+        if not (Keyword.keyword?(quota) and quota != []) do
+          raise ArgumentError,
+                "grant/2 needs quota: with a number for an effect, as in quota: [notify: 10], " <>
+                  "got: #{inspect(quota, limit: 5)}"
+        end
+
+        Enum.reduce(quota, run, &more/2)
+    end)
+  end
+
+  defp more({effect, count}, run) do
+    cond do
+      not is_map_key(run.quotas, effect) and
+          Enum.any?(run.program.dialect.effects, &(&1.name == effect)) ->
+        raise ArgumentError,
+              "the effect #{inspect(effect)} has no quota, so there is nothing to add to"
+
+      not is_map_key(run.quotas, effect) ->
+        raise ArgumentError, "this dialect has no effect #{inspect(effect)}"
+
+      not (is_integer(count) and count > 0) ->
+        raise ArgumentError,
+              "grant/2 adds a whole number above 0 to the quota of #{inspect(effect)}, " <>
+                "got: #{inspect(count, limit: 5)}"
+
+      Map.fetch!(run.quotas, effect) + count > Limits.ceiling(:run_steps) ->
+        raise ArgumentError,
+              "the quota of #{inspect(effect)} is at most #{Limits.ceiling(:run_steps)}"
+
+      true ->
+        %{run | quotas: Map.update!(run.quotas, effect, &(&1 + count))}
     end
   end
 
   @doc ~S"""
+  Turns a run that can go on into a binary, which `load/3` turns back into the run.
+
+  The binary holds where the run stands, its context, its limits and its counters. It
+  does not hold the program. It names the program by its hash, and the host keeps
+  programs, with `Ampule.Program.dump/1` or as the text they were compiled from.
+
+  A run that waits can always be written. A run that is paused holds what its script
+  was working on at that moment, and a script can hold more than may be written out.
+  Then the result is an error with the reason `:state_too_large`, the run is as it
+  was, and the host can let it go on to a place where it waits.
+
+  Raises `ArgumentError` for a run that has ended: nothing of it could go on.
+
+  ## Options
+
+  - `:sign`: a key, as a binary. The snapshot then carries a signature (HMAC with
+    SHA-256), and `load/3` with `verify:` and the same key refuses a snapshot that
+    somebody else made or changed.
+
+  ## Examples
+
+      iex> defmodule MyApp.Desk do
+      ...>   use Ampule.Dialect
+      ...>   defeffect review(text :: text(max: 1_000)) :: :approved | :rejected, savepoint: true
+      ...> end
+      iex> source = ~S\"""
+      ...> draft = "the plan"
+      ...> {draft, review(draft)}
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, MyApp.Desk)
+      iex> {:waiting, %Ampule.Request{savepoint: true}, run} = Ampule.run(program)
+      iex> {:ok, snapshot} = Ampule.dump(run)
+      iex> is_binary(snapshot)
+      true
+      iex> {:ok, run} = Ampule.load(snapshot, program)
+      iex> {:done, {"the plan", :approved}, _run} = Ampule.resume(run, :approved)
+
+  """
+  @spec dump(Run.t(), keyword) :: {:ok, binary} | {:error, Error.t()}
+  def dump(%Run{} = run, opts \\ []) when is_list(opts) do
+    opts = Keyword.validate!(opts, sign: nil)
+
+    if run.status not in [:paused, :waiting] do
+      raise ArgumentError,
+            "dump is for a run that can go on, and this run " <> status_words(run)
+    end
+
+    case Snapshot.dump(run, key!(opts[:sign], :sign)) do
+      {:ok, snapshot} ->
+        {:ok, snapshot}
+
+      :over ->
+        message =
+          "the run holds more than #{run.limits.value_parts} parts where it stands, " <>
+            "so it cannot be stored now"
+
+        {:error,
+         %Error{
+           reason: :state_too_large,
+           message: message,
+           report: %{where(run) | kind: :error, message: message}
+         }}
+    end
+  end
+
+  @doc ~S"""
+  Turns a binary that `dump/2` made back into a run.
+
+  The second argument is the program of the run, or a function that is given the hash
+  of the program and returns the program or `nil`, for a host that keeps several
+  versions of its scripts.
+
+  The run is as it was: it waits for the same request, which is in `run.request`, or
+  it is paused at the same place, with the same limits and counters.
+
+  **Loading is a border.** Whatever the binary holds, `load/3` does not raise and
+  makes no atom. Everything is checked before it is used: the form and its version,
+  that the program is the one the snapshot was made for, that every place it names
+  exists in the program and is of the right kind, that every value is one that a
+  script can hold, and that the whole is within its limits.
+
+  What cannot be checked is whether the snapshot is the one that the host stored.
+  Whoever can change a stored snapshot can change its counters, its limits and its
+  values, within those rules. A host that keeps snapshots where others can write
+  signs them.
+
+  Raises `ArgumentError` for a mistake of the host, such as a function that returns
+  something other than a program or `nil`.
+
+  ## Options
+
+  - `:verify`: the key that the snapshot was signed with. A snapshot without that
+    signature is refused with `:bad_signature`, before anything of it is decoded.
+
+  ## Examples
+
+      iex> defmodule MyApp.Vault do
+      ...>   use Ampule.Dialect
+      ...>   defeffect wait_for(what :: text(max: 100)) :: text(max: 100)
+      ...> end
+      iex> {:ok, program} = Ampule.compile(~S|"got " <> wait_for("the key")|, MyApp.Vault)
+      iex> {:waiting, _request, run} = Ampule.run(program)
+      iex> {:ok, snapshot} = Ampule.dump(run, sign: "a secret of the host")
+      iex> programs = fn hash -> if hash == program.hash, do: program end
+      iex> {:ok, run} = Ampule.load(snapshot, programs, verify: "a secret of the host")
+      iex> run.request.args
+      ["the key"]
+      iex> {:done, "got it", _run} = Ampule.resume(run, "it")
+      iex> Ampule.load(snapshot, program, verify: "another key")
+      {:error, :bad_signature}
+      iex> Ampule.load("something else", program)
+      {:error, :not_a_snapshot}
+
+  """
+  @spec load(binary, Program.t() | (binary -> Program.t() | nil), keyword) ::
+          {:ok, Run.t()} | {:error, load_error}
+  def load(snapshot, program, opts \\ [])
+      when is_binary(snapshot) and (is_struct(program, Program) or is_function(program, 1)) and
+             is_list(opts) do
+    opts = Keyword.validate!(opts, verify: nil)
+    Snapshot.load(snapshot, program, key!(opts[:verify], :verify))
+  end
+
+  defp key!(nil, _option), do: nil
+  defp key!(key, _option) when is_binary(key) and byte_size(key) > 0, do: key
+
+  defp key!(_other, option),
+    do:
+      raise(
+        ArgumentError,
+        "the option #{inspect(option)} takes a key, as a binary that is not empty"
+      )
+
+  defp status_words(%Run{status: :paused}), do: "is paused"
+  defp status_words(%Run{status: :waiting}), do: "waits for an answer"
+  defp status_words(%Run{status: :done}), do: "has ended"
+  defp status_words(%Run{status: :failed}), do: "has failed"
+
+  @doc ~S"""
   Says where a run stands.
 
-  For a paused run the report has the place in the script where it will go on, the calls
-  that led there and the variables. It is the same kind of report as the one in an
-  `Ampule.Error`. For a run that failed it is the report of its error.
+  For a run that is paused or waits, the report has the place in the script where it
+  will go on, the calls that led there and the variables. It is the same kind of report
+  as the one in an `Ampule.Error`, and it is the same for a run that was loaded from a
+  snapshot. For a run that failed it is the report of its error.
 
   ## Examples
 
@@ -550,6 +1023,33 @@ defmodule Ampule do
     report(run.program, :paused, message, nil, {id, env, k})
   end
 
+  defp where(run, {{:effect, id, _values, env, k, _depth}, _debt}) do
+    {name, label} = effect(run.program, id)
+
+    message =
+      cond do
+        run.steps >= run.limits.run_steps -> "the steps of this run are used up"
+        used_up?(run, name) -> "the quota of #{label} is used up"
+        true -> "the steps of this call are used up"
+      end
+
+    report(run.program, :paused, message, nil, {id, env, k})
+  end
+
+  defp where(run, {{:cont, id, _value, env, k, _depth}, _debt}) do
+    message =
+      if run.steps >= run.limits.run_steps,
+        do: "the steps of this run are used up",
+        else: "the steps of this call are used up"
+
+    report(run.program, :paused, message, nil, {id, env, k})
+  end
+
+  defp where(run, {{:wait, id, env, k, _depth}, _debt}) do
+    {_name, label} = effect(run.program, id)
+    report(run.program, :waiting, "waiting for the host to answer #{label}", nil, {id, env, k})
+  end
+
   defp where(_run, {:failed, %Report{} = report}), do: report
   defp where(_run, {:done}), do: %Report{kind: :done, message: "the run has ended"}
 
@@ -567,10 +1067,22 @@ defmodule Ampule do
 
   defp paused!(%Run{status: :paused} = run, _what), do: run
 
-  defp paused!(%Run{status: status}, what) do
-    raise ArgumentError,
-          "#{what} is for a run that is paused, and this run has " <>
-            if(status == :done, do: "ended", else: "failed")
+  defp paused!(%Run{} = run, what) do
+    raise ArgumentError, "#{what} is for a run that is paused, and this run " <> status_words(run)
+  end
+
+  # The name of the effect that is called at a node, and its name for messages.
+  defp effect(program, id) do
+    {nodes, _functions, _main, _names} = Program.code(program)
+    {:effect, {name, _params, _defaults, _type, _savepoint, label}, _arguments} = elem(nodes, id)
+    {name, label}
+  end
+
+  defp used_up?(run, name) do
+    case run.quotas do
+      %{^name => quota} -> Map.get(run.effects, name, 0) >= quota
+      _no_quota -> false
+    end
   end
 
   # Two counts bound a call. The steps of the call say when the host gets its
@@ -625,6 +1137,51 @@ defmodule Ampule do
 
   defp finish({:error, reason, values, place, left}, run, steps),
     do: failed(reason, values, place, run, steps - left)
+
+  # The script calls an effect, and the values of its arguments are there. This
+  # is where the request is made, in four steps, and each of them can end it:
+  #
+  #   1. The quota. A run that has asked as often as it may is paused where it
+  #      stands, with the arguments, so that nothing is worked on twice when it
+  #      goes on.
+  #   2. The arguments are measured and checked against their types, as for a
+  #      command, after the defaults of the parameters that the call left out.
+  #   3. What the run holds is measured, as large as it is when written out. A
+  #      run that waits can be stored and sent, so it must not be larger than
+  #      the limit.
+  #   4. The request gets the next number of the run.
+  #
+  # The measuring is charged: a step for every part of the arguments, which are
+  # checked against their types as well, and a step for every 4 parts of what
+  # the run holds, which are only counted.
+  defp finish({:effect, id, values, env, k, depth, left}, run, steps) do
+    {nodes, _functions, _main, _names} = Program.code(run.program)
+    {:effect, {name, params, defaults, _type, savepoint, label}, _arguments} = elem(nodes, id)
+    cap = run.limits.value_parts
+    place = {id, env, k}
+
+    if used_up?(run, name) do
+      machine = {:effect, id, values, env, k, depth}
+      {:paused, {:quota, name}, Run.keep(run, :paused, {machine, max(-left, 0)}, steps - left)}
+    else
+      arguments = values ++ defaults
+
+      with {:ok, cap_left} <- Command.arguments(params, arguments, cap),
+           left = left - (cap - cap_left),
+           {:ok, parts} <- Snapshot.measure(env, k, cap) do
+        left = left - bsr(parts, 2)
+        kept = {{:wait, id, env, k, depth}, max(-left, 0)}
+        run = Run.wait(run, kept, steps - left, name, arguments, savepoint)
+        {:waiting, run.request, run}
+      else
+        {:error, reason, about, cap_left} ->
+          failed(reason, [label | about] ++ [:effect], place, run, steps - left + cap - cap_left)
+
+        :over ->
+          failed(:state_too_large, [cap], place, run, steps - left + cap)
+      end
+    end
+  end
 
   defp failed(reason, values, place, run, steps) do
     message = words(reason, values, run.limits)

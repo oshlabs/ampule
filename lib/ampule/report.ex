@@ -90,8 +90,9 @@ defmodule Ampule.Report do
   @typedoc ~S"""
   A report.
 
-  - `:kind`: `:error` for a run that failed, `:paused` for one that can go on, `:done`
-    for one that has ended.
+  - `:kind`: `:error` for a run that failed, `:waiting` for one that waits for an answer
+    of the host, `:paused` for one that can go on at once, `:done` for one that has
+    ended.
   - `:message`: what happened, in one sentence.
   - `:hint`: a suggestion, or `nil`.
   - `:at`: the place, or `nil` when there is none, as for a run that has ended.
@@ -106,7 +107,7 @@ defmodule Ampule.Report do
     inside the host. `format/2` leaves it out unless it is asked for. `nil` otherwise.
   """
   @type t :: %__MODULE__{
-          kind: :error | :paused | :done,
+          kind: :error | :waiting | :paused | :done,
           message: String.t(),
           hint: String.t() | nil,
           at: place | nil,
@@ -162,7 +163,7 @@ defmodule Ampule.Report do
       case report.kind do
         :error -> "** (script error) " <> report.message
         :paused -> "paused: " <> report.message
-        :done -> report.message
+        _waiting_or_done -> report.message
       end
 
     head = if report.hint, do: head <> ", " <> report.hint, else: head
@@ -271,7 +272,7 @@ defmodule Ampule.Report do
   # continuation of that moment, or nil.
   @spec build(
           Program.t(),
-          :error | :paused,
+          :error | :waiting | :paused,
           String.t(),
           String.t() | nil,
           {non_neg_integer, map, list} | nil
@@ -453,6 +454,31 @@ defmodule Ampule.Report do
     "#{label}: #{name} is #{show(value)}, and a function cannot be handed to a command"
   end
 
+  defp sentence(:argument_too_large, [label, name, :effect], limits)
+       when is_binary(label) and is_atom(name) do
+    "#{label}: up to #{name}, the arguments have more than #{limits.value_parts} parts, " <>
+      "and the host cannot be handed that much"
+  end
+
+  defp sentence(:argument_cannot_leave, [label, name, value, :effect], _limits)
+       when is_binary(label) and is_atom(name) do
+    "#{label}: #{name} is #{show(value)}, and a function cannot be handed to the host"
+  end
+
+  defp sentence(:bad_argument, [label, name, type, value, :effect], limits),
+    do: sentence(:bad_argument, [label, name, type, value], limits)
+
+  defp sentence(:state_too_large, [parts], _limits) when is_integer(parts) do
+    "the script holds more than #{parts} parts in its variables and its calls, " <>
+      "which is more than a run can wait with"
+  end
+
+  defp sentence(:bad_answer, [label, :type, _host], _limits) when is_binary(label),
+    do: "the host answered #{label} with a value that is not what the dialect declares"
+
+  defp sentence(:bad_answer, [label, refusal, _host], _limits) when is_binary(label),
+    do: "the answer of the host to #{label} cannot be handed to a script: #{Door.words(refusal)}"
+
   defp sentence(:command_failed, [_label, _host], _limits),
     do: "the command failed inside the host application"
 
@@ -492,6 +518,7 @@ defmodule Ampule.Report do
   @spec host(atom, [term]) :: host | nil
   def host(:command_failed, [_label, %{message: _, stack: _} = host]), do: host
   def host(:bad_result, [_label, _why, %{message: _, stack: _} = host]), do: host
+  def host(:bad_answer, [_label, _why, %{message: _, stack: _} = host]), do: host
   def host(_reason, _values), do: nil
 
   defp closest(name, named) do

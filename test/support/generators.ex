@@ -19,6 +19,7 @@ defmodule Ampule.Test.Generators do
   The scripts of `expression/0` and `script/0` are written in the dialect
   `Ampule.Test.Toolbox`. Both call its commands, and those of `script/0` read its
   context as well, so a run of one needs the context of `Ampule.Test.Toolbox.context/0`.
+  Both ask for its effects, which `Ampule.Test.Host` answers.
 
   ## Kinds
 
@@ -66,7 +67,8 @@ defmodule Ampule.Test.Generators do
     {"build", [:int, :list], :list},
     {"double", [:list, :int], :list},
     {"nest", [:pair, :int], :pair},
-    {"swell", [:text, :int], :text}
+    {"swell", [:text, :int], :text},
+    {"tell", [:int], :atom}
   ]
 
   # ------------------------------------------------------------ scripts
@@ -403,7 +405,12 @@ defmodule Ampule.Test.Generators do
       # a text that doubles with every round
       constant(
         "def swell(t, n) do\n  if n <= 0, do: t, else: swell(t <> \"-\" <> t, n - 1)\nend\n\n"
-      )
+      ),
+      # a request to the host with every round, of an effect that has a quota
+      map(of_kind(:text, depth, with_vars.(int: ["n"])), fn message ->
+        "def tell(n) do\n  if n <= 0 do\n    :ok\n  else\n    notify(\"ada\", #{message})\n" <>
+          "    tell(n - 1)\n  end\nend\n\n"
+      end)
     ]
     |> fixed_list()
     |> map(&Enum.join/1)
@@ -465,7 +472,7 @@ defmodule Ampule.Test.Generators do
   defp exactly(kind, depth, context) do
     calls = for {name, arguments, ^kind} <- context.calls, do: {:call, name, arguments}
     failing = shapes_that_can_fail(kind, context)
-    refusing = commands_that_can_refuse(kind, context)
+    refusing = commands_that_can_refuse(kind, context) ++ effects_that_can_refuse(kind, context)
 
     # A shape that can fail is rare: a script has many expressions, and it gets
     # nowhere when one in ten of them ends it.
@@ -539,8 +546,32 @@ defmodule Ampule.Test.Generators do
   # The shapes an expression of a kind can have. Those of every kind first.
   defp shapes(kind, context) do
     [:if, :if_on_one_line, :block, :or_else, :and_also, :case_of_atom, :same_twice] ++
-      shapes_of(kind, context) ++ commands_of(kind) ++ context_of(kind, context)
+      shapes_of(kind, context) ++
+      commands_of(kind) ++ effects_of(kind, context) ++ context_of(kind, context)
   end
+
+  # Calls of effects with arguments that are never refused. The host of the
+  # tests answers each the same way every time, and has each as a function, so
+  # Elixir can run these as well.
+  defp effects_of(:fun, _context), do: []
+  defp effects_of(:int, _context), do: [:fetched, :picked]
+  defp effects_of(:text, _context), do: [:fetched, :asked]
+  defp effects_of(:null, _context), do: [:fetched, :checkpoint]
+  # A run can notify three times. In a script with loops that would end most runs.
+  defp effects_of(:atom, %{calls: []}), do: [:fetched, :notified]
+  defp effects_of(_kind, _context), do: [:fetched]
+
+  # Calls of effects that refuse some values of the right kind, that a run can
+  # only make so often, or that hand the host what cannot be handed over. They
+  # are for script/0 alone.
+  defp effects_that_can_refuse(_kind, %{calls: []}), do: []
+  defp effects_that_can_refuse(:int, _context), do: [:effect_pick]
+  defp effects_that_can_refuse(:text, _context), do: [:effect_ask]
+  defp effects_that_can_refuse(:atom, _context), do: [:effect_notify]
+  defp effects_that_can_refuse(:bool, _context), do: [:effect_review]
+  defp effects_that_can_refuse(:fun, _context), do: [:effect_fetch_function]
+  defp effects_that_can_refuse(:pair, _context), do: [:effect_fetch_nest]
+  defp effects_that_can_refuse(_kind, _context), do: []
 
   # Calls of commands that take every value of a kind. The commands are functions
   # of a module, so Elixir can run these as well.
@@ -796,6 +827,51 @@ defmodule Ampule.Test.Generators do
   defp shape(:command_keep_nest, _kind, depth, context) do
     map(fixed_list([of_kind(:pair, depth, context), integer(1..40)]), fn [pair, rounds] ->
       "keep(nest(#{pair}, #{rounds}))"
+    end)
+  end
+
+  # ---- effects
+
+  defp shape(:fetched, kind, depth, context),
+    do: map(of_kind(kind, depth, context), &"fetch(#{&1})")
+
+  defp shape(:asked, _kind, _depth, _context), do: map(literal(:text), &"ask(#{&1})")
+
+  defp shape(:picked, _kind, _depth, _context) do
+    small = integer(-1_000..1_000)
+
+    one_of([
+      map(small, &"pick(#{number(&1)})"),
+      map(fixed_list([small, small]), fn [low, high] ->
+        "pick(#{number(low)}, #{number(high)})"
+      end)
+    ])
+  end
+
+  defp shape(:checkpoint, _kind, _depth, _context), do: constant("checkpoint()")
+  defp shape(:notified, _kind, _depth, _context), do: map(literal(:text), &"notify(#{&1})")
+
+  defp shape(:effect_pick, _kind, depth, context),
+    do: two(:int, :int, depth, context, &"pick(#{&1}, #{&2})")
+
+  defp shape(:effect_ask, _kind, depth, context),
+    do: map(of_kind(:text, depth, context), &"ask(#{&1})")
+
+  defp shape(:effect_notify, _kind, depth, context),
+    do: two(:text, :text, depth, context, &"notify(#{&1}, #{&2})")
+
+  defp shape(:effect_review, _kind, depth, context) do
+    map(of_kind(:map, depth, context), fn document ->
+      "(case review(#{document}) do\n  {:approved, _} -> true\n  {:rejected, _} -> false\nend)"
+    end)
+  end
+
+  defp shape(:effect_fetch_function, _kind, depth, context),
+    do: map(of_kind(:fun, depth, context), &"fetch(#{&1})")
+
+  defp shape(:effect_fetch_nest, _kind, depth, context) do
+    map(fixed_list([of_kind(:pair, depth, context), integer(1..40)]), fn [pair, rounds] ->
+      "fetch(nest(#{pair}, #{rounds}))"
     end)
   end
 
