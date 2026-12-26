@@ -1,17 +1,17 @@
 # Ampule: design
 
-Draft 1, 26 December 2026.
+Version 1, agreed on 26 December 2026.
 
 Ampule is an Elixir library that lets an application run scripts written by people it does not trust. The application defines a small language for its own domain, called a dialect, on top of a base language that looks like Elixir. Ampule compiles scripts in that dialect and runs them in its own interpreter. A script can then use only what the dialect offers, can use only as much processor time and memory as it is given, and can be stopped wherever it waits, stored, and continued later.
 
-**Status.** Nothing in this document is built. The repository holds the project skeleton, this design and the [plan](plan.md). The design is the outcome of a discussion on 25 and 26 December 2026 in which each claim was checked on a throwaway implementation. This document calls it "the trial". The trial is not in the repository. The plan rebuilds its experiments as tests.
+**Status.** The design is agreed, and the library is being built in the milestones of the [plan](plan.md), which says how far the work is. The design is the outcome of a discussion on 25 and 26 December 2026 in which each claim was checked on a throwaway implementation. This document calls it "the trial". The trial is not in the repository. The plan rebuilds its experiments as tests.
 
 **How to read this document.**
 
 - Sections 1 to 4 give the picture: what Ampule is, the words used, who is trusted, and one example from start to end.
 - Sections 5 to 10 are the reference: the language, dialects, compiling, running, limits and safety, errors and debugging.
 - Section 11 lists the public modules and types. Section 12 covers documentation, the demo and testing.
-- Section 13 lists the choices that were made while writing this document and have not been discussed. In the text they are marked **(P1)**, **(P2)** and so on. Everything else was agreed in the discussion, or is a detail that fills in a point that was agreed.
+- Section 13 lists the choices that were made while writing this document. They were not part of the discussion and were accepted afterwards, as written. In the text they are marked **(P1)**, **(P2)** and so on. Everything else was agreed in the discussion, or is a detail that fills in a point that was agreed.
 - A line that starts with **Measured** reports what the trial showed. A line that starts with **Not in the trial** marks a part that is designed and has not been tried.
 
 **Contents**
@@ -42,6 +42,8 @@ An application that depends on Ampule gets four things.
 4. **Runs that can be stored.** Everything a running script still has to do is ordinary data. Wherever a script waits for the application, its state can be written to a database or a file, typically as a few hundred bytes, and continued later: in another process, on another node, or after a crash.
 
 Two more requirements carry the same weight as these four. A script author who makes a mistake gets a message that is at least as helpful as what Elixir prints for the same mistake in Elixir code. And the library is documented from its module docs, function docs and doctests, with specs and typed structs throughout.
+
+Ampule is written in Elixir alone. It has no native code of its own, neither NIFs nor ports, and nothing in a script can reach native code except through a command that the dialect author wrote. Where Ampule needs a hash or a signature, it uses the `crypto` application that comes with Erlang/OTP.
 
 Ampule is deliberately not these things:
 
@@ -197,7 +199,7 @@ snapshot = Ampule.dump(run)
 {:done, :ok, _run} = Ampule.resume(run, :ok)
 ```
 
-**Measured.** In the trial, a run that waits inside a function with three variables, one of them a `SIP.URI`, was stored as 399 bytes. Another run, parked on a review and stored as 141 bytes, was continued in another OS process.
+**Measured.** In the trial, a run that waits inside a function with three variables, one of them a `SIP.URI`, was stored as 399 bytes. Another run, parked on a review and stored as 141 bytes, was continued in a second Erlang VM that was started separately, to show that a snapshot holds nothing that belongs to the VM which made it.
 
 ### 4.5 An event
 
@@ -941,7 +943,7 @@ end
 | Hangup arrives while the script is computing | held through 74 more runs of 1,000 steps until the next wait, whose effect was never started |
 | Key press during a bridge, and a second one while the first handler was busy | second one held until the first ended; the script was still waiting on the same bridge and finished later with its variables |
 | 200,000 key presses against a budget of 1,000,000 steps | 166,666 handlers ran, then the run was stopped |
-| Run parked on a review, stored in 141 bytes, deadline delivered in another OS process | handler ran there |
+| Run parked on a review, stored in 141 bytes, deadline delivered in a second Erlang VM that was started separately | handler ran there |
 | Event that carries a process identifier, or a list of 300,000 elements | refused |
 | 20,000 random scripts with two random handlers each, events at random waits, 8,395 handler runs | no exception, nothing stopped from outside, slowest run 32 ms |
 
@@ -1579,6 +1581,7 @@ The code of the notebooks is run by a test, so that the demo keeps working.
 
 ### 12.3 Testing
 
+- **The build is one command,** `mix ci`: formatting, compiling without warnings, Credo, the tests, Dialyzer and the documentation. A GitHub Actions workflow runs the same command. It is started by hand until Actions can run for the repository, so until then the build runs on the developer's machine before every push.
 - **Unit tests and doctests** for every construct of the language and every function of the library.
 - **Property tests:**
   - compiling the same text twice gives the same program;
@@ -1601,7 +1604,7 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   A fuzz test passes when there is no exception, no internal error, nothing stopped from outside by the memory limit or the watchdog, every call of bounded steps within a time limit, no atom made from script text, every report small and with a place, and no broken value handed to the host.
 
   The generator of the trial has a known weakness: about nine in ten of its scripts end early on a type error, so long interactions are thinly covered. The real generator also makes scripts that are right in their types.
-- **A short fuzz run in every build,** with fixed seeds and one new seed, and long runs every night.
+- **A short fuzz run in every build,** with fixed seeds and one new seed. Long runs are started with `mix fuzz`, and run every night once the build runs on a server.
 - **Every supported version of Elixir and OTP** is in the build matrix, with a test of the shapes that the parser gives (section 5.1).
 - **Tests of memory run under a limit of the operating system** and with bounded sizes (rule 4 in section 9.8).
 - **Benchmarks are kept:** time per step for the standard loops, compile time, size of snapshots.
@@ -1611,7 +1614,7 @@ The code of the notebooks is run by a test, so that the demo keeps working.
 
 ## 13. Choices made while writing this document
 
-These were not discussed. Each is open for review. If time is short, the ones that shape the most are 2, 3, 6, 13, 14 and 21.
+These were not part of the discussion. They were reviewed with the rest of this document and accepted as written on 26 December 2026. Each keeps its alternative here, so that a later change of mind has a place to start. The ones that shape the most are 2, 3, 6, 13, 14 and 21.
 
 1. **Small parts of Elixir that the trial did not have** (sections 5.2, 5.5, 5.6, 5.7): ranges, the pin, `===` and `!==`, `--`, `in`, the access brackets, `unless`, `&`, and `fn` with several clauses. A script author who knows Elixir expects them, and each is small. The alternative is to leave each out until somebody asks.
 2. **Entries** (sections 5.8, 6.8). `entry route(name :: text)` gives scripts blocks such as `route "internal" do ... end` with a written-out key, and the host starts a run at one of them. The first proposal showed this as `handler route(name)` without details. The alternative is to let the host call a function of the script by name, `def route("internal") do`, which gives patterns for free and looks less like a language of its own.

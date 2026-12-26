@@ -1,16 +1,17 @@
 # Ampule: plan
 
-This plan builds the library described in [design.md](design.md), in milestones that each end with something that runs and is tested. Nothing is built yet.
+This plan builds the library described in [design.md](design.md), in milestones that each end with something that runs and is tested. A milestone that is finished is marked as done.
 
-## Before the first milestone
+## Decided before the first milestone
 
-- Review the 24 choices in section 13 of the design. Numbers 2, 3, 6, 13, 14 and 21 shape the most.
-- Choose a licence for the repository.
-- Say whether the build may run on GitHub Actions.
+- The 24 choices in section 13 of the design are accepted as written.
+- The licence is Apache-2.0.
+- The build is one command, `mix ci`. A GitHub Actions workflow runs the same command. It is started by hand until Actions can run for the repository.
 
 ## Rules for every milestone
 
 - One branch and one pull request for each milestone.
+- `mix ci` passes before anything is pushed.
 - Tests come with the code: unit tests, doctests, and a property test wherever a rule can be stated.
 - Everything public gets its doc, spec and doctest when it is added.
 - Every new operation goes into the fuzz generators. No change may make a fuzz test fail.
@@ -19,8 +20,8 @@ This plan builds the library described in [design.md](design.md), in milestones 
 
 ## Milestones
 
-1. **Ground work**
-   - Builds: checks on every push (format, no warnings, tests, Dialyzer, Credo), ExDoc, the layout for fuzz tests and benchmarks.
+1. **Ground work** (done)
+   - Builds: `mix ci` (format, no warnings, Credo, tests, Dialyzer, ExDoc) and the workflow that runs it, the licence, `mix fuzz` and `mix bench` with the layout for fuzz tests and benchmarks.
    - Done when: the build is green on the skeleton.
 2. **Core machine**
    - Builds: parsing with names as data; compiler and machine for numbers, text, variables, `if`, `case`, `def`, `fn` and tail calls; steps, pausing and continuing; errors with places from the first day, and `Ampule.where`.
@@ -33,7 +34,7 @@ This plan builds the library described in [design.md](design.md), in milestones 
    - Done when: wrong arguments are refused before a command runs, and a command that raises gives a report with the part for the host developer.
 5. **Effects and snapshots**
    - Builds: `defeffect`, requests, `resume`, `drive`, quotas, the budget for the life of a run, `grant`, `dump` and `load` with the full check and the signature, stored programs.
-   - Done when: the document flow, with a map in place of the document, parks at a review, is stored, and finishes in another OS process; damaged snapshots are refused without an exception.
+   - Done when: the document flow, with a map in place of the document, parks at a review, is stored, and finishes in a second Erlang VM that is started separately; damaged snapshots are refused without an exception.
 6. **The rest of the language**
    - Builds: guards, `cond`, `with`, functions with several clauses, `&`, ranges, `raise`, the other small parts of Elixir in choice 1 of design 13, and the bit syntax as a feature that is off by default.
    - Done when: a long loop runs through every branching construct in constant memory.
