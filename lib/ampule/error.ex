@@ -18,17 +18,21 @@ defmodule Ampule.Error do
   | `:not_text`, `:not_for_text` | joined or filled a text with something that cannot be text |
   | `:not_ordered` | used `<`, `<=`, `>` or `>=` on something other than two numbers or two texts |
   | `:not_boolean` | gave `and`, `or` or `not` something other than `true` or `false` |
-  | `:not_lists`, `:improper_list` | joined two values with `++` that are not both lists, or gave a list a tail that is no list |
+  | `:not_lists`, `:improper_list` | used `++` or `--` on two values that are not both lists, or gave a list a tail that is no list |
   | `:not_a_map`, `:not_a_key` | changed a key of something that is no map, or used a key that cannot be one |
   | `:no_key`, `:no_field` | asked for a key that the map does not have, or for a key of something that is no map |
   | `:no_match` | had a pattern on the left of `=` that did not match |
-  | `:no_clause`, `:no_function_clause` | had no clause that matched |
+  | `:no_clause`, `:no_function_clause`, `:no_with_clause` | had no clause that matched: in a `case`, in a function, in the `else` of a `with` |
+  | `:no_cond_clause` | had a `cond` of which no condition was true |
+  | `:raised` | ended the run with `raise`. The message is the text it gave, on one line and up to 300 bytes of it. |
+  | `:not_whole_bytes` | put bits together with `<<>>` that are not whole bytes |
+  | `:range_without_step` | wrote a range that counts down without its step, as in `3..1` |
   | `:not_a_function`, `:wrong_arity` | called something that is not a function, or with the wrong number of arguments |
   | `:call_depth` | nested calls deeper than the limit `:call_depth` |
   | `:value_too_large`, `:list_too_large` | asked for a text over the limit `:value_bytes`, or joined a list of more elements than a value may have parts |
-  | `:comparison_too_large` | compared values of more parts than the limit `:compare_parts` |
+  | `:comparison_too_large` | compared values of more parts than the limit `:compare_parts` in one comparison, or did more of such work than one step may: in the patterns and guards that one choice of a clause tried, or with the keys of one map that is written out |
   | `:result_too_large`, `:result_cannot_leave` | ended with a value of more parts than the limit `:value_parts`, or with a function in it |
-  | `:bad_argument` | called a command or an effect with an argument that is not of the type of its parameter |
+  | `:bad_argument` | called a command or an effect with an argument that is not of the type of its parameter, or gave a function or an operator of the language, such as `length` or `in`, a value it cannot work on |
   | `:argument_too_large`, `:argument_cannot_leave` | called a command or an effect with arguments of more parts than the limit `:value_parts`, or with a function in them |
   | `:state_too_large` | asked for an effect while it held more than the limit `:value_parts` allows a run to hold where it waits. `Ampule.dump/2` gives an error with this reason for a paused run that holds as much, and that run can go on. |
 

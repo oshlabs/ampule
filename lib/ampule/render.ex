@@ -79,6 +79,14 @@ defmodule Ampule.Render do
   defp render(%Function{arity: arity}, left) when is_integer(arity),
     do: cut("#Function<fn/#{arity}>", left)
 
+  defp render(%Range{first: first, last: last, step: 1}, left)
+       when is_integer(first) and is_integer(last),
+       do: cut("#{first}..#{last}", left)
+
+  defp render(%Range{first: first, last: last, step: step}, left)
+       when is_integer(first) and is_integer(last) and is_integer(step),
+       do: cut("#{first}..#{last}//#{step}", left)
+
   defp render(_value, left), do: cut("#Value", left)
 
   defp cut(text, left) when byte_size(text) <= left, do: {text, left - byte_size(text)}

@@ -10,14 +10,14 @@ defmodule Ampule do
   > #### Under construction {: .warning}
   >
   > The [design](design.md) describes the whole library, and the [plan](plan.md) says how
-  > far the work is. What exists is the core, its values, dialects, effects and stored
-  > runs: a script of numbers, text, atoms, lists, tuples, maps, variables, patterns,
-  > `if`, `case`, `def` and `fn` can be compiled and run, paused after any number of
-  > steps and continued, and every error says where in the script it happened. An
-  > application can declare the commands, the effects and the context of its own
-  > dialect, and a run that waits for the host can be stored and finished later, in
-  > another VM. The library, structs, events and script modules come with the next
-  > milestones.
+  > far the work is. What exists is the base language, dialects, effects and stored
+  > runs: a script of numbers, text, atoms, lists, tuples, maps, ranges, variables,
+  > patterns and guards, with `if`, `cond`, `case`, `with`, `def`, `fn` and `&`, can be
+  > compiled and run, paused after any number of steps and continued, and every error
+  > says where in the script it happened. An application can declare the commands, the
+  > effects and the context of its own dialect, and a run that waits for the host can
+  > be stored and finished later, in another VM. The library, structs, events and
+  > script modules come with the next milestones.
 
   ## Compiling and running
 
@@ -92,6 +92,53 @@ defmodule Ampule do
   than the limit `:value_parts` of `Ampule.Limits`, or one with a function value in it,
   ends the run with an error. So the result of a run that is done can be compared, sent
   and stored like any other term of its size.
+
+  ## Branches and functions
+
+  The base language has what a script author who knows Elixir expects: `if`, `unless`,
+  `cond`, `case` and `with`, guards, functions with several clauses, `fn` and `&`,
+  ranges, and `raise`. A loop is a function that calls itself, and a call that is the
+  last thing a function does goes on for as long as the run has steps, in constant
+  memory.
+
+      iex> source = ~S\"""
+      ...> def price(%{kind: :letter, grams: grams}) when grams <= 20, do: 115
+      ...> def price(%{kind: :letter, grams: grams}) when grams in 21..50, do: 230
+      ...> def price(%{kind: :parcel} = item), do: 695 + surcharge(item[:insured])
+      ...>
+      ...> defp surcharge(nil), do: 0
+      ...> defp surcharge(value) when is_integer(value), do: div(value, 100)
+      ...>
+      ...> def total(items), do: sum(items, &price/1, 0)
+      ...>
+      ...> defp sum([], _price, total), do: total
+      ...> defp sum([item | rest], price, total), do: sum(rest, price, total + price.(item))
+      ...>
+      ...> with [_ | _] = items <- @items,
+      ...>      cents when cents < 10_000 <- total(items) do
+      ...>   {:ok, cents}
+      ...> else
+      ...>   [] -> {:error, :nothing_to_send}
+      ...>   cents -> raise "#{cents} cents is more than a script may spend"
+      ...> end
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, %Ampule.Dialect{context: [items: :any]})
+      iex> items = [%{kind: :letter, grams: 20}, %{kind: :parcel, insured: 25_000}]
+      iex> {:done, result, _run} = Ampule.run(program, context: %{items: items})
+      iex> result
+      {:ok, 1060}
+      iex> {:done, result, _run} = Ampule.run(program, context: %{items: []})
+      iex> result
+      {:error, %Ampule.Symbol{name: "nothing_to_send"}}
+      iex> {:error, error, _run} = Ampule.run(program, context: %{items: [%{kind: :letter, grams: 70}]})
+      iex> error.message
+      "no clause of price/1 matches the argument %{grams: 70, kind: :letter}"
+
+  There is no `try`: nothing in a script catches an error. A failure that a script
+  should handle is a value, such as `{:error, reason}`, and `raise` ends the run with
+  its text as the message. A dialect can switch each of these constructs off, and can
+  switch on the bit syntax, `<<...>>`, for scripts that take bytes apart: see
+  `Ampule.Dialect`.
 
   ## Dialects
 
@@ -1184,6 +1231,9 @@ defmodule Ampule do
   end
 
   defp failed(reason, values, place, run, steps) do
+    values =
+      if reason == :no_function_clause, do: [callee(run.program, place) | values], else: values
+
     message = words(reason, values, run.limits)
     report = report(run.program, :error, message, hint(reason, values), place)
     report = %{report | host: Report.host(reason, values)}
@@ -1201,6 +1251,21 @@ defmodule Ampule do
   catch
     _kind, _reason -> %Report{kind: kind, message: message}
   end
+
+  # The name of the function that a call names, for the message about a call
+  # that no clause takes. A function value has none.
+  defp callee(program, {id, _env, _k}) do
+    {nodes, _functions, _main, _names} = Program.code(program)
+
+    case elem(nodes, id) do
+      {:call, index, _arguments, _tail?} -> elem(Program.debug(program).labels, index)
+      _other -> nil
+    end
+  rescue
+    _exception -> nil
+  end
+
+  defp callee(_program, _place), do: nil
 
   defp words(reason, values, limits) do
     Report.words(reason, values, limits)

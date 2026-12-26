@@ -32,6 +32,7 @@ defmodule Ampule.Machine do
   #     {:eargs, node, rest, values}      the arguments of a call of an effect
   #     {:applyf, node}                   the function of f.(x) is being worked on
   #     {:applya, node, function, rest, values}
+  #     {:with, node, step}               the value of a step of with is being worked on
   #     {:ret, variables, call}           a call returns to its caller
   #
   # A frame names its node and reads the rest from the program, which keeps a
@@ -44,6 +45,13 @@ defmodule Ampule.Machine do
   # with those values. What happens next is not its business: the run checks the
   # arguments, counts the quota and makes the request. The run goes on when the
   # machine is given the answer, as the value of the call.
+  #
+  # ## Guards
+  #
+  # The guard of a clause is not made of nodes. It is a tree inside the clause,
+  # and it is worked out in one go while the clause is looked for: it has no
+  # calls and nothing that repeats, so it ends by itself, and its work is
+  # charged like the same work anywhere else.
   #
   # ## Errors
   #
@@ -80,6 +88,7 @@ defmodule Ampule.Machine do
   defmacrop compare_parts(m), do: quote(do: :erlang.element(6, unquote(m)))
   defmacrop door(m), do: quote(do: :erlang.element(7, unquote(m)))
   defmacrop context(m), do: quote(do: :erlang.element(8, unquote(m)))
+  defmacrop choice(m), do: quote(do: :erlang.element(9, unquote(m)))
 
   @typedoc ~S"""
   Where a run stands between two steps.
@@ -130,7 +139,7 @@ defmodule Ampule.Machine do
       when is_integer(steps) and is_map(context) do
     m =
       {nodes, functions, bsl(1, limits.integer_bits), limits.call_depth, limits.value_bytes,
-       limits.compare_parts, {names, limits}, context}
+       limits.compare_parts, {names, limits}, context, limits.compare_parts + limits.source_bytes}
 
     case state do
       {:eval, id, env, k, depth} -> eval(id, env, k, steps, depth, m)
@@ -215,8 +224,20 @@ defmodule Ampule.Machine do
   # A tuple, a list or a map: its parts are worked on from left to right, and it
   # is made when the last one is there.
   defp node(id, env, k, gas, depth, m, {kind, [first | rest]})
-       when kind in [:tuple, :list, :cons, :map, :update],
+       when kind in [:tuple, :list, :cons, :map, :update, :range],
        do: eval(first, env, [{:build, id, rest, []} | k], gas, depth, m)
+
+  defp node(id, env, k, gas, depth, m, {:bits, [first | rest], _segments}),
+    do: eval(first, env, [{:build, id, rest, []} | k], gas, depth, m)
+
+  defp node(id, env, k, gas, depth, m, {:with, steps, _body, _clauses}) do
+    {_pattern, _guard, value} = :erlang.element(1, steps)
+    eval(value, env, [{:with, id, 1} | k], gas, depth, m)
+  end
+
+  # Where a cond ends up when none of its conditions holds.
+  defp node(id, env, k, gas, _depth, _m, {:fail, reason}),
+    do: {:error, reason, [], {id, env, k}, gas}
 
   defp node(id, env, k, gas, depth, m, {:field, map, _key}),
     do: eval(map, env, [{:field, id} | k], gas, depth, m)
@@ -320,25 +341,39 @@ defmodule Ampule.Machine do
   defp cont(value, env, [{:match, id} | k], gas, depth, m) do
     {:match, pattern, _value} = node_at(m, id)
 
-    case match(pattern, value, env, gas, m) do
-      {:ok, env, gas} -> cont(value, env, k, gas, depth, m)
-      {:nomatch, gas} -> {:error, :no_match, [value], {id, env, k}, gas}
-      {:error, reason, values, gas} -> {:error, reason, values, {id, env, k}, gas}
+    most = choice(m)
+
+    case match(pattern, value, env, most, m) do
+      {:ok, env, left} ->
+        cont(value, env, k, gas - most + left, depth, m)
+
+      {:nomatch, left} ->
+        {:error, :no_match, [value], {id, env, k}, gas - most + left}
+
+      {:error, reason, values, left} ->
+        {:error, reason, values, {id, env, k}, gas - most + left}
     end
   end
 
   defp cont(value, env, [{:case, id} | k], gas, depth, m) do
     {:case, _subject, clauses} = node_at(m, id)
 
-    case select(clauses, value, env, gas, m) do
-      {:ok, body, env, gas} -> eval(body, env, k, gas, depth, m)
-      {:nomatch, gas} -> {:error, :no_clause, [value], {id, env, k}, gas}
-      {:error, reason, values, gas} -> {:error, reason, values, {id, env, k}, gas}
+    most = choice(m)
+
+    case select(clauses, value, env, most, m) do
+      {:ok, body, env, left} ->
+        eval(body, env, k, gas - most + left, depth, m)
+
+      {:nomatch, left} ->
+        {:error, :no_clause, [value], {id, env, k}, gas - most + left}
+
+      {:error, reason, values, left} ->
+        {:error, reason, values, {id, env, k}, gas - most + left}
     end
   end
 
   defp cont(value, env, [{:build, id, [], values} | k], gas, depth, m) do
-    case build(node_at(m, id), [value | values]) do
+    case build(node_at(m, id), [value | values], m) do
       {:ok, result} -> cont(result, env, k, gas, depth, m)
       {:ok, result, cost} -> cont(result, env, k, gas - cost, depth, m)
       {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
@@ -351,15 +386,9 @@ defmodule Ampule.Machine do
   defp cont(value, env, [{:field, id} | k], gas, depth, m) do
     {:field, _map, key} = node_at(m, id)
 
-    case value do
-      %{^key => found} when is_plain_map(value) ->
-        cont(found, env, k, gas - Walk.key_cost(key), depth, m)
-
-      _other when is_plain_map(value) ->
-        {:error, :no_key, [key, value], {id, env, k}, gas}
-
-      _other ->
-        {:error, :no_field, [value, key], {id, env, k}, gas}
+    case field(value, key) do
+      {:ok, found, cost} -> cont(found, env, k, gas - cost, depth, m)
+      {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
     end
   end
 
@@ -368,7 +397,46 @@ defmodule Ampule.Machine do
 
     case op1(operator, value) do
       {:ok, result} -> cont(result, env, k, gas, depth, m)
+      {:ok, result, cost} -> cont(result, env, k, gas - cost, depth, m)
       {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
+    end
+  end
+
+  # The value of a step of with is there. One that matches goes on to the next
+  # step, and after the last one to the body. One that does not match goes to
+  # the clauses of else, or is the value of the whole with.
+  defp cont(value, env, [{:with, id, index} | k], gas, depth, m) do
+    {:with, steps, body, clauses} = node_at(m, id)
+    {pattern, guard, _value} = :erlang.element(index, steps)
+
+    most = choice(m)
+
+    case match_guarded(pattern, guard, value, env, most, m) do
+      {:ok, env, left} when index == tuple_size(steps) ->
+        eval(body, env, k, gas - most + left, depth, m)
+
+      {:ok, env, left} ->
+        {_pattern, _guard, next} = :erlang.element(index + 1, steps)
+        eval(next, env, [{:with, id, index + 1} | k], gas - most + left, depth, m)
+
+      {:nomatch, left} when clauses == nil ->
+        cont(value, env, k, gas - most + left, depth, m)
+
+      # The clauses of else are chosen with what the step has left.
+      {:nomatch, left} ->
+        case select(clauses, value, env, left, m) do
+          {:ok, body, env, left} ->
+            eval(body, env, k, gas - most + left, depth, m)
+
+          {:nomatch, left} ->
+            {:error, :no_with_clause, [value], {id, env, k}, gas - most + left}
+
+          {:error, reason, values, left} ->
+            {:error, reason, values, {id, env, k}, gas - most + left}
+        end
+
+      {:error, reason, values, left} ->
+        {:error, reason, values, {id, env, k}, gas - most + left}
     end
   end
 
@@ -445,10 +513,17 @@ defmodule Ampule.Machine do
 
   # A call of a function with a name.
   defp call(index, env, k, gas, depth, m, id, args) do
-    case select_clause(function_at(m, index), args, %{}, gas, m) do
-      {:ok, body, callee_env, gas} -> enter(body, env, k, gas, depth, m, id, callee_env)
-      {:nomatch, gas} -> {:error, :no_function_clause, [], {id, env, k}, gas}
-      {:error, reason, values, gas} -> {:error, reason, values, {id, env, k}, gas}
+    most = choice(m)
+
+    case select_clause(function_at(m, index), args, %{}, most, m) do
+      {:ok, body, callee_env, left} ->
+        enter(body, env, k, gas - most + left, depth, m, id, callee_env)
+
+      {:nomatch, left} ->
+        {:error, :no_function_clause, args, {id, env, k}, gas - most + left}
+
+      {:error, reason, values, left} ->
+        {:error, reason, values, {id, env, k}, gas - most + left}
     end
   end
 
@@ -464,10 +539,17 @@ defmodule Ampule.Machine do
          args
        )
        when length(args) == arity do
-    case select_clause(function_at(m, index), args, kept, gas, m) do
-      {:ok, body, callee_env, gas} -> enter(body, env, k, gas, depth, m, id, callee_env)
-      {:nomatch, gas} -> {:error, :no_function_clause, [], {id, env, k}, gas}
-      {:error, reason, values, gas} -> {:error, reason, values, {id, env, k}, gas}
+    most = choice(m)
+
+    case select_clause(function_at(m, index), args, kept, most, m) do
+      {:ok, body, callee_env, left} ->
+        enter(body, env, k, gas - most + left, depth, m, id, callee_env)
+
+      {:nomatch, left} ->
+        {:error, :no_function_clause, args, {id, env, k}, gas - most + left}
+
+      {:error, reason, values, left} ->
+        {:error, reason, values, {id, env, k}, gas - most + left}
     end
   end
 
@@ -510,9 +592,19 @@ defmodule Ampule.Machine do
 
   defp select_clause([], _args, _env, gas, _m), do: {:nomatch, gas}
 
-  defp select_clause([{patterns, _guard, body} | rest], args, env, gas, m) do
+  defp select_clause([{patterns, nil, body} | rest], args, env, gas, m) do
     case match_all(patterns, args, env, gas, m) do
       {:ok, env, gas} -> {:ok, body, env, gas}
+      {:nomatch, gas} -> select_clause(rest, args, env, gas - 1, m)
+      error -> error
+    end
+  end
+
+  defp select_clause([{patterns, guard, body} | rest], args, env, gas, m) do
+    with {:ok, bound, gas} <- match_all(patterns, args, env, gas, m),
+         {:ok, bound, gas} <- guarded(guard, bound, gas, m) do
+      {:ok, body, bound, gas}
+    else
       {:nomatch, gas} -> select_clause(rest, args, env, gas - 1, m)
       error -> error
     end
@@ -526,14 +618,46 @@ defmodule Ampule.Machine do
   # A variable, _ and a value that is written out cost nothing beyond the step
   # of the node they belong to. A pattern with parts costs a step for each part
   # that is looked at, and what compares a text or a whole value costs by size.
+  #
+  # Choosing a clause is one piece of work: all the patterns and guards that are
+  # tried, between two steps at which a run can pause. A script decides how many
+  # they are and how large the values are that each of them walks, so what they
+  # cost together has a limit. The count of steps that is handed through them
+  # is what is left of that limit, choice(m), and whoever starts the work takes
+  # what was used from the steps of the run. Where the cost grows with a value,
+  # the work stops when nothing is left: over().
+  #
+  # The limit is the parts of one comparison and the bytes of a script. What
+  # does not grow with a value costs at most a step for every two bytes of the
+  # script, so it never reaches the limit by itself.
+
+  defp over(left, m), do: {:error, :comparison_too_large, [compare_parts(m), :choice], left}
 
   defp select([], _value, _env, gas, _m), do: {:nomatch, gas}
 
-  defp select([{pattern, _guard, body} | rest], value, env, gas, m) do
+  defp select([{pattern, nil, body} | rest], value, env, gas, m) do
     case match(pattern, value, env, gas, m) do
       {:ok, env, gas} -> {:ok, body, env, gas}
       {:nomatch, gas} -> select(rest, value, env, gas - 1, m)
       error -> error
+    end
+  end
+
+  defp select([{pattern, guard, body} | rest], value, env, gas, m) do
+    case match_guarded(pattern, guard, value, env, gas, m) do
+      {:ok, env, gas} -> {:ok, body, env, gas}
+      {:nomatch, gas} -> select(rest, value, env, gas - 1, m)
+      error -> error
+    end
+  end
+
+  # A pattern with the guard that stands after it.
+  defp match_guarded(pattern, nil, value, env, gas, m), do: match(pattern, value, env, gas, m)
+
+  defp match_guarded(pattern, guard, value, env, gas, m) do
+    case match(pattern, value, env, gas, m) do
+      {:ok, bound, gas} -> guarded(guard, bound, gas, m)
+      stop -> stop
     end
   end
 
@@ -580,9 +704,19 @@ defmodule Ampule.Machine do
 
   defp match({:pprefix, _prefix, _rest}, _value, _env, gas, _m), do: {:nomatch, gas}
 
+  # <<...>>. What a segment takes out of the text is a part of it, and is not
+  # copied.
+  defp match({:pbits, segments}, value, env, gas, m) when is_binary(value),
+    do: match_bits(segments, value, env, gas, m)
+
+  defp match({:pbits, _segments}, _value, _env, gas, _m), do: {:nomatch, gas}
+
   # ^name, and a name that stands in the pattern for the second time: the value
   # must be the one the variable has. 1 and 1.0 are not the same here, as in
   # Elixir.
+  defp match({kind, _slot}, _value, _env, gas, m) when kind in [:ppin, :psame] and gas <= 0,
+    do: over(gas, m)
+
   defp match({kind, slot}, value, env, gas, m) when kind in [:ppin, :psame] do
     case env do
       %{^slot => bound} ->
@@ -604,6 +738,92 @@ defmodule Ampule.Machine do
       {:ok, env, gas} -> match(other, value, env, gas, m)
       stop -> stop
     end
+  end
+
+  defp match_bits([], <<>>, env, gas, _m), do: {:ok, env, gas}
+  defp match_bits([], _rest, _env, gas, _m), do: {:nomatch, gas}
+
+  defp match_bits(_segments, _bits, _env, gas, m) when gas <= 0, do: over(gas, m)
+
+  defp match_bits([{pattern, type, size, endian, signed?} | segments], bits, env, gas, m) do
+    with {:ok, size} <- size_of(size, env),
+         {:ok, value, rest} <- take(type, size, endian, signed?, bits, m),
+         {:ok, env, gas} <- match(pattern, value, env, gas - 1 - taken(type, size), m) do
+      match_bits(segments, rest, env, gas, m)
+    else
+      :nomatch -> {:nomatch, gas - 1}
+      {:error, reason, values} -> {:error, reason, values, gas - 1}
+      stop -> stop
+    end
+  end
+
+  # A whole number is made from the bits it is read from, which costs a step
+  # for every 64 bytes of them. A text that is taken out is a part of the text
+  # that is matched, whatever its size.
+  defp taken(:integer, size) when is_integer(size), do: bsr(size, 9)
+  defp taken(_type, _size), do: 0
+
+  # The size of a segment, which can be the value of a variable.
+  defp size_of({:slot, slot}, env) do
+    case env do
+      %{^slot => size} when is_integer(size) and size >= 0 -> {:ok, size}
+      _other -> :nomatch
+    end
+  end
+
+  defp size_of(size, _env), do: {:ok, size}
+
+  # Takes one segment from the front of the bits. A whole number that is taken
+  # out is held to the limit for whole numbers like any other.
+  defp take(:integer, nil, endian, signed?, bits, m),
+    do: take(:integer, 8, endian, signed?, bits, m)
+
+  # The VM reads no whole number of 4,194,304 bits or more out of a text. A
+  # number of that size is over every limit that a host can set.
+  defp take(:integer, size, _endian, _signed?, bits, _m)
+       when size >= 4_194_304 and size <= bit_size(bits),
+       do: {:error, :number_too_large, []}
+
+  defp take(:integer, size, endian, signed?, bits, m) when size <= bit_size(bits) do
+    {value, rest} = whole_number(size, endian, signed?, bits)
+    limit = integer_limit(m)
+
+    if value < limit and value > -limit,
+      do: {:ok, value, rest},
+      else: {:error, :number_too_large, []}
+  end
+
+  defp take(:binary, nil, _endian, _signed?, bits, _m) when is_binary(bits), do: {:ok, bits, <<>>}
+
+  defp take(:binary, size, _endian, _signed?, bits, _m)
+       when is_integer(size) and 8 * size <= bit_size(bits) do
+    <<part::binary-size(^size), rest::bitstring>> = bits
+    {:ok, part, rest}
+  end
+
+  defp take(:utf8, nil, _endian, _signed?, <<point::utf8, rest::bitstring>>, _m),
+    do: {:ok, point, rest}
+
+  defp take(_type, _size, _endian, _signed?, _bits, _m), do: :nomatch
+
+  defp whole_number(size, :big, false, bits) do
+    <<value::integer-size(^size)-big-unsigned, rest::bitstring>> = bits
+    {value, rest}
+  end
+
+  defp whole_number(size, :big, true, bits) do
+    <<value::integer-size(^size)-big-signed, rest::bitstring>> = bits
+    {value, rest}
+  end
+
+  defp whole_number(size, :little, false, bits) do
+    <<value::integer-size(^size)-little-unsigned, rest::bitstring>> = bits
+    {value, rest}
+  end
+
+  defp whole_number(size, :little, true, bits) do
+    <<value::integer-size(^size)-little-signed, rest::bitstring>> = bits
+    {value, rest}
   end
 
   # The parameters of a function against its arguments.
@@ -640,6 +860,8 @@ defmodule Ampule.Machine do
 
   defp match_pairs([], _map, env, gas, _m), do: {:ok, env, gas}
 
+  defp match_pairs(_pairs, _map, _env, gas, m) when gas <= 0, do: over(gas, m)
+
   defp match_pairs([{key, pattern} | pairs], map, env, gas, m) do
     case pattern_key(key, env) do
       {:ok, key} -> match_pair(key, pattern, pairs, map, env, gas - 1 - Walk.key_cost(key), m)
@@ -671,52 +893,291 @@ defmodule Ampule.Machine do
 
   defp pattern_key(key, _env), do: {:ok, key}
 
+  # ------------------------------------------------------------ guards
+  #
+  # A guard holds when it is worked out to true. One that cannot be worked
+  # out, such as the length of a number, does not hold, as in Elixir. One that
+  # goes over a limit ends the run, like the same work anywhere else.
+  #
+  # test gives {:ok, value, steps left}, {:fail, steps left} for a guard that
+  # cannot be worked out, or an error. Each part with work in it costs a step.
+
+  @limits [:comparison_too_large, :number_too_large, :list_too_large, :value_too_large]
+
+  defp guarded(guard, env, gas, m) do
+    case test(guard, env, gas, m) do
+      {:ok, true, gas} -> {:ok, env, gas}
+      {:ok, _other, gas} -> {:nomatch, gas}
+      {:fail, gas} -> {:nomatch, gas}
+      error -> error
+    end
+  end
+
+  defp test({:lit, value}, _env, gas, _m), do: {:ok, value, gas}
+
+  defp test({:var, slot}, env, gas, _m) do
+    case env do
+      %{^slot => value} -> {:ok, value, gas}
+      _unbound -> {:error, :internal, [], gas}
+    end
+  end
+
+  defp test({:context, name}, _env, gas, m) do
+    case context(m) do
+      %{^name => value} -> {:ok, value, gas}
+      _missing -> {:error, :internal, [], gas}
+    end
+  end
+
+  defp test({:op1, operator, operand}, env, gas, m) do
+    case test(operand, env, gas - 1, m) do
+      {:ok, value, gas} when gas > 0 -> tested(op1(operator, value), gas)
+      {:ok, _value, gas} -> over(gas, m)
+      stop -> stop
+    end
+  end
+
+  defp test({:op2, operator, left, right}, env, gas, m) do
+    with {:ok, left, gas} <- test(left, env, gas - 1, m),
+         {:ok, right, gas} when gas > 0 <- test(right, env, gas, m) do
+      tested(op2(operator, left, right, m), gas)
+    else
+      {:ok, _value, gas} -> over(gas, m)
+      stop -> stop
+    end
+  end
+
+  defp test({:field, operand, key}, env, gas, m) do
+    case test(operand, env, gas - 1, m) do
+      {:ok, value, gas} -> tested(field(value, key), gas)
+      stop -> stop
+    end
+  end
+
+  # and and or need true or false on their left, and look at their right side
+  # only when the left one does not decide.
+  defp test({:and, left, right}, env, gas, m) do
+    case test(left, env, gas - 1, m) do
+      {:ok, true, gas} -> test(right, env, gas, m)
+      {:ok, false, gas} -> {:ok, false, gas}
+      {:ok, _other, gas} -> {:fail, gas}
+      stop -> stop
+    end
+  end
+
+  defp test({:or, left, right}, env, gas, m) do
+    case test(left, env, gas - 1, m) do
+      {:ok, true, gas} -> {:ok, true, gas}
+      {:ok, false, gas} -> test(right, env, gas, m)
+      {:ok, _other, gas} -> {:fail, gas}
+      stop -> stop
+    end
+  end
+
+  # when a when b: the second guard is looked at when the first does not hold.
+  defp test({:when, one, other}, env, gas, m) do
+    case test(one, env, gas - 1, m) do
+      {:ok, true, gas} -> {:ok, true, gas}
+      {:ok, _other, gas} -> test(other, env, gas, m)
+      {:fail, gas} -> test(other, env, gas, m)
+      error -> error
+    end
+  end
+
+  # A tuple, a list or a range that is written out in the guard.
+  defp test({kind, parts}, env, gas, m) when kind in [:tuple, :list, :range] do
+    case tests(parts, env, gas - 1, m, []) do
+      {:ok, values, gas} -> tested(build({kind, parts}, values, m), gas)
+      stop -> stop
+    end
+  end
+
+  defp test(_other, _env, gas, _m), do: {:error, :internal, [], gas}
+
+  defp tests([], _env, gas, _m, values), do: {:ok, values, gas}
+
+  defp tests([part | parts], env, gas, m, values) do
+    case test(part, env, gas, m) do
+      {:ok, value, gas} -> tests(parts, env, gas, m, [value | values])
+      stop -> stop
+    end
+  end
+
+  defp tested({:ok, value}, gas), do: {:ok, value, gas}
+  defp tested({:ok, value, cost}, gas), do: {:ok, value, gas - cost}
+
+  defp tested({:error, reason, values}, gas) when reason in @limits,
+    do: {:error, reason, values, gas}
+
+  defp tested({:error, _reason, _values}, gas), do: {:fail, gas}
+
+  defp tested({:error, reason, values, cost}, gas) when reason in @limits,
+    do: {:error, reason, values, gas - cost}
+
+  defp tested({:error, _reason, _values, cost}, gas), do: {:fail, gas - cost}
+
   # ------------------------------------------------------------ values with parts
   #
   # The values of the parts come in the order they were worked on, last first.
 
-  defp build({:tuple, _nodes}, values), do: {:ok, :erlang.list_to_tuple(:lists.reverse(values))}
-  defp build({:list, _nodes}, values), do: {:ok, :lists.reverse(values)}
+  defp build({:tuple, _nodes}, values, _m),
+    do: {:ok, :erlang.list_to_tuple(:lists.reverse(values))}
+
+  defp build({:list, _nodes}, values, _m), do: {:ok, :lists.reverse(values)}
 
   # [a, b | tail]. A script has no lists that end in something else than a list.
-  defp build({:cons, _nodes}, [tail | values]) when is_list(tail),
+  defp build({:cons, _nodes}, [tail | values], _m) when is_list(tail),
     do: {:ok, :lists.reverse(values, tail)}
 
-  defp build({:cons, _nodes}, [tail | _values]), do: {:error, :improper_list, [tail]}
+  defp build({:cons, _nodes}, [tail | _values], _m), do: {:error, :improper_list, [tail]}
+
+  # first..last counts up. A range that counts down says so with its step: what
+  # 3..1 means is changing in Elixir, so a script has to write it out.
+  defp build({:range, _nodes}, [last, first], _m) when is_integer(first) and is_integer(last) do
+    if first <= last,
+      do: {:ok, %Range{first: first, last: last, step: 1}},
+      else: {:error, :range_without_step, [first, last]}
+  end
+
+  defp build({:range, _nodes}, [step, last, first], _m)
+       when is_integer(first) and is_integer(last) and is_integer(step) do
+    if step == 0,
+      do: {:error, :bad_argument, [:.., "a step that is not 0", step]},
+      else: {:ok, %Range{first: first, last: last, step: step}}
+  end
+
+  defp build({:range, _nodes}, values, _m) do
+    other = :lists.reverse(values) |> Enum.find(&(not is_integer(&1)))
+    {:error, :bad_argument, [:.., "whole numbers", other]}
+  end
 
   # Of two entries with the same key, the one that is written later counts. The
   # pairs come last first, so a key that is there already is left alone.
-  defp build({:map, _nodes}, values), do: entries(values, %{}, 0)
+  defp build({:map, _nodes}, values, m), do: entries(values, %{}, 0, m)
 
-  defp build({:update, _nodes}, values) do
+  # <<...>>. The segments are checked and their sizes added up first, as plain
+  # numbers. Nothing is put together before it is known that the whole is made
+  # of whole bytes and is within the limit for one value.
+  defp build({:bits, _nodes, specs}, values, m) do
+    case segments(specs, :lists.reverse(values), 0, []) do
+      {:ok, bits, _segments} when rem(bits, 8) != 0 ->
+        {:error, :not_whole_bytes, [bits]}
+
+      {:ok, bits, _segments} when bits > 8 * value_bytes(m) ->
+        {:error, :value_too_large, [bsr(bits, 3), value_bytes(m)]}
+
+      {:ok, bits, segments} ->
+        {:ok, join(:lists.reverse(segments), <<>>), length(specs) + bsr(bits, 7)}
+
+      error ->
+        error
+    end
+  end
+
+  defp build({:update, _nodes}, values, m) do
     case :lists.reverse(values) do
-      [map | pairs] when is_plain_map(map) -> update(pairs, map, 0)
+      [map | pairs] when is_plain_map(map) -> update(pairs, map, 0, m)
       [other | _pairs] -> {:error, :not_a_map, [other]}
     end
   end
 
-  defp entries([], map, cost), do: {:ok, map, cost}
+  # A size that is not written out comes as a value, after the value of its
+  # segment.
+  defp segments([], [], bits, done), do: {:ok, bits, done}
 
-  defp entries([value, key | rest], map, cost) when is_key(key) do
+  defp segments([{type, :dynamic, endian} | specs], [value, size | values], bits, done),
+    do: segment(type, value, size, endian, specs, values, bits, done)
+
+  defp segments([{type, size, endian} | specs], [value | values], bits, done),
+    do: segment(type, value, size, endian, specs, values, bits, done)
+
+  defp segments(_specs, _values, _bits, _done), do: {:error, :internal, []}
+
+  defp segment(:integer, value, nil, endian, specs, values, bits, done),
+    do: segment(:integer, value, 8, endian, specs, values, bits, done)
+
+  defp segment(:integer, value, size, endian, specs, values, bits, done)
+       when is_integer(value) and is_integer(size) and size >= 0,
+       do: segments(specs, values, bits + size, [{:integer, value, size, endian} | done])
+
+  defp segment(:integer, value, _size, _endian, _specs, _values, _bits, _done)
+       when not is_integer(value) do
+    {:error, :bad_argument, [:<<>>, "a whole number, or a text that is marked as binary", value]}
+  end
+
+  defp segment(:binary, value, nil, _endian, specs, values, bits, done) when is_binary(value),
+    do: segments(specs, values, bits + 8 * byte_size(value), [{:binary, value} | done])
+
+  defp segment(:binary, value, size, _endian, specs, values, bits, done)
+       when is_binary(value) and is_integer(size) and size >= 0 and size <= byte_size(value),
+       do:
+         segments(specs, values, bits + 8 * size, [{:binary, binary_part(value, 0, size)} | done])
+
+  defp segment(:binary, value, _size, _endian, _specs, _values, _bits, _done)
+       when not is_binary(value),
+       do:
+         {:error, :bad_argument, [:<<>>, "a text for a segment that is marked as binary", value]}
+
+  defp segment(:utf8, value, nil, _endian, specs, values, bits, done)
+       when is_integer(value) and
+              ((value >= 0 and value < 0xD800) or (value > 0xDFFF and value <= 0x10FFFF)) do
+    bytes = byte_size(<<value::utf8>>)
+    segments(specs, values, bits + 8 * bytes, [{:utf8, value} | done])
+  end
+
+  defp segment(:utf8, value, nil, _endian, _specs, _values, _bits, _done),
+    do:
+      {:error, :bad_argument, [:<<>>, "a code point for a segment that is marked as utf8", value]}
+
+  defp segment(type, _value, size, _endian, _specs, _values, _bits, _done) do
+    needs =
+      if type == :binary,
+        do: "a size in bytes that the text has",
+        else: "a size that is a whole number and not negative"
+
+    {:error, :bad_argument, [:<<>>, needs, size]}
+  end
+
+  defp join([], bits), do: bits
+
+  defp join([{:integer, value, size, :big} | rest], bits),
+    do: join(rest, <<bits::bitstring, value::integer-size(size)-big>>)
+
+  defp join([{:integer, value, size, :little} | rest], bits),
+    do: join(rest, <<bits::bitstring, value::integer-size(size)-little>>)
+
+  defp join([{:binary, value} | rest], bits), do: join(rest, <<bits::bitstring, value::binary>>)
+  defp join([{:utf8, value} | rest], bits), do: join(rest, <<bits::bitstring, value::utf8>>)
+
+  # The entries of a map that is written out are looked up in one go, and a key
+  # that is a long text costs by its size each time it is written. So what the
+  # keys cost together has the limit that choosing a clause has.
+  defp entries([], map, cost, _m), do: {:ok, map, cost}
+  defp entries(_pairs, _map, cost, m) when cost > choice(m), do: long_keys(m)
+
+  defp entries([value, key | rest], map, cost, m) when is_key(key) do
     cost = cost + Walk.key_cost(key)
 
     if is_map_key(map, key),
-      do: entries(rest, map, cost),
-      else: entries(rest, :maps.put(key, value, map), cost)
+      do: entries(rest, map, cost, m),
+      else: entries(rest, :maps.put(key, value, map), cost, m)
   end
 
-  defp entries([_value, key | _rest], _map, _cost), do: {:error, :not_a_key, [key]}
+  defp entries([_value, key | _rest], _map, _cost, _m), do: {:error, :not_a_key, [key]}
 
   # %{map | key => value} changes keys that the map has.
-  defp update([], map, cost), do: {:ok, map, cost}
+  defp update([], map, cost, _m), do: {:ok, map, cost}
+  defp update(_pairs, _map, cost, m) when cost > choice(m), do: long_keys(m)
 
-  defp update([key, value | rest], map, cost) when is_key(key) do
+  defp update([key, value | rest], map, cost, m) when is_key(key) do
     if is_map_key(map, key),
-      do: update(rest, :maps.put(key, value, map), cost + Walk.key_cost(key)),
+      do: update(rest, :maps.put(key, value, map), cost + Walk.key_cost(key), m),
       else: {:error, :no_key, [key, map]}
   end
 
-  defp update([key, _value | _rest], _map, _cost), do: {:error, :not_a_key, [key]}
+  defp update([key, _value | _rest], _map, _cost, _m), do: {:error, :not_a_key, [key]}
+
+  defp long_keys(m), do: {:error, :comparison_too_large, [compare_parts(m), :keys]}
 
   # ------------------------------------------------------------ operators
 
@@ -729,6 +1190,47 @@ defmodule Ampule.Machine do
   defp op1(:not, value) when is_boolean(value), do: {:ok, not value}
   defp op1(:not, value), do: {:error, :not_boolean, [:not, value]}
   defp op1(:!, value), do: {:ok, value === nil or value === false}
+
+  # The functions of the language with one argument. An atom of a script is an
+  # atom whichever form it has, and the maps of a script are the plain ones.
+  defp op1(:is_integer, value), do: {:ok, is_integer(value)}
+  defp op1(:is_float, value), do: {:ok, is_float(value)}
+  defp op1(:is_number, value), do: {:ok, is_number(value)}
+  defp op1(:is_binary, value), do: {:ok, is_binary(value)}
+  defp op1(:is_atom, value), do: {:ok, is_atom(value) or is_struct(value, Symbol)}
+  defp op1(:is_boolean, value), do: {:ok, is_boolean(value)}
+  defp op1(:is_nil, value), do: {:ok, value === nil}
+  defp op1(:is_list, value), do: {:ok, is_list(value)}
+  defp op1(:is_tuple, value), do: {:ok, is_tuple(value)}
+  defp op1(:is_map, value), do: {:ok, is_plain_map(value)}
+  defp op1(:is_function, value), do: {:ok, is_struct(value, Function)}
+
+  defp op1(:abs, value) when is_number(value), do: {:ok, abs(value)}
+  defp op1(:abs, value), do: {:error, :bad_argument, [:abs, "a number", value]}
+
+  # The list is walked to its end, so its length is charged.
+  defp op1(:length, value) when is_list(value) do
+    count = length(value)
+    {:ok, count, bsr(count, 3)}
+  end
+
+  defp op1(:length, value), do: {:error, :bad_argument, [:length, "a list", value]}
+  defp op1(:hd, [head | _tail]), do: {:ok, head}
+  defp op1(:tl, [_head | tail]), do: {:ok, tail}
+
+  defp op1(operator, value) when operator in [:hd, :tl],
+    do: {:error, :bad_argument, [operator, "a list that is not empty", value]}
+
+  defp op1(:tuple_size, value) when is_tuple(value), do: {:ok, tuple_size(value)}
+  defp op1(:tuple_size, value), do: {:error, :bad_argument, [:tuple_size, "a tuple", value]}
+  defp op1(:map_size, value) when is_plain_map(value), do: {:ok, map_size(value)}
+  defp op1(:map_size, value), do: {:error, :bad_argument, [:map_size, "a map", value]}
+  defp op1(:byte_size, value) when is_binary(value), do: {:ok, byte_size(value)}
+  defp op1(:byte_size, value), do: {:error, :bad_argument, [:byte_size, "a text", value]}
+
+  # raise "text" ends the run with that text.
+  defp op1(:raise, value) when is_binary(value), do: {:error, :raised, [value]}
+  defp op1(:raise, value), do: {:error, :bad_argument, [:raise, "a text", value]}
 
   defp op2(:+, a, b, m) when is_integer(a) and is_integer(b), do: whole(a + b, m)
   defp op2(:-, a, b, m) when is_integer(a) and is_integer(b), do: whole(a - b, m)
@@ -773,6 +1275,69 @@ defmodule Ampule.Machine do
     end
   end
 
+  # === and !==, for which 1 and 1.0 are not the same.
+  defp op2(operator, a, b, m) when operator in [:===, :!==] do
+    case Walk.equal(a, b, compare_parts(m), :strict) do
+      {same?, left} -> {:ok, same? == (operator == :===), compare_parts(m) - left}
+      :over -> {:error, :comparison_too_large, [compare_parts(m)], compare_parts(m)}
+    end
+  end
+
+  # value in list looks at the elements one by one, with ===. All of that is
+  # one comparison, with the limit of one.
+  defp op2(:in, value, list, m) when is_list(list), do: member(list, value, compare_parts(m), m)
+
+  defp op2(:in, value, %Range{first: first, last: last, step: step}, _m),
+    do: {:ok, in_range?(value, first, last, step)}
+
+  defp op2(:in, _value, other, _m),
+    do: {:error, :bad_argument, [:in, "a list or a range on its right", other]}
+
+  # list -- other takes the elements of the other list out of the first, each
+  # one once, from the front. It compares with ===, and is one comparison too.
+  defp op2(:--, a, b, m) when is_list(a) and is_list(b), do: without(a, b, compare_parts(m), m)
+  defp op2(:--, a, b, _m), do: {:error, :not_lists, [a, b]}
+
+  # value[key]. A key that no map can have is not looked up.
+  defp op2(:access, map, key, _m) when is_plain_map(map) and is_key(key) do
+    case map do
+      %{^key => value} -> {:ok, value, Walk.key_cost(key)}
+      _missing -> {:ok, nil, Walk.key_cost(key)}
+    end
+  end
+
+  defp op2(:access, map, _key, _m) when is_plain_map(map), do: {:ok, nil}
+  defp op2(:access, nil, _key, _m), do: {:ok, nil}
+
+  defp op2(:access, list, key, _m) when is_list(list) do
+    if is_atom(key) or is_struct(key, Symbol),
+      do: option(list, key, 0),
+      else: {:error, :bad_argument, [:"[]", "an atom as the key into a list", key]}
+  end
+
+  defp op2(:access, other, _key, _m),
+    do: {:error, :bad_argument, [:"[]", "a map or a list of options before it", other]}
+
+  defp op2(:elem, tuple, index, _m)
+       when is_tuple(tuple) and is_integer(index) and index >= 0 and index < tuple_size(tuple),
+       do: {:ok, :erlang.element(index + 1, tuple)}
+
+  defp op2(:elem, tuple, index, _m) when is_tuple(tuple),
+    do: {:error, :bad_argument, [:elem, "a place that the tuple has, counted from 0", index]}
+
+  defp op2(:elem, other, _index, _m), do: {:error, :bad_argument, [:elem, "a tuple", other]}
+
+  defp op2(:is_map_key, map, key, _m) when is_plain_map(map) and is_key(key),
+    do: {:ok, is_map_key(map, key), Walk.key_cost(key)}
+
+  defp op2(:is_map_key, map, _key, _m) when is_plain_map(map), do: {:ok, false}
+
+  defp op2(:is_map_key, other, _key, _m),
+    do: {:error, :bad_argument, [:is_map_key, "a map", other]}
+
+  defp op2(:is_function, value, arity, _m),
+    do: {:ok, match?(%Function{arity: ^arity}, value)}
+
   # The list on the left is copied in front of the one on the right, so it is
   # counted first, and no further than the size that one value can have.
   defp op2(:++, a, b, m) when is_list(a) and is_list(b) do
@@ -793,6 +1358,84 @@ defmodule Ampule.Machine do
     do: {:ok, order(operator, a, b), bsr(min(byte_size(a), byte_size(b)), 3)}
 
   defp op2(_operator, a, b, _m), do: {:error, :not_ordered, [a, b]}
+
+  defp member([], _value, left, m), do: {:ok, false, compare_parts(m) - left}
+
+  defp member([element | rest], value, left, m) do
+    case Walk.equal(element, value, left, :strict) do
+      {true, left} -> {:ok, true, compare_parts(m) - left}
+      {false, left} -> member(rest, value, left, m)
+      :over -> {:error, :comparison_too_large, [compare_parts(m)], compare_parts(m)}
+    end
+  end
+
+  defp in_range?(value, first, last, step) when is_integer(value) and step > 0,
+    do: value >= first and value <= last and rem(value - first, step) == 0
+
+  defp in_range?(value, first, last, step) when is_integer(value) and step < 0,
+    do: value <= first and value >= last and rem(first - value, -step) == 0
+
+  defp in_range?(_value, _first, _last, _step), do: false
+
+  defp without(list, [], left, m), do: {:ok, list, compare_parts(m) - left}
+
+  defp without(list, [element | rest], left, m) do
+    case take_out(list, element, left, []) do
+      {:ok, list, left} -> without(list, rest, left, m)
+      :over -> {:error, :comparison_too_large, [compare_parts(m)], compare_parts(m)}
+    end
+  end
+
+  # The list without the first element that is the same as the given one. The
+  # list itself when it has none.
+  defp take_out([], _element, left, before), do: {:ok, :lists.reverse(before), left}
+
+  defp take_out([first | rest], element, left, before) do
+    case Walk.equal(first, element, left, :strict) do
+      {true, left} -> {:ok, :lists.reverse(before, rest), left}
+      {false, left} -> take_out(rest, element, left, [first | before])
+      :over -> :over
+    end
+  end
+
+  # The value of the first entry with that name in a list of options.
+  defp option([], _key, count), do: {:ok, nil, bsr(count, 2)}
+
+  defp option([{name, value} | _rest], key, count) when name === key,
+    do: {:ok, value, bsr(count, 2)}
+
+  defp option([_other | rest], key, count), do: option(rest, key, count + 1)
+
+  # map.name, and the parts of a range.
+  defp field(map, key) when is_plain_map(map) do
+    case map do
+      %{^key => found} -> {:ok, found, Walk.key_cost(key)}
+      _missing -> {:error, :no_key, [key, map]}
+    end
+  end
+
+  defp field(%Range{} = range, key) do
+    case range_part(range, key) do
+      {:ok, found} -> {:ok, found, 0}
+      :error -> {:error, :no_field, [range, key]}
+    end
+  end
+
+  defp field(other, key), do: {:error, :no_field, [other, key]}
+
+  # range.first, range.last and range.step
+  defp range_part(%Range{first: first, last: last, step: step}, key) do
+    case key do
+      %Symbol{name: name} -> range_part(name, first, last, step)
+      atom when is_atom(atom) -> range_part(Atom.to_string(atom), first, last, step)
+      _other -> :error
+    end
+  end
+
+  defp range_part("first", first, _last, _step), do: {:ok, first}
+  defp range_part("last", _first, last, _step), do: {:ok, last}
+  defp range_part("step", _first, _last, step), do: {:ok, step}
+  defp range_part(_name, _first, _last, _step), do: :error
 
   defp order(:<, a, b), do: a < b
   defp order(:<=, a, b), do: a <= b

@@ -137,7 +137,7 @@ defmodule Ampule.ValuesTest do
     test "++ needs two lists" do
       error = error!("1 ++ [2]")
       assert error.reason == :not_lists
-      assert error.message == "++ joins two lists, but this is 1 and [2]"
+      assert error.message == "++ and -- work on two lists, but this is 1 and [2]"
       assert error!("[1] ++ {2}").reason == :not_lists
     end
 

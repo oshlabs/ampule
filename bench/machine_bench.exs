@@ -223,7 +223,7 @@ Benchee.run(
     "count down from 1,000,000, calls of 2,000 steps" => fn ->
       Machine.in_calls(programs["count_down"], 2_000)
     end,
-    "fib(24), 75,025 calls that are not tail calls" => fn -> Machine.whole(programs["fib"]) end,
+    "fib(24), 150,049 calls that are not tail calls" => fn -> Machine.whole(programs["fib"]) end,
     "2,000 lines of text joined" => fn -> Machine.whole(programs["text"]) end,
     "a list of 100,000 built and added up" => fn -> Machine.whole(programs["list"]) end,
     "a map changed 100,000 times, keys are script atoms" => fn ->

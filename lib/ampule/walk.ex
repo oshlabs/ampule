@@ -18,6 +18,7 @@ defmodule Ampule.Walk do
   #   - a tuple: 1, and the parts of its elements
   #   - a map: 1, and the parts of its keys and its values
   #   - a function value: 1, and the parts of the variables it keeps
+  #   - a range: 4
 
   import Bitwise, only: [bsr: 2]
 
@@ -90,6 +91,14 @@ defmodule Ampule.Walk do
       do: equal_entries(:maps.next(:maps.iterator(a.env)), b.env, left - 1, mode),
       else: {false, left - 1}
   end
+
+  def equal(
+        %Range{first: first, last: last, step: step},
+        %Range{first: other_first, last: other_last, step: other_step},
+        left,
+        _mode
+      ),
+      do: {first == other_first and last == other_last and step == other_step, left - 1}
 
   def equal(a, b, left, mode) when is_plain_map(a) and is_plain_map(b) do
     if map_size(a) == map_size(b),
@@ -174,6 +183,8 @@ defmodule Ampule.Walk do
 
   defp measure(%Symbol{name: name}, left) when is_binary(name),
     do: left - 1 - bsr(byte_size(name), 3)
+
+  defp measure(%Range{}, left), do: left - 4
 
   defp measure(value, left) when is_plain_map(value),
     do: measure_entries(:maps.next(:maps.iterator(value)), left - 1)

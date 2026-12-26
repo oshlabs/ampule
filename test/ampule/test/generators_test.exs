@@ -17,18 +17,24 @@ defmodule Ampule.Test.GeneratorsTest do
   @operations [
     "!",
     "!=",
+    "!==",
     "&&",
     "*",
     "+",
     "++",
     "-",
+    "--",
     "/",
     "<",
+    "<<>>",
+    "<<>> with a size that is worked out",
     "<=",
     "<>",
     "==",
+    "===",
     ">",
     ">=",
+    "a binary segment",
     "a block of statements",
     "a call",
     "a call in tail position",
@@ -37,7 +43,11 @@ defmodule Ampule.Test.GeneratorsTest do
     "a call of a function value",
     "a call of a function value in tail position",
     "a float",
+    "a function with several clauses",
+    "a guard",
+    "a guard with alternatives",
     "a list",
+    "a list in a guard",
     "a list with a tail",
     "a map",
     "a map with changes",
@@ -47,6 +57,8 @@ defmodule Ampule.Test.GeneratorsTest do
     "a pattern for a map with a pinned key",
     "a pattern for a text with a start",
     "a pattern for a tuple",
+    "a pattern for bits",
+    "a pattern for bits with a size from a variable",
     "a pattern that is _",
     "a pattern that is a literal",
     "a pattern that is a pinned variable",
@@ -54,28 +66,65 @@ defmodule Ampule.Test.GeneratorsTest do
     "a pattern that is a variable",
     "a pattern that is a variable again",
     "a pattern that is two patterns",
+    "a range",
+    "a range in a guard",
+    "a range with a step",
     "a script atom",
     "a text",
     "a text with values in it",
     "a tuple",
+    "a tuple in a guard",
+    "a utf8 segment",
     "a value of the context",
+    "a value of the context in a guard",
     "a variable",
     "a whole number",
+    "abs",
+    "access",
     "an atom of the vocabulary",
+    "an integer segment",
+    "an operation in a guard",
     "and",
+    "and in a guard",
+    "byte_size",
     "case",
+    "cond",
     "div",
+    "elem",
     "fn",
+    "hd",
     "if",
+    "in",
+    "is_atom",
+    "is_binary",
+    "is_boolean",
+    "is_float",
+    "is_function",
+    "is_integer",
+    "is_list",
+    "is_map",
+    "is_map_key",
+    "is_nil",
+    "is_number",
+    "is_tuple",
+    "length",
+    "map_size",
     "nil",
     "not",
     "or",
+    "or in a guard",
     "pattern = value",
+    "raise",
     "rem",
     "the sign +",
     "the sign -",
     "the value of a key",
+    "the value of a key in a guard",
+    "tl",
     "true or false",
+    "tuple_size",
+    "with",
+    "with and else",
     "||"
   ]
 
@@ -93,10 +142,12 @@ defmodule Ampule.Test.GeneratorsTest do
     :improper_list,
     :list_too_large,
     :no_clause,
+    :no_cond_clause,
     :no_field,
     :no_function_clause,
     :no_key,
     :no_match,
+    :no_with_clause,
     :not_a_function,
     :not_a_key,
     :not_a_map,
@@ -107,8 +158,11 @@ defmodule Ampule.Test.GeneratorsTest do
     :not_numbers,
     :not_ordered,
     :not_text,
+    :not_whole_bytes,
     :not_whole_numbers,
     :number_too_large,
+    :raised,
+    :range_without_step,
     :result_cannot_leave,
     :result_too_large,
     :state_too_large,
@@ -202,7 +256,9 @@ defmodule Ampule.Test.GeneratorsTest do
                "a call",
                "a call in tail position",
                "a call of a function value in tail position",
-               "a value of the context"
+               "a value of the context",
+               "a value of the context in a guard",
+               "raise"
              ]
     end
   end
@@ -267,9 +323,49 @@ defmodule Ampule.Test.GeneratorsTest do
 
   # The operations in the code of a program, in words.
   defp operations(program) do
-    {nodes, _functions, _main, _names} = program.code
+    {nodes, functions, _main, _names} = program.code
 
-    for node <- Tuple.to_list(nodes), operation <- words(node), uniq: true, do: operation
+    of_nodes = for node <- Tuple.to_list(nodes), operation <- words(node), do: operation
+
+    of_functions =
+      for {_arity, clauses} <- Tuple.to_list(functions), operation <- function(clauses) do
+        operation
+      end
+
+    Enum.uniq(of_nodes ++ of_functions)
+  end
+
+  defp function(clauses) do
+    several = if length(clauses) > 1, do: ["a function with several clauses"], else: []
+
+    several ++
+      for {patterns, guard, _body} <- clauses,
+          words <- Enum.flat_map(patterns, &patterns/1) ++ guard(guard) do
+        words
+      end
+  end
+
+  # A guard in words.
+  defp guard(nil), do: []
+  defp guard(guard), do: ["a guard" | tests(guard)]
+
+  defp tests({:when, one, other}), do: ["a guard with alternatives" | tests(one) ++ tests(other)]
+  defp tests({:and, left, right}), do: ["and in a guard" | tests(left) ++ tests(right)]
+  defp tests({:or, left, right}), do: ["or in a guard" | tests(left) ++ tests(right)]
+  defp tests({:op1, _operator, operand}), do: ["an operation in a guard" | tests(operand)]
+  defp tests({:field, operand, _key}), do: ["the value of a key in a guard" | tests(operand)]
+
+  defp tests({:op2, _operator, left, right}),
+    do: ["an operation in a guard" | tests(left) ++ tests(right)]
+
+  defp tests({:tuple, parts}), do: ["a tuple in a guard" | Enum.flat_map(parts, &tests/1)]
+  defp tests({:list, parts}), do: ["a list in a guard" | Enum.flat_map(parts, &tests/1)]
+  defp tests({:range, parts}), do: ["a range in a guard" | Enum.flat_map(parts, &tests/1)]
+  defp tests({:context, _name}), do: ["a value of the context in a guard"]
+  defp tests({kind, _value}) when kind in [:lit, :atom, :var], do: []
+
+  defp clauses(clauses) do
+    for {pattern, guard, _body} <- clauses, words <- patterns(pattern) ++ guard(guard), do: words
   end
 
   defp words({:lit, value}) when is_integer(value), do: ["a whole number"]
@@ -290,8 +386,24 @@ defmodule Ampule.Test.GeneratorsTest do
   defp words({:seq, _nodes}), do: ["a block of statements"]
   defp words({:if, _condition, _then, _otherwise}), do: ["if"]
 
-  defp words({:case, _subject, clauses}),
-    do: ["case" | for({pattern, _guard, _body} <- clauses, words <- patterns(pattern), do: words)]
+  defp words({:case, _subject, clauses}), do: ["case" | clauses(clauses)]
+
+  defp words({:with, steps, _body, clauses}) do
+    ["with" | clauses(Tuple.to_list(steps))] ++
+      if(clauses, do: ["with and else" | clauses(clauses)], else: [])
+  end
+
+  defp words({:fail, :no_cond_clause}), do: ["cond"]
+  defp words({:range, [_first, _last]}), do: ["a range"]
+  defp words({:range, [_first, _last, _step]}), do: ["a range with a step"]
+
+  defp words({:bits, _nodes, segments}) do
+    ["<<>>"] ++
+      Enum.flat_map(segments, fn {type, size, _endian} ->
+        worked_out = if size == :dynamic, do: ["<<>> with a size that is worked out"], else: []
+        [segment(type) | worked_out]
+      end)
+  end
 
   defp words({:op1, :-, _operand}), do: ["the sign -"]
   defp words({:op1, :+, _operand}), do: ["the sign +"]
@@ -313,6 +425,10 @@ defmodule Ampule.Test.GeneratorsTest do
   defp words({:command, _command, _arguments}), do: ["a call of a command"]
   defp words({:effect, _effect, _arguments}), do: ["a call of an effect"]
   defp words({:context, _name}), do: ["a value of the context"]
+
+  defp segment(:integer), do: "an integer segment"
+  defp segment(:binary), do: "a binary segment"
+  defp segment(:utf8), do: "a utf8 segment"
 
   # A pattern in words, and the patterns in it.
   defp patterns(:pany), do: ["a pattern that is _"]
@@ -336,6 +452,18 @@ defmodule Ampule.Test.GeneratorsTest do
 
     ["a pattern for a map" | pinned] ++
       Enum.flat_map(pairs, fn {_key, pattern} -> patterns(pattern) end)
+  end
+
+  defp patterns({:pbits, segments}) do
+    ["a pattern for bits"] ++
+      Enum.flat_map(segments, fn {pattern, type, size, _endian, _signed?} ->
+        from_variable =
+          if match?({:slot, _slot}, size),
+            do: ["a pattern for bits with a size from a variable"],
+            else: []
+
+        [segment(type) | from_variable] ++ patterns(pattern)
+      end)
   end
 
   defp patterns({:pprefix, _text, rest}),

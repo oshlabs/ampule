@@ -37,6 +37,80 @@ defmodule Ampule.Test.Script do
              report :: String.t()}
           | {:error, reason :: atom, steps :: non_neg_integer, report :: String.t()}
 
+  @branching ~S"""
+  def kind(n) when is_integer(n) and n < 0, do: :negative
+  def kind(0), do: :zero
+  def kind(n) when n in 1..9 when n == 100, do: :small
+  def kind(_), do: :other
+
+  def sum([], total), do: total
+  def sum([first | rest], total), do: sum(rest, total + first)
+
+  def frame(<<len, body::binary-size(len), rest::binary>>), do: {body, rest}
+  def frame(_), do: :short
+
+  limit = pick(2, 6)
+  double = &(&1 * 2)
+  add = &add/2
+  kinds = [kind(-1), kind(0), kind(limit), kind(100), kind(50)]
+
+  label =
+    cond do
+      limit > 10 -> raise "limit #{limit} is too high"
+      limit in 1..5 and @settings.retries > 0 -> "low"
+      true -> "none"
+    end
+
+  found =
+    with {:ok, name} <- {:ok, ask("name?")},
+         size when size > 3 <- byte_size(name),
+         <<first, _::binary>> <- name do
+      {first, size}
+    else
+      :error -> :none
+      _ -> :short
+    end
+
+  missed =
+    with {:ok, value} <- :error do
+      value
+    else
+      :error -> unless limit > 100, do: :none
+      other when other === @level -> :level
+    end
+
+  span = 1..limit//2
+  options = [a: 1, b: 2]
+  check = fn
+    %{size: size} when size > 5 -> :large
+    %{size: _} -> :little
+    _ -> :unknown
+  end
+
+  {frame(<<3, "abcdef">>), frame(<<9>>), kinds, label, found, missed, span.last, options[:b],
+   double.(add.(1, 2)), sum([1, 2, 3] -- [2], 0), @level in [1, 2, 3], check.(%{size: 9}),
+   <<limit::16, "!">>}
+  """
+
+  @doc """
+  A script for `Ampule.Test.Toolbox` that goes through every construct that
+  branches: guards, functions and function values with several clauses, `cond`,
+  `unless`, `with` with and without a match, `&`, ranges, `in`, `--`, access, and
+  `<<>>` as a value and as a pattern. With the answers of `Ampule.Test.Host` it
+  ends with `branching_result/0`.
+  """
+  @spec branching() :: String.t()
+  def branching, do: @branching
+
+  @doc "What the script of `branching/0` ends with."
+  @spec branching_result() :: tuple
+  def branching_result do
+    kinds = for name <- ~w(negative zero small small other), do: %Ampule.Symbol{name: name}
+
+    {{"abc", "def"}, %Ampule.Symbol{name: "short"}, kinds, "low", {?r, 9},
+     %Ampule.Symbol{name: "none"}, 4, 2, 6, 4, true, %Ampule.Symbol{name: "large"}, <<0, 4, "!">>}
+  end
+
   @doc """
   Compiles a script for the bare language, or for the dialect given with `dialect:`.
   The other options go to `Ampule.compile/3`.

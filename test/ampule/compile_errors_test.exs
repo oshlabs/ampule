@@ -50,7 +50,10 @@ defmodule Ampule.CompileErrorsTest do
      {2, 3}},
     {"f = fn -> def g(), do: 1 end", "def can only stand at the top level of a script", nil,
      {1, 11}},
-    {"def f(x), do: x\ndef f(y), do: y", "f/1 is defined more than once", nil, {2, 1}},
+    {"def f(x), do: x\ndef g(), do: 1\ndef f(y), do: y",
+     "the clauses of f/1 do not stand together",
+     "a function with several clauses is written as one def after the other", {3, 1}},
+    {"def f(x), do: x\ndefp f(y), do: y", "f/1 is defined with def and with defp", nil, {2, 1}},
     {"def if(x), do: x", "a function cannot have the name if, which is a word of the language",
      nil, {1, 1}},
     {"def div(a, b), do: a",
@@ -179,10 +182,6 @@ end|, ~S|a text in a pattern cannot have #{} in it|, nil, {2, 3}},
           "%Foo{a: 1}",
           "%{1}",
           "[1 | 2 | 3]",
-          "1 === 1",
-          "&(&1 + 1)",
-          "1..2",
-          "1 in [1]",
           ~S|"a" =~ "a"|,
           "~r/a/",
           "~s(abc)",
@@ -190,17 +189,10 @@ end|, ~S|a text in a pattern cannot have #{} in it|, nil, {2, 3}},
           "<<1, 2>>",
           "<<>>",
           ~S|<<"abc">>|,
-          "x = 1\nx[0]",
           "@x",
-          "[1] -- [1]",
-          "unless true do\n  1\nend",
-          "cond do\n  true -> 1\nend",
-          "with x <- 1 do\n  x\nend",
-          "def f(x) when x > 0, do: x",
-          "fn\n  0 -> 1\n  n -> n\nend",
-          "case 1 do\n  x when x > 0 -> x\nend",
           "def f(x \\\\ 1), do: x",
-          ~S|raise "x"|,
+          "first..last//step = 1..3",
+          "&String.upcase/1",
           "import Foo"
         ] do
       test "#{inspect(source)} is refused" do
@@ -320,7 +312,11 @@ end|, ~S|a text in a pattern cannot have #{} in it|, nil, {2, 3}},
       assert byte_size(Diagnostic.format(diagnostic)) < 500
 
       assert byte_size(diagnostic!(long <> "(1)").message) < 100
-      assert byte_size(diagnostic!("def #{long}(a), do: a\ndef #{long}(a), do: a").message) < 100
+
+      assert byte_size(
+               diagnostic!("def #{long}(a), do: a\ndef g(), do: 1\ndef #{long}(a), do: a").message
+             ) < 120
+
       assert byte_size(diagnostic!("A#{long}.b()").message) < 100
       assert byte_size(diagnostic!(":#{long}.#{long}()").message) < 300
       assert byte_size(diagnostic!("x = 1\nx.#{long}()").message) < 200

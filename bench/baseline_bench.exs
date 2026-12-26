@@ -33,7 +33,7 @@ alias Ampule.Bench.Baseline
 Benchee.run(
   %{
     "count down from 1,000,000" => fn -> Baseline.count_down(1_000_000, 0) end,
-    "fib(24), 75,025 calls that are not tail calls" => fn -> Baseline.fib(24) end,
+    "fib(24), 150,049 calls that are not tail calls" => fn -> Baseline.fib(24) end,
     "build and sum a list of 100,000" => fn -> Baseline.build_and_sum(100_000) end
   },
   warmup: 1,

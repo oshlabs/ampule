@@ -8,9 +8,10 @@ and memory, and can be stopped wherever it waits, stored, and continued later.
 **Status:** under construction. The [design](docs/design.md) says what is being built, and the
 [plan](docs/plan.md) lists the milestones and how far they are.
 
-What runs so far is the core of the base language, its values, dialects, effects and stored
-runs: numbers, text, atoms, lists, tuples, maps, variables, patterns, `if`, `case`, functions and
-tail calls. A script is compiled, runs for as many steps as it is given, can be paused and
+What runs so far is the base language, dialects, effects and stored runs: numbers, text, atoms,
+lists, tuples, maps, ranges, variables, patterns and guards, `if`, `cond`, `case`, `with`,
+functions with several clauses, `fn` and `&`, tail calls, `raise`, and the bit syntax for
+dialects that switch it on. A script is compiled, runs for as many steps as it is given, can be paused and
 continued, and every error says where in the script it happened. An atom that a script makes up
 never becomes an atom of the VM, and what a script gives back is measured before the host gets
 it. An application declares the commands, the effects and the context of its own dialect. A

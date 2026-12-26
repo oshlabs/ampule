@@ -154,6 +154,8 @@ defmodule Ampule.Snapshot do
   defp held(%Function{env: env}, left) when is_map(env),
     do: variables(:maps.next(:maps.iterator(env)), left - 1)
 
+  defp held(%Range{}, left), do: left - 4
+
   defp held(value, left) when is_plain_map(value),
     do: held_entries(:maps.next(:maps.iterator(value)), left - 1)
 
@@ -368,6 +370,9 @@ defmodule Ampule.Snapshot do
     {env, left} = put_env(env, left - 1)
     {{:f, index, arity, env}, left}
   end
+
+  defp put(%Range{first: first, last: last, step: step}, left),
+    do: {{:r, first, last, step}, left - 4}
 
   defp put(value, left) when is_plain_map(value) do
     {entries, left} = put_pairs(:maps.next(:maps.iterator(value)), left - 1)
@@ -712,6 +717,17 @@ defmodule Ampule.Snapshot do
       else: damaged("a frame does not fit its node")
   end
 
+  defp get_frame({:with, id, step} = frame, left, d) do
+    case node!(id, d) do
+      {:with, steps, _body, _clauses}
+      when is_integer(step) and step >= 1 and step <= tuple_size(steps) ->
+        {frame, left}
+
+      _other ->
+        damaged("a frame does not fit its node")
+    end
+  end
+
   defp get_frame({:op2r, id, value}, left, d) do
     if not fits?(:op2l, node!(id, d)), do: damaged("a frame does not fit its node")
     {value, left} = get(value, left, d)
@@ -773,7 +789,10 @@ defmodule Ampule.Snapshot do
   defp fits?(_kind, _node), do: false
 
   # The nodes that a frame of this kind works through.
-  defp parts!(:build, {kind, ids}) when kind in [:tuple, :list, :cons, :map, :update], do: ids
+  defp parts!(:build, {kind, ids}) when kind in [:tuple, :list, :cons, :map, :update, :range],
+    do: ids
+
+  defp parts!(:build, {:bits, ids, _segments}), do: ids
   defp parts!(:args, {:call, _function, ids, _tail?}), do: ids
   defp parts!(:cargs, {:command, _command, ids}), do: ids
   defp parts!(:eargs, {:effect, _effect, ids}), do: ids
@@ -855,6 +874,14 @@ defmodule Ampule.Snapshot do
 
     {env, left} = get_env(entries, left - 1, d)
     {%Function{index: index, arity: arity, env: env}, left}
+  end
+
+  defp get({:r, first, last, step}, left, d) do
+    whole? = fn number -> is_integer(number) and number < d.whole and number > -d.whole end
+
+    if whole?.(first) and whole?.(last) and whole?.(step) and step != 0,
+      do: {%Range{first: first, last: last, step: step}, left - 4},
+      else: damaged("a range is not whole numbers within the limit with a step that is not 0")
   end
 
   defp get(_other, _left, _d), do: damaged("it holds something that a script cannot hold")

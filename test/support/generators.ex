@@ -68,7 +68,9 @@ defmodule Ampule.Test.Generators do
     {"double", [:list, :int], :list},
     {"nest", [:pair, :int], :pair},
     {"swell", [:text, :int], :text},
-    {"tell", [:int], :atom}
+    {"tell", [:int], :atom},
+    {"sign", [:int], :atom},
+    {"tally", [:list, :int], :int}
   ]
 
   # ------------------------------------------------------------ scripts
@@ -261,6 +263,13 @@ defmodule Ampule.Test.Generators do
       map(binary(max_length: 3), &<<&1::binary, 1::3>>),
       member_of([
         1..3,
+        -5..5//2,
+        9..0//-3,
+        1..70_000,
+        %Range{first: 1, last: 3, step: 0},
+        %Range{first: 1.5, last: 3, step: 1},
+        Map.put(1..3, :more, 1),
+        %{__struct__: Range, first: 1},
         ~D[2026-12-26],
         MapSet.new([1]),
         %Ampule.Function{index: 0, arity: 0, env: %{}}
@@ -406,6 +415,17 @@ defmodule Ampule.Test.Generators do
       constant(
         "def swell(t, n) do\n  if n <= 0, do: t, else: swell(t <> \"-\" <> t, n - 1)\nend\n\n"
       ),
+      # clauses with guards
+      map(of_kind(:atom, depth, with_vars.(int: ["n"])), fn other ->
+        "def sign(n) when n > 0 and rem(n, 2) == 0, do: :ok\n" <>
+          "def sign(0), do: :busy\ndef sign(n) when is_integer(n), do: #{other}\n\n"
+      end),
+      # a walk through a list in tail position, with a clause for every case
+      map(of_kind(:int, depth, with_vars.(int: ["h", "acc"], list: ["rest"])), fn step ->
+        "def tally([], acc), do: acc\n" <>
+          "def tally([h | rest], acc) when h > 0, do: tally(rest, #{step})\n" <>
+          "def tally([_ | rest], acc), do: tally(rest, acc - 1)\n\n"
+      end),
       # a request to the host with every round, of an effect that has a quota
       map(of_kind(:text, depth, with_vars.(int: ["n"])), fn message ->
         "def tell(n) do\n  if n <= 0 do\n    :ok\n  else\n    notify(\"ada\", #{message})\n" <>
@@ -546,6 +566,8 @@ defmodule Ampule.Test.Generators do
   # The shapes an expression of a kind can have. Those of every kind first.
   defp shapes(kind, context) do
     [:if, :if_on_one_line, :block, :or_else, :and_also, :case_of_atom, :same_twice] ++
+      [:unless, :cond, :with_pair, :with_guard, :with_plain, :case_guard, :guard_in] ++
+      [:guard_alternatives, :guard_field, :fn_clauses] ++
       shapes_of(kind, context) ++
       commands_of(kind) ++ effects_of(kind, context) ++ context_of(kind, context)
   end
@@ -585,10 +607,10 @@ defmodule Ampule.Test.Generators do
 
   # The values of the context, which only a script can read.
   defp context_of(_kind, %{calls: []}), do: []
-  defp context_of(:int, _context), do: [:level, :retries]
-  defp context_of(:text, _context), do: [:user]
-  defp context_of(:bool, _context), do: [:tags]
-  defp context_of(_kind, _context), do: []
+  defp context_of(:int, _context), do: [:level, :retries, :guard_context]
+  defp context_of(:text, _context), do: [:user, :guard_context]
+  defp context_of(:bool, _context), do: [:tags, :guard_context]
+  defp context_of(_kind, _context), do: [:guard_context]
 
   # Calls of commands that refuse some values of the right kind, that fail in the
   # code of the host, or that give back what a script cannot hold. They are for
@@ -632,11 +654,30 @@ defmodule Ampule.Test.Generators do
       :count_of_map,
       :count_by_case,
       :count_by_pin,
-      :pin
+      :pin,
+      :length,
+      :abs,
+      :tuple_size,
+      :map_size,
+      :byte_size,
+      :elem_first,
+      :head_by_hd,
+      :access_count,
+      :access_options,
+      :range_parts,
+      :capture_add,
+      :capture_two,
+      :capture_named,
+      :bits_first_byte,
+      :bits_number,
+      :bits_signed,
+      :bits_little,
+      :bits_point,
+      :bits_sized
     ] ++ call_value(context)
   end
 
-  defp shapes_of(:float, _context), do: [:divide, :float_add, :float_multiply, :minus]
+  defp shapes_of(:float, _context), do: [:divide, :float_add, :float_multiply, :minus, :abs]
 
   defp shapes_of(:text, _context) do
     [
@@ -646,7 +687,12 @@ defmodule Ampule.Test.Generators do
       :case_of_text,
       :rest_of_text,
       :second_of_pair,
-      :name_of_map
+      :name_of_map,
+      :elem_second,
+      :access_name,
+      :bits_letter,
+      :bits_join,
+      :bits_start
     ]
   end
 
@@ -668,15 +714,29 @@ defmodule Ampule.Test.Generators do
       :and,
       :or,
       :not,
-      :bang
+      :bang,
+      :exactly_equal,
+      :not_exactly_equal,
+      :member,
+      :not_member,
+      :in_range,
+      :in_stepped_range,
+      :is_a,
+      :has_key,
+      :is_function_of,
+      :same_range
     ]
   end
 
   defp shapes_of(:null, _context), do: [:if_without_else]
-  defp shapes_of(:fun, _context), do: [:fn]
+  defp shapes_of(:fun, %{calls: []}), do: [:fn, :capture_fun]
+  defp shapes_of(:fun, _context), do: [:fn, :capture_fun, :capture_def]
   defp shapes_of(:atom, _context), do: [:other_atom]
-  defp shapes_of(:list, _context), do: [:list_of, :cons, :concat, :tail]
-  defp shapes_of(:pair, _context), do: [:pair_of, :whole_pair]
+
+  defp shapes_of(:list, _context),
+    do: [:list_of, :cons, :concat, :tail, :without, :tail_by_tl, :capture_cons]
+
+  defp shapes_of(:pair, _context), do: [:pair_of, :whole_pair, :capture_pair]
   defp shapes_of(:map, _context), do: [:map_of, :map_with_more, :change_count, :change_name]
 
   # Shapes that are right in their kinds and still fail for some values: a pattern
@@ -685,22 +745,37 @@ defmodule Ampule.Test.Generators do
   # scripts that Elixir can run as well.
   defp shapes_that_can_fail(_kind, %{calls: []}), do: []
 
-  defp shapes_that_can_fail(:int, _context),
-    do: [:case_without_rest, :match_literal, :one_too_many, :only_for_true, :missing_key]
+  defp shapes_that_can_fail(:int, _context) do
+    failing_anywhere() ++
+      [:match_literal, :one_too_many, :only_for_true, :missing_key, :range_down] ++
+      [:head_of_any, :elem_outside, :length_of_number, :access_of_number, :bits_of_text] ++
+      [:bits_odd_size]
+  end
 
-  defp shapes_that_can_fail(:bool, _context),
-    do: [:case_without_rest, :same_function, :same_nest, :pinned_nest, :and_with_number]
+  defp shapes_that_can_fail(:bool, _context) do
+    failing_anywhere() ++
+      [:same_function, :same_nest, :pinned_nest, :and_with_number, :member_of_number] ++
+      [:member_of_nest, :guard_on_nest]
+  end
 
   defp shapes_that_can_fail(:text, _context),
-    do: [:case_without_rest, :join_with_atom, :text_of_list]
+    do: failing_anywhere() ++ [:join_with_atom, :text_of_list, :bits_odd, :bits_huge]
 
-  defp shapes_that_can_fail(:list, _context),
-    do: [:case_without_rest, :tail_that_is_no_list, :concat_with_number]
+  defp shapes_that_can_fail(:list, _context) do
+    failing_anywhere() ++
+      [:tail_that_is_no_list, :concat_with_number, :without_number, :tail_of_any]
+  end
 
-  defp shapes_that_can_fail(:map, _context),
-    do: [:case_without_rest, :change_missing_key, :change_what_is_no_map, :key_that_is_a_list]
+  defp shapes_that_can_fail(:map, _context) do
+    failing_anywhere() ++ [:change_missing_key, :change_what_is_no_map, :key_that_is_a_list]
+  end
 
-  defp shapes_that_can_fail(_kind, _context), do: [:case_without_rest]
+  defp shapes_that_can_fail(_kind, _context), do: failing_anywhere()
+
+  # What can fail whatever the kind of its value is.
+  defp failing_anywhere do
+    [:case_without_rest, :raise, :cond_without_true, :with_without_clause, :fn_without_clause]
+  end
 
   # f.(x) needs a function value, which expression/0 has none of.
   defp call_value(%{sloppy: nil, vars: vars}) when not is_map_key(vars, :fun), do: []
@@ -750,6 +825,220 @@ defmodule Ampule.Test.Generators do
       end
     )
   end
+
+  # ---- the other branches
+
+  defp shape(:unless, kind, depth, context) do
+    bind(boolean(), fn one_line? ->
+      three(:bool, kind, kind, depth, context, &unless_text(one_line?, &1, &2, &3))
+    end)
+  end
+
+  defp shape(:cond, kind, depth, context) do
+    map(
+      fixed_list([
+        of_kind(:bool, depth, context),
+        of_kind(kind, depth, context),
+        of_kind(:bool, depth, context),
+        of_kind(kind, depth, context),
+        of_kind(kind, depth, context)
+      ]),
+      fn [one, first, other, second, third] ->
+        "(cond do\n  #{one} -> #{first}\n  #{other} -> #{second}\n  true -> #{third}\nend)"
+      end
+    )
+  end
+
+  # A cond of which no condition may hold.
+  defp shape(:cond_without_true, kind, depth, context) do
+    three(:bool, kind, kind, depth, context, fn condition, first, second ->
+      "(cond do\n  #{condition} -> #{first}\n  not #{condition} and #{condition} -> #{second}\nend)"
+    end)
+  end
+
+  defp shape(:with_pair, kind, depth, context) do
+    name = "v#{depth}"
+    inner = with_variable(context, :int, name)
+
+    map(
+      fixed_list([
+        of_kind(:pair, depth, context),
+        of_kind(:bool, depth, context),
+        of_kind(kind, depth, inner),
+        of_kind(kind, depth, context)
+      ]),
+      fn [pair, condition, body, otherwise] ->
+        "(with {#{name}, _} <- #{pair},\n     true <- #{condition} do\n  #{body}\n" <>
+          "else\n  _ -> #{otherwise}\nend)"
+      end
+    )
+  end
+
+  defp shape(:with_guard, kind, depth, context) do
+    name = "v#{depth}"
+    other = "w#{depth}"
+
+    map(
+      fixed_list([
+        of_kind(:int, depth, context),
+        literal(:int),
+        of_kind(kind, depth, with_variable(context, :int, name)),
+        of_kind(kind, depth, with_variable(context, :int, other))
+      ]),
+      fn [number, limit, body, otherwise] ->
+        "(with #{name} when #{name} > #{limit} <- #{number} do\n  #{body}\n" <>
+          "else\n  #{other} -> #{otherwise}\nend)"
+      end
+    )
+  end
+
+  # Steps that always match, and one that is no step but an expression.
+  defp shape(:with_plain, kind, depth, context) do
+    name = "v#{depth}"
+    other = "w#{depth}"
+    inner = context |> with_variable(:int, name) |> with_variable(:int, other)
+
+    two_of(of_kind(:int, depth, context), of_kind(kind, depth, inner), fn number, body ->
+      "(with #{name} <- #{number},\n     #{other} = #{name} + 1 do\n  #{body}\nend)"
+    end)
+  end
+
+  # A with whose else has no clause for what does not match.
+  defp shape(:with_without_clause, kind, depth, context) do
+    three(:int, kind, kind, depth, context, fn number, body, otherwise ->
+      "(with 0 <- #{number} do\n  #{body}\nelse\n  1 -> #{otherwise}\nend)"
+    end)
+  end
+
+  # A guard that reads the context, and one that builds a tuple and a list.
+  defp shape(:guard_context, kind, depth, context) do
+    name = "v#{depth}"
+    inner = with_variable(context, :int, name)
+
+    map(
+      fixed_list([
+        of_kind(:int, depth, context),
+        of_kind(kind, depth, inner),
+        of_kind(kind, depth, inner),
+        of_kind(kind, depth, context)
+      ]),
+      fn [subject, first, second, third] ->
+        "(case #{subject} do\n  #{name} when #{name} > @level or @user == \"\" -> #{first}\n" <>
+          "  #{name} when {#{name}, 0} != {0, #{name}} and [#{name}] != [1] -> #{second}\n" <>
+          "  _ -> #{third}\nend)"
+      end
+    )
+  end
+
+  defp shape(:case_guard, kind, depth, context) do
+    name = "v#{depth}"
+    inner = with_variable(context, :int, name)
+
+    map(
+      fixed_list([
+        of_kind(:int, depth, context),
+        literal(:int),
+        of_kind(kind, depth, inner),
+        of_kind(kind, depth, inner),
+        of_kind(kind, depth, context)
+      ]),
+      fn [subject, limit, first, second, third] ->
+        "(case #{subject} do\n  #{name} when #{name} > #{limit} -> #{first}\n" <>
+          "  #{name} when is_integer(#{name}) and rem(#{name}, 2) == 0 and " <>
+          "{#{name}, 1} != {1, #{name}} -> #{second}\n" <>
+          "  _ -> #{third}\nend)"
+      end
+    )
+  end
+
+  defp shape(:guard_in, kind, depth, context) do
+    name = "v#{depth}"
+    small = integer(-9..9)
+
+    map(
+      fixed_list([
+        of_kind(:int, depth, context),
+        ordered(small),
+        ordered(small),
+        of_kind(kind, depth, context),
+        of_kind(kind, depth, context),
+        of_kind(kind, depth, context)
+      ]),
+      fn [subject, {one, other}, {low, high}, first, second, third] ->
+        "(case #{subject} do\n  #{name} when #{name} in [#{one}, #{other}, 100] -> #{first}\n" <>
+          "  #{name} when #{name} not in #{low}..#{high} -> #{second}\n" <>
+          "  _ -> #{third}\nend)"
+      end
+    )
+  end
+
+  defp shape(:guard_field, kind, depth, context) do
+    name = "v#{depth}"
+    inner = with_variable(context, :map, name)
+
+    map(
+      fixed_list([
+        of_kind(:map, depth, context),
+        literal(:int),
+        of_kind(kind, depth, inner),
+        of_kind(kind, depth, inner),
+        of_kind(kind, depth, context)
+      ]),
+      fn [subject, limit, first, second, third] ->
+        "(case #{subject} do\n  #{name} when #{name}.count > #{limit} -> #{first}\n" <>
+          "  #{name} when #{name}.name == \"\" or #{name}.missing -> #{second}\n" <>
+          "  _ -> #{third}\nend)"
+      end
+    )
+  end
+
+  # A guard that cannot be worked out for most values, which counts as one
+  # that does not hold, beside one that can.
+  defp shape(:guard_alternatives, kind, depth, context) do
+    name = "v#{depth}"
+
+    map(
+      fixed_list([
+        any_kind(depth, context),
+        of_kind(kind, depth, context),
+        of_kind(kind, depth, context),
+        of_kind(kind, depth, context)
+      ]),
+      fn [subject, first, second, third] ->
+        "(case #{subject} do\n" <>
+          "  #{name} when length(#{name}) > 1 when is_binary(#{name}) -> #{first}\n" <>
+          "  #{name} when hd(#{name}) > 0 or map_size(#{name}) == 2 -> #{second}\n" <>
+          "  _ -> #{third}\nend)"
+      end
+    )
+  end
+
+  defp shape(:fn_clauses, kind, depth, context) do
+    name = "q#{depth}"
+    inner = with_variable(context, :int, name)
+
+    map(
+      fixed_list([
+        of_kind(kind, depth, context),
+        of_kind(kind, depth, inner),
+        of_kind(kind, depth, context),
+        of_kind(:int, depth, context)
+      ]),
+      fn [first, second, third, argument] ->
+        "(fn\n  0 -> #{first}\n  #{name} when #{name} > 0 -> #{second}\n  _ -> #{third}\nend)" <>
+          ".(#{argument})"
+      end
+    )
+  end
+
+  defp shape(:fn_without_clause, kind, depth, context) do
+    two(kind, :int, depth, context, fn body, argument ->
+      "(fn\n  0 -> #{body}\n  1 -> #{body}\nend).(#{argument})"
+    end)
+  end
+
+  defp shape(:raise, _kind, depth, context),
+    do: map(of_kind(:text, depth, context), &"raise(#{&1})")
 
   # ---- commands and the context
 
@@ -911,6 +1200,327 @@ defmodule Ampule.Test.Generators do
       map(fixed_list([number_of(depth, context), of_kind(:float, depth, context)]), fn [a, b] ->
         "(#{a} * #{b})"
       end)
+
+  # ---- the functions of the language
+
+  defp shape(:length, _kind, depth, context),
+    do: map(of_kind(:list, depth, context), &"length(#{&1})")
+
+  defp shape(:abs, kind, depth, context), do: map(of_kind(kind, depth, context), &"abs(#{&1})")
+
+  defp shape(:tuple_size, _kind, depth, context),
+    do: map(of_kind(:pair, depth, context), &"tuple_size(#{&1})")
+
+  defp shape(:map_size, _kind, depth, context),
+    do: map(of_kind(:map, depth, context), &"map_size(#{&1})")
+
+  defp shape(:byte_size, _kind, depth, context),
+    do: map(of_kind(:text, depth, context), &"byte_size(#{&1})")
+
+  defp shape(:elem_first, _kind, depth, context),
+    do: map(of_kind(:pair, depth, context), &"elem(#{&1}, 0)")
+
+  defp shape(:elem_second, _kind, depth, context),
+    do: map(of_kind(:pair, depth, context), &"elem(#{&1}, 1)")
+
+  defp shape(:head_by_hd, _kind, depth, context) do
+    name = "v#{depth}"
+
+    two(:list, :int, depth, context, fn list, otherwise ->
+      "(case #{list} do\n  [] -> #{otherwise}\n  #{name} -> hd(#{name}) + length(tl(#{name}))\nend)"
+    end)
+  end
+
+  defp shape(:tail_by_tl, _kind, depth, context) do
+    name = "v#{depth}"
+
+    map(of_kind(:list, depth, context), fn list ->
+      "(#{name} = #{list}\nif #{name} == [], do: #{name}, else: tl(#{name}))"
+    end)
+  end
+
+  defp shape(:access_count, _kind, depth, context),
+    do: map(of_kind(:map, depth, context), &"(#{&1})[:count]")
+
+  defp shape(:access_name, _kind, depth, context),
+    do: map(of_kind(:map, depth, context), &"(#{&1})[:name]")
+
+  defp shape(:access_options, _kind, depth, context) do
+    two(:int, :text, depth, context, fn count, name ->
+      "(([name: #{name}, count: #{count}, count: 0])[:count] + (nil[:count] || 0))"
+    end)
+  end
+
+  # Each of the tests, three or four at a time, so that few scripts reach them all.
+  defp shape(:is_a, _kind, depth, context) do
+    name = "v#{depth}"
+
+    tests =
+      member_of([
+        "(is_integer(VALUE) or (is_float(VALUE) != is_number(VALUE)))",
+        "(is_binary(VALUE) or (is_atom(VALUE) and not is_boolean(VALUE)) or is_nil(VALUE))",
+        "(is_list(VALUE) or (is_tuple(VALUE) != is_map(VALUE)) or is_function(VALUE))"
+      ])
+
+    map(fixed_list([tests, any_kind(depth, context)]), fn [tests, value] ->
+      "(#{name} = #{value}\n#{String.replace(tests, "VALUE", name)})"
+    end)
+  end
+
+  defp shape(:has_key, _kind, depth, context) do
+    map(
+      fixed_list([
+        of_kind(:map, depth, context),
+        member_of([":count", ":missing", "7", "\"more\""])
+      ]),
+      fn [map, key] -> "is_map_key(#{map}, #{key})" end
+    )
+  end
+
+  defp shape(:is_function_of, _kind, depth, context) do
+    map(
+      fixed_list([member_of(["(fn q0 -> q0 end)", "(&(&1 + &2))", "(&abs/1)"]), integer(0..2)]),
+      fn [function, arity] -> "is_function(#{function}, #{arity})" end
+    )
+    |> then(
+      &one_of([&1, map(any_kind(depth, context), fn value -> "is_function(#{value}, 1)" end)])
+    )
+  end
+
+  # ---- === and !==, in, -- and ranges
+
+  defp shape(:exactly_equal, _kind, depth, context), do: numbers(depth, context, "===")
+  defp shape(:not_exactly_equal, _kind, depth, context), do: numbers(depth, context, "!==")
+
+  defp shape(:member, _kind, depth, context),
+    do: two(:int, :list, depth, context, &"(#{&1} in #{&2})")
+
+  defp shape(:not_member, _kind, depth, context) do
+    three(:atom, :atom, :atom, depth, context, fn atom, one, other ->
+      "(#{atom} not in [#{one}, #{other}, 1.0, \"ok\"])"
+    end)
+  end
+
+  defp shape(:in_range, _kind, depth, context) do
+    small = integer(-20..20)
+
+    two_of(number_of(depth, context), ordered(small), fn number, {low, high} ->
+      "(#{number} in #{number(low)}..#{number(high)})"
+    end)
+  end
+
+  defp shape(:in_stepped_range, _kind, depth, context) do
+    map(
+      fixed_list([
+        of_kind(:int, depth, context),
+        of_kind(:int, depth, context),
+        of_kind(:int, depth, context),
+        member_of([-7, -3, -2, -1, 1, 2, 3, 7])
+      ]),
+      fn [number, first, last, step] -> "(#{number} in #{first}..#{last}//#{step})" end
+    )
+  end
+
+  defp shape(:same_range, _kind, depth, context) do
+    step = member_of([-2, -1, 1, 2])
+
+    map(
+      fixed_list([of_kind(:int, depth, context), of_kind(:int, depth, context), step, step]),
+      fn [first, last, one, other] ->
+        "(#{first}..#{last}//#{one} == #{first}..#{last}//#{other})"
+      end
+    )
+  end
+
+  defp shape(:range_parts, _kind, depth, context) do
+    name = "v#{depth}"
+
+    map(
+      fixed_list([
+        of_kind(:int, depth, context),
+        of_kind(:int, depth, context),
+        member_of([-3, -1, 1, 2])
+      ]),
+      fn [first, last, step] ->
+        "(#{name} = #{first}..#{last}//#{step}\n#{name}.first - #{name}.last + #{name}.step)"
+      end
+    )
+  end
+
+  # first..last without a step, which must not count down.
+  defp shape(:range_down, _kind, depth, context) do
+    name = "v#{depth}"
+    two(:int, :int, depth, context, &"(#{name} = #{&1}..#{&2}\n#{name}.last)")
+  end
+
+  defp shape(:without, _kind, depth, context),
+    do: two(:list, :list, depth, context, &"(#{&1} -- #{&2})")
+
+  # ---- &
+
+  defp shape(:capture_add, _kind, depth, context) do
+    two_of(leaf(:int, context), of_kind(:int, depth, context), &"(&(&1 + #{&1})).(#{&2})")
+  end
+
+  defp shape(:capture_two, _kind, depth, context),
+    do: two(:int, :int, depth, context, &"(&(&2 - &1 * 2)).(#{&1}, #{&2})")
+
+  defp shape(:capture_named, _kind, depth, context) do
+    one_of([
+      map(of_kind(:int, depth, context), &"(&abs/1).(#{&1})"),
+      map(of_kind(:list, depth, context), &"(&length/1).(#{&1})"),
+      map(of_kind(:int, depth, context), &"(&rem/2).(#{&1}, 7)")
+    ])
+  end
+
+  defp shape(:capture_fun, _kind, _depth, context) do
+    one_of([
+      map(leaf(:int, context), &"(&(&1 * 2 - #{&1}))"),
+      constant("(&abs/1)"),
+      constant("(& &1)")
+    ])
+  end
+
+  # The functions of the script itself, as values.
+  defp shape(:capture_def, _kind, _depth, _context),
+    do: member_of(["(&deep/1)", "(&ping/1)", "(&pong/1)"])
+
+  defp shape(:capture_pair, _kind, depth, context) do
+    two_of(leaf(:text, context), of_kind(:int, depth, context), &"(&{&1, #{&1}}).(#{&2})")
+  end
+
+  defp shape(:capture_cons, _kind, depth, context) do
+    two_of(leaf(:list, context), of_kind(:int, depth, context), &"(&[&1 | #{&1}]).(#{&2})")
+  end
+
+  # ---- <<...>>
+
+  # An expression in brackets, because <<<< and >>>> are read as other operators.
+  defp shape(:bits_letter, _kind, depth, context),
+    do: map(of_kind(:int, depth, context), &"(<<rem(#{&1}, 26) + 97>>)")
+
+  defp shape(:bits_join, _kind, depth, context) do
+    name = "v#{depth}"
+
+    two(:text, :text, depth, context, fn one, other ->
+      "(#{name} = #{one}\n<<#{name}::binary-size(0), #{name}::binary, \"-\", (#{other})::binary>>)"
+    end)
+  end
+
+  defp shape(:bits_start, _kind, depth, context) do
+    name = "v#{depth}"
+
+    map(of_kind(:text, depth, context), fn text ->
+      "(case #{text} do\n  <<#{name}::binary-size(2), _::binary>> -> #{name}\n" <>
+        "  #{name} -> #{name}\nend)"
+    end)
+  end
+
+  defp shape(:bits_first_byte, _kind, depth, context) do
+    name = "v#{depth}"
+
+    two(:text, :int, depth, context, fn text, otherwise ->
+      "(case #{text} do\n  <<\"a\", #{name}, _::binary>> -> #{name}\n" <>
+        "  <<#{name}, _::binary>> -> #{name}\n  _ -> #{otherwise}\nend)"
+    end)
+  end
+
+  defp shape(:bits_number, _kind, depth, context) do
+    name = "v#{depth}"
+    map(of_kind(:int, depth, context), &"(<<#{name}::16>> = <<#{&1}::size(16)>>\n#{name})")
+  end
+
+  defp shape(:bits_signed, _kind, depth, context) do
+    name = "v#{depth}"
+    other = "w#{depth}"
+
+    map(of_kind(:int, depth, context), fn number ->
+      "(<<#{name}::signed-size(4), #{other}::4>> = <<#{number}>>\n#{name} * #{other})"
+    end)
+  end
+
+  # The number is in a variable first: a text that is written out cannot be
+  # marked as integer, and a script with a mistake of kind must still compile.
+  defp shape(:bits_little, _kind, depth, context) do
+    name = "v#{depth}"
+
+    map(of_kind(:int, depth, context), fn number ->
+      "(#{name} = #{number}\n<<#{name}::little-signed-size(24)>> = " <>
+        "<<#{name}::integer-big-size(24)>>\n#{name})"
+    end)
+  end
+
+  # A size that is worked out, and a size that the pattern itself reads.
+  defp shape(:bits_sized, _kind, depth, context) do
+    name = "v#{depth}"
+    size = "w#{depth}"
+
+    two(:text, :int, depth, context, fn text, otherwise ->
+      "(#{name} = #{text}\ncase <<byte_size(#{name})::size(8 * 2), #{name}::binary>> do\n" <>
+        "  <<#{size}::16, _::binary-size(#{size})>> -> #{size}\n  _ -> #{otherwise}\nend)"
+    end)
+  end
+
+  defp shape(:bits_point, _kind, depth, context) do
+    name = "v#{depth}"
+
+    two(:text, :int, depth, context, fn text, otherwise ->
+      "(case #{text} do\n  <<#{name}::utf8, _::binary>> -> #{name}\n  _ -> #{otherwise}\nend)"
+    end)
+  end
+
+  # ---- the same, for values that they fail for
+
+  defp shape(:head_of_any, _kind, depth, context),
+    do: map(of_kind(:list, depth, context), &"hd(#{&1})")
+
+  defp shape(:tail_of_any, _kind, depth, context),
+    do: map(of_kind(:list, depth, context), &"tl(#{&1})")
+
+  defp shape(:elem_outside, _kind, depth, context),
+    do: two(:pair, :int, depth, context, &"elem(#{&1}, #{&2})")
+
+  defp shape(:length_of_number, _kind, depth, context),
+    do: map(of_kind(:int, depth, context), &"length(#{&1})")
+
+  defp shape(:access_of_number, _kind, depth, context),
+    do: two(:int, :atom, depth, context, &"(#{&1})[#{&2}]")
+
+  defp shape(:member_of_number, _kind, depth, context),
+    do: two(:int, :int, depth, context, &"(#{&1} in #{&2})")
+
+  defp shape(:without_number, _kind, depth, context),
+    do: two(:list, :int, depth, context, &"(#{&1} -- #{&2})")
+
+  # A value with more parts than can be counted, looked for in a list.
+  defp shape(:member_of_nest, _kind, depth, context) do
+    map(fixed_list([of_kind(:pair, depth, context), integer(1..70)]), fn [pair, rounds] ->
+      "(nest(#{pair}, #{rounds}) in [1, nest(#{pair}, #{rounds})])"
+    end)
+  end
+
+  # The same comparison in a guard, where going over a limit ends the run too.
+  defp shape(:guard_on_nest, _kind, depth, context) do
+    name = "v#{depth}"
+    other = "w#{depth}"
+
+    map(fixed_list([of_kind(:pair, depth, context), integer(1..70)]), fn [pair, rounds] ->
+      "(#{name} = nest(#{pair}, #{rounds})\ncase nest(#{pair}, #{rounds}) do\n" <>
+        "  #{other} when #{other} == #{name} -> true\n  _ -> false\nend)"
+    end)
+  end
+
+  defp shape(:bits_of_text, _kind, depth, context),
+    do: map(of_kind(:text, depth, context), &"byte_size(<<(#{&1})>>)")
+
+  defp shape(:bits_odd_size, _kind, depth, context),
+    do: two(:int, :int, depth, context, &"byte_size(<<#{&1}::size(abs(#{&2}))>>)")
+
+  defp shape(:bits_odd, _kind, depth, context),
+    do: two(:int, :int, depth, context, &"(<<#{&1}::size(#{&2})>>)")
+
+  defp shape(:bits_huge, _kind, depth, context),
+    do: map(of_kind(:int, depth, context), &"(<<0::size(#{&1} * 8_000_000)>>)")
 
   defp shape(:case, kind, depth, context) do
     name = "v#{depth}"
@@ -1304,6 +1914,24 @@ defmodule Ampule.Test.Generators do
     map(fixed_list([of_kind(first, depth, context), of_kind(second, depth, context)]), fn [a, b] ->
       format.(a, b)
     end)
+  end
+
+  # Two numbers of a generator, the lower one first.
+  defp unless_text(true, condition, first, second),
+    do: "(unless #{condition}, do: #{first}, else: #{second})"
+
+  defp unless_text(false, condition, first, second),
+    do: "(unless #{condition} do\n  #{first}\nelse\n  #{second}\nend)"
+
+  defp ordered(generator) do
+    map(fixed_list([generator, generator]), fn pair ->
+      [low, high] = Enum.sort(pair)
+      {low, high}
+    end)
+  end
+
+  defp two_of(first, second, format) do
+    map(fixed_list([first, second]), fn [a, b] -> format.(a, b) end)
   end
 
   defp three(first, second, third, depth, context, format) do

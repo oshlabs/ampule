@@ -34,14 +34,15 @@ This plan builds the library described in [design.md](design.md), in milestones 
 4. **Dialects** (done)
    - Builds: `use Ampule.Dialect`, `defcommand` with types, `context`, `vocabulary`, features, the generated reference, `Ampule.eval`.
    - Done when: wrong arguments are refused before a command runs, and a command that raises gives a report with the part for the host developer.
-   - Open: the choices made while building it are listed at the end of design section 13 and have not been reviewed. A dialect can already name the features `:with`, `:import`, `:raise`, `:regex` and `:bits`, whose constructs come with milestones 6, 10 and 11. The option `library:` comes with milestone 7.
+   - Open: the choices made while building it are listed at the end of design section 13 and have not been reviewed. A dialect can already name the features `:import` and `:regex`, whose constructs come with milestones 10 and 11. The option `library:` comes with milestone 7.
 5. **Effects and snapshots** (done)
    - Builds: `defeffect`, requests, `resume`, `drive`, quotas, the budget for the life of a run, `grant`, `dump` and `load` with the full check and the signature, stored programs.
    - Done when: the document flow, with a map in place of the document, parks at a review, is stored, and finishes in a second Erlang VM that is started separately; damaged snapshots are refused without an exception.
    - Open: the choices made while building it are listed at the end of design section 13 and have not been reviewed. A stored program cannot be signed (choice 38). Writing a run of the largest size out and reading it back takes up to 32 MB in the process that does it (design 8.6), which the runner of milestone 12 has to count in.
-6. **The rest of the language**
+6. **The rest of the language** (done)
    - Builds: guards, `cond`, `with`, functions with several clauses, `&`, ranges, `raise`, the other small parts of Elixir in choice 1 of design 13, and the bit syntax as a feature that is off by default.
    - Done when: a long loop runs through every branching construct in constant memory.
+   - Open: the choices made while building it are listed at the end of design section 13 and have not been reviewed. The one to look at first is choice 49: what one step can cost now has a limit, and a choice of a clause that goes over it ends the run instead of pausing. `is_struct` and `&Module.name/1` wait for milestones 8 and 7. A signature has no type for a range yet.
 7. **The library**
    - Builds: the functions of design 5.10. Those that take a function are written in the script language; the others are priced and size-checked.
    - Done when: each agrees with the Elixir function of the same name on random ordinary values, and no call exceeds its time limit.

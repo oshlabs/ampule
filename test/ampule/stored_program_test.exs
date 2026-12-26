@@ -87,6 +87,65 @@ defmodule Ampule.StoredProgramTest do
       assert compile!("if true, do: 1").needs.features == [:if]
       assert compile!("case 1 do\n  _ -> 2\nend").needs.features == [:case]
     end
+
+    test "has the features of the constructs that are made of others" do
+      for {source, features} <- [
+            {"unless true, do: 1", [:if]},
+            {"cond do\n  true -> 1\nend", [:if]},
+            {"with 1 <- 1, do: 2", [:with]},
+            {"with 1 <- 1 do\n  2\nelse\n  _ -> 3\nend", [:with]},
+            {~S|if false, do: raise("no")|, [:if, :raise]},
+            {"f = &(&1 + 1)\nf.(1)", [:fn]},
+            {"def f(1), do: 1\ndef f(n) when n > 1, do: 2\nf = &f/1\nf.(1)", [:fn, :def]},
+            {"1..2", []},
+            {"1 in [1, 2] and [1] -- [1] == [] and [a: 1][:a] === 1", []}
+          ] do
+        assert compile!(source).needs.features == features, source
+      end
+    end
+
+    test "has <<>> wherever it stands" do
+      bits = %Dialect{features: Dialect.features()}
+
+      for source <- [
+            "<<1, 2>>",
+            "<<a>> = 1",
+            ~S|case "a" do| <> "\n  <<a>> -> a\nend",
+            ~S|case "a" do| <> "\n  {[%{k: <<a>>} = _both | _], _} -> a\n  _ -> 0\nend",
+            "def f(<<a>>), do: a\nf(1)",
+            "f = fn [_ | <<a>>] -> a end\nf",
+            ~S|with <<a>> <- "a", do: a|,
+            ~S|with 1 <- 1 do| <> "\n  2\nelse\n  <<a>> -> a\nend"
+          ] do
+        assert :bits in compile!(source, dialect: bits).needs.features, source
+      end
+
+      refute :bits in compile!(~S|"a" <> rest = "abc"| <> "\nrest", dialect: bits).needs.features
+    end
+
+    test "has the names of the context that a guard reads" do
+      dialect = %Dialect{context: [a: :any, b: :any, c: :any, d: :any, e: :any, f: :any]}
+
+      source = """
+      def f(x) when x == @a, do: 1
+      def f(x) when x in [@b] when {x, x.k} == {1, @c.k}, do: 2
+
+      case f(1) do
+        y when not (y > -@d) or y in 1..@e -> y
+      end
+      """
+
+      assert compile!(source, dialect: dialect).needs.context == ["a", "b", "c", "d", "e"]
+    end
+
+    test "is all of it for a script with every branch" do
+      assert compile!(branching(), dialect: Toolbox).needs == %{
+               features: [:if, :with, :fn, :def, :raise, :bits],
+               commands: [{"add", 2}],
+               effects: [{"ask", 1}, {"pick", 2}],
+               context: ["level", "settings"]
+             }
+    end
   end
 
   describe "a stored program" do
@@ -206,6 +265,20 @@ defmodule Ampule.StoredProgramTest do
   end
 
   describe "a stored program that needs what the dialect does not have" do
+    test "is refused for every feature of its branches that is switched off" do
+      stored = Program.dump(compile!(branching(), dialect: Toolbox))
+      dialect = Toolbox.__dialect__()
+
+      for feature <- [:if, :with, :fn, :def, :raise, :bits] do
+        without = %{dialect | features: dialect.features -- [feature]}
+
+        assert Program.load(stored, without) == {:error, {:missing, [feature: feature]}}
+      end
+
+      assert {:ok, _program} =
+               Program.load(stored, %{dialect | features: dialect.features -- [:case]})
+    end
+
     test "is refused with the list of what is missing" do
       stored = Program.dump(compile!(@rich, dialect: Toolbox))
       bare = %Dialect{features: [:case], atoms: :declared}
@@ -399,7 +472,13 @@ defmodule Ampule.StoredProgramTest do
             {functions.(&put_elem(&1, 1, {2, [{[:pany], nil, 0}]})),
              "a clause has the wrong number of parameters"},
             {functions.(&put_elem(&1, 1, {1, [{[:pany], :guard, 0}]})),
-             "a function has something that is not a clause"},
+             "a guard has something that is not a test"},
+            {functions.(&put_elem(&1, 1, {1, [{[:pany], {:op1, :raise, {:lit, "x"}}, 0}]})),
+             "a guard has something that is not a test"},
+            {functions.(&put_elem(&1, 1, {1, [{[:pany], {:op2, :++, {:lit, 1}, {:lit, 2}}, 0}]})),
+             "a guard has something that is not a test"},
+            {functions.(&put_elem(&1, 1, {1, [{[:pany], {:var, -1}, 0}]})),
+             "a variable is not a number"},
             {functions.(&put_elem(&1, 1, {1, [{[:pany], nil, 99_999}]})),
              "a node names a node that is not there"},
             {functions.(&put_elem(&1, 1, {1, [{[:nope], nil, 0}]})),
@@ -448,7 +527,9 @@ defmodule Ampule.StoredProgramTest do
              "it has something that is not a node"},
             {node.(:case, fn {:case, subject, _clauses} ->
                {:case, subject, [{:pany, :guard, 0}]}
-             end), "a case has something that is not a clause"},
+             end), "a guard has something that is not a test"},
+            {node.(:case, fn {:case, subject, _clauses} -> {:case, subject, [:nope]} end),
+             "it has something that is not a clause"},
             {node.(:op1, fn {:op1, _operator, id} -> {:op1, :spawn, id} end),
              "it has something that is not a node"},
             {node.(:op2, fn {:op2, _operator, l, r} -> {:op2, :send, l, r} end),
@@ -501,6 +582,119 @@ defmodule Ampule.StoredProgramTest do
              "it has something that is not a pattern"},
             {first.(fn _pattern -> {:pboth, :pany, :nope} end),
              "it has something that is not a pattern"}
+          ] do
+        assert {why, Program.load(forge(stored, change), Toolbox)} ==
+                 {why, {:error, {:damaged, why}}}
+      end
+    end
+
+    test "says what is wrong with the code of a branch that the compiler could not have made" do
+      stored = Program.dump(compile!(branching(), dialect: Toolbox))
+      node = fn kind, change -> &with_node(&1, kind, change) end
+
+      functions = fn change ->
+        fn {nodes, functions, main} -> {nodes, change.(functions), main} end
+      end
+
+      # The guard of the first clause of the first function, and its pattern.
+      clause = fn change ->
+        functions.(fn functions ->
+          {1, [first | rest]} = elem(functions, 1)
+          put_elem(functions, 1, {1, [change.(first) | rest]})
+        end)
+      end
+
+      guard = fn guard -> clause.(fn {patterns, _guard, body} -> {patterns, guard, body} end) end
+
+      pattern = fn pattern ->
+        clause.(fn {_patterns, guard, body} -> {[pattern], guard, body} end)
+      end
+
+      for {change, why} <- [
+            {node.(:with, fn {:with, _steps, body, clauses} -> {:with, {}, body, clauses} end),
+             "it has something that is not a node"},
+            {node.(:with, fn {:with, steps, body, clauses} ->
+               {:with, Tuple.to_list(steps), body, clauses}
+             end), "it has something that is not a node"},
+            {node.(:with, fn {:with, steps, body, _clauses} -> {:with, steps, body, []} end),
+             "it has something that is not a node"},
+            {node.(:with, fn {:with, steps, _body, clauses} -> {:with, steps, 99_999, clauses} end),
+             "a node names a node that is not there"},
+            {node.(:with, fn {:with, _steps, body, clauses} -> {:with, {:nope}, body, clauses} end),
+             "it has something that is not a clause"},
+            {node.(:with, fn {:with, steps, body, _clauses} ->
+               {:with, steps, body, [{:pany, nil, 99_999}]}
+             end), "a node names a node that is not there"},
+            {node.(:fail, fn _node -> {:fail, :no_match} end),
+             "it has something that is not a node"},
+            {node.(:fail, fn _node -> {:fail, "no_cond_clause"} end),
+             "it has something that is not a node"},
+            {node.(:range, fn {:range, [first | _]} -> {:range, [first]} end),
+             "a range is not two or three whole numbers"},
+            {node.(:range, fn {:range, ids} -> {:range, ids ++ [0, 0]} end),
+             "a range is not two or three whole numbers"},
+            {node.(:range, fn _node -> {:range, [0, 99_999]} end),
+             "a node names a node that is not there"},
+            {node.(:bits, fn {:bits, ids, _segments} -> {:bits, ids, []} end),
+             "it has something that is not a node"},
+            {node.(:bits, fn {:bits, ids, segments} -> {:bits, [0 | ids], segments} end),
+             "the segments of <<>> do not fit its parts"},
+            {node.(:bits, fn {:bits, ids, [_first | rest]} ->
+               {:bits, ids, [{:float, nil, :big} | rest]}
+             end), "a segment of <<>> is not one"},
+            {node.(:bits, fn {:bits, ids, [_first | rest]} ->
+               {:bits, ids, [{:integer, nil, :native} | rest]}
+             end), "a segment of <<>> is not one"},
+            {node.(:bits, fn {:bits, ids, [_first | rest]} ->
+               {:bits, ids, [{:utf8, 8, :big} | rest]}
+             end), "a segment of <<>> is not one"},
+            {node.(:bits, fn {:bits, ids, [_first | rest]} ->
+               {:bits, ids, [{:integer, -8, :big} | rest]}
+             end), "a segment of <<>> is not one"},
+            {node.(:bits, fn {:bits, ids, [_first | rest]} ->
+               {:bits, ids, [{:integer, Integer.pow(2, 1_024), :big} | rest]}
+             end), "a whole number is over the limit"},
+            {node.(:bits, fn {:bits, ids, [_first | rest]} ->
+               {:bits, ids, [{:integer, :dynamic, :big} | rest]}
+             end), "the segments of <<>> do not fit its parts"},
+            {node.(:op1, fn {:op1, _operator, id} -> {:op1, :is_pid, id} end),
+             "it has something that is not a node"},
+            {node.(:op2, fn {:op2, _operator, l, r} -> {:op2, :=~, l, r} end),
+             "it has something that is not a node"},
+            {guard.({:field, {:var, 0}, :size}), "a name is not a name"},
+            {guard.({:field, {:var, 0}, "nil"}), "nil, true or false is written as a name"},
+            {guard.({:field, {:var, -1}, "size"}), "a variable is not a number"},
+            {guard.({:field, 0, "size"}), "a guard has something that is not a test"},
+            {guard.({:range, [{:lit, 1}]}), "a guard has something that is not a test"},
+            {guard.({:tuple, {:lit, 1}}), "a guard has something that is not a test"},
+            {guard.({:list, [{:lit, [1]}]}),
+             "a value that is written out is not a number or a text"},
+            {guard.({:context, :level}), "a name is not a name"},
+            {guard.({:op1, :raise, {:lit, "x"}}), "a guard has something that is not a test"},
+            {guard.({:op2, :--, {:list, []}, {:list, []}}),
+             "a guard has something that is not a test"},
+            {guard.({:and, {:lit, 1}, :nope}), "a guard has something that is not a test"},
+            {guard.({:when, {:lit, 1}, 5}), "a guard has something that is not a test"},
+            {guard.({:when, {:call, 1, [], false}, {:lit, 1}}),
+             "a guard has something that is not a test"},
+            {pattern.({:pbits, :nope}), "it has something that is not a pattern"},
+            {pattern.({:pbits, [:nope]}), "a segment of <<>> is not one"},
+            {pattern.({:pbits, [{:pany, :float, nil, :big, false}]}),
+             "a segment of <<>> is not one"},
+            {pattern.({:pbits, [{:pany, :integer, nil, :native, false}]}),
+             "a segment of <<>> is not one"},
+            {pattern.({:pbits, [{:pany, :integer, nil, :big, :yes}]}),
+             "a segment of <<>> is not one"},
+            {pattern.({:pbits, [{:pany, :integer, -1, :big, false}]}),
+             "a segment of <<>> is not one"},
+            {pattern.({:pbits, [{:pany, :integer, {:slot, -1}, :big, false}]}),
+             "a variable is not a number"},
+            {pattern.({:pbits, [{:pany, :integer, {:slot, "x"}, :big, false}]}),
+             "a variable is not a number"},
+            {pattern.({:pbits, [{:nope, :integer, 8, :big, false}]}),
+             "it has something that is not a pattern"},
+            {pattern.({:pbits, [{{:pvar, 0}, :integer, Integer.pow(2, 1_024), :big, false}]}),
+             "a whole number is over the limit"}
           ] do
         assert {why, Program.load(forge(stored, change), Toolbox)} ==
                  {why, {:error, {:damaged, why}}}

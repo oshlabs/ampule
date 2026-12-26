@@ -23,8 +23,16 @@ defmodule Ampule.Verifier do
   alias Ampule.Limits
   alias Ampule.Symbol
 
-  @operators1 [:-, :+, :not, :!]
-  @operators2 [:+, :-, :*, :/, :div, :rem, :<>, :==, :!=, :<, :<=, :>, :>=, :++]
+  # The operators with one and with two operands. Those that a guard can use
+  # are a part of them: a guard cannot join, take apart or raise.
+  @functions1 [:abs, :length, :hd, :tl, :tuple_size, :map_size, :byte_size] ++
+                [:is_integer, :is_float, :is_number, :is_binary, :is_atom, :is_boolean] ++
+                [:is_nil, :is_list, :is_tuple, :is_map, :is_function]
+  @tests1 [:-, :+, :not] ++ @functions1
+  @operators1 [:!, :raise] ++ @tests1
+  @tests2 [:+, :-, :*, :/, :div, :rem, :==, :!=, :===, :!==, :<, :<=, :>, :>=] ++
+            [:in, :elem, :is_map_key, :is_function]
+  @operators2 [:<>, :++, :--, :access] ++ @tests2
   @logic [:and, :or, :andalso, :orelse]
   @most bsl(1, 60)
 
@@ -72,22 +80,55 @@ defmodule Ampule.Verifier do
       nodes
       |> Tuple.to_list()
       |> Enum.flat_map(fn
-        {:atom, name} -> [name]
-        {:field, _node, name} -> [name]
-        {:match, pattern, _node} -> pattern_atoms(pattern)
-        {:case, _subject, clauses} -> Enum.flat_map(clauses, &pattern_atoms(elem(&1, 0)))
-        _other -> []
+        {:atom, name} ->
+          [name]
+
+        {:field, _node, name} ->
+          [name]
+
+        {:match, pattern, _node} ->
+          pattern_atoms(pattern)
+
+        {:case, _subject, clauses} ->
+          Enum.flat_map(clauses, &clause_atoms/1)
+
+        {:with, steps, _body, nil} ->
+          Enum.flat_map(Tuple.to_list(steps), &clause_atoms/1)
+
+        {:with, steps, _body, clauses} ->
+          Enum.flat_map(Tuple.to_list(steps) ++ clauses, &clause_atoms/1)
+
+        _other ->
+          []
       end)
 
     in_functions =
       for {_arity, clauses} <- Tuple.to_list(functions),
-          {patterns, _guard, _body} <- clauses,
-          pattern <- patterns,
-          name <- pattern_atoms(pattern),
+          clause <- clauses,
+          name <- clause_atoms(clause),
           do: name
 
     Enum.uniq(in_nodes ++ in_functions)
   end
+
+  defp clause_atoms({patterns, guard, _body}) when is_list(patterns),
+    do: Enum.flat_map(patterns, &pattern_atoms/1) ++ guard_atoms(guard)
+
+  defp clause_atoms({pattern, guard, _body}), do: pattern_atoms(pattern) ++ guard_atoms(guard)
+
+  defp guard_atoms({:atom, name}), do: [name]
+
+  defp guard_atoms({kind, parts}) when kind in [:tuple, :list, :range],
+    do: Enum.flat_map(parts, &guard_atoms/1)
+
+  defp guard_atoms({:op1, _operator, operand}), do: guard_atoms(operand)
+  defp guard_atoms({:field, operand, name}), do: [name | guard_atoms(operand)]
+
+  defp guard_atoms({kind, left, right}) when kind in [:and, :or, :when],
+    do: guard_atoms(left) ++ guard_atoms(right)
+
+  defp guard_atoms({:op2, _operator, left, right}), do: guard_atoms(left) ++ guard_atoms(right)
+  defp guard_atoms(_other), do: []
 
   defp pattern_atoms({:patom, name}), do: [name]
   defp pattern_atoms({:ptuple, _size, patterns}), do: Enum.flat_map(patterns, &pattern_atoms/1)
@@ -146,9 +187,10 @@ defmodule Ampule.Verifier do
 
   defp code!(_other, _limits), do: wrong("it is not code")
 
-  defp clause!({patterns, nil, body}, arity, v) when is_list(patterns) do
+  defp clause!({patterns, guard, body}, arity, v) when is_list(patterns) do
     if length(patterns) != arity, do: wrong("a clause has the wrong number of parameters")
     Enum.each(patterns, &pattern!(&1, v))
+    guard!(guard, v)
     id!(body, v)
   end
 
@@ -238,15 +280,30 @@ defmodule Ampule.Verifier do
 
   defp node!({:case, subject, clauses}, v) when is_list(clauses) and clauses != [] do
     id!(subject, v)
+    Enum.each(clauses, &branch!(&1, v))
+  end
 
-    Enum.each(clauses, fn
-      {pattern, nil, body} ->
-        pattern!(pattern, v)
-        id!(body, v)
+  # The steps of with are clauses whose body is the value that is matched.
+  defp node!({:with, steps, body, clauses}, v)
+       when is_tuple(steps) and tuple_size(steps) > 0 and
+              (is_nil(clauses) or (is_list(clauses) and clauses != [])) do
+    id!(body, v)
+    Enum.each(Tuple.to_list(steps) ++ (clauses || []), &branch!(&1, v))
+  end
 
-      _other ->
-        wrong("a case has something that is not a clause")
-    end)
+  defp node!({:fail, :no_cond_clause}, _v), do: :ok
+
+  # <<...>>: every segment has its value among the parts, and a size that is
+  # not written out as well.
+  defp node!({:bits, ids, segments}, v) when is_list(segments) and segments != [] do
+    ids!(ids, v)
+    needed = segments |> Enum.map(&segment!(&1, v)) |> Enum.sum()
+    if needed != length(ids), do: wrong("the segments of <<>> do not fit its parts")
+  end
+
+  defp node!({:range, ids}, v) do
+    ids!(ids, v)
+    if length(ids) not in [2, 3], do: wrong("a range is not two or three whole numbers")
   end
 
   defp node!({:op1, operator, id}, v) when operator in @operators1, do: id!(id, v)
@@ -281,6 +338,78 @@ defmodule Ampule.Verifier do
   end
 
   defp node!(_other, _v), do: wrong("it has something that is not a node")
+
+  # Gives the number of parts that the segment takes.
+  defp segment!({type, size, endian}, v)
+       when type in [:integer, :binary, :utf8] and endian in [:big, :little] do
+    cond do
+      size == nil ->
+        1
+
+      type == :utf8 ->
+        wrong("a segment of <<>> is not one")
+
+      size == :dynamic ->
+        2
+
+      is_integer(size) and size >= 0 ->
+        literal!(size, v)
+        1
+
+      true ->
+        wrong("a segment of <<>> is not one")
+    end
+  end
+
+  defp segment!(_other, _v), do: wrong("a segment of <<>> is not one")
+
+  defp branch!({pattern, guard, body}, v) do
+    pattern!(pattern, v)
+    guard!(guard, v)
+    id!(body, v)
+  end
+
+  defp branch!(_other, _v), do: wrong("it has something that is not a clause")
+
+  # A guard is a tree of tests, and holds no node.
+  defp guard!(nil, _v), do: :ok
+
+  defp guard!({:when, one, other}, v) do
+    guard!(one, v)
+    guard!(other, v)
+  end
+
+  defp guard!(test, v), do: test!(test, v)
+
+  defp test!({:lit, value}, v), do: literal!(value, v)
+  defp test!({:atom, name}, _v), do: atom!(name)
+  defp test!({:var, slot}, _v), do: slot!(slot)
+  defp test!({:context, name}, _v), do: name!(name)
+
+  defp test!({kind, parts}, v) when kind in [:tuple, :list] and is_list(parts),
+    do: Enum.each(parts, &test!(&1, v))
+
+  defp test!({:range, parts}, v) when is_list(parts) and length(parts) in [2, 3],
+    do: Enum.each(parts, &test!(&1, v))
+
+  defp test!({:op1, operator, operand}, v) when operator in @tests1, do: test!(operand, v)
+
+  defp test!({:field, operand, name}, v) do
+    atom!(name)
+    test!(operand, v)
+  end
+
+  defp test!({:op2, operator, left, right}, v) when operator in @tests2 do
+    test!(left, v)
+    test!(right, v)
+  end
+
+  defp test!({logic, left, right}, v) when logic in [:and, :or] do
+    test!(left, v)
+    test!(right, v)
+  end
+
+  defp test!(_other, _v), do: wrong("a guard has something that is not a test")
 
   defp pattern!(:pany, _v), do: :ok
   defp pattern!({kind, slot}, _v) when kind in [:pvar, :psame, :ppin], do: slot!(slot)
@@ -324,7 +453,25 @@ defmodule Ampule.Verifier do
     pattern!(other, v)
   end
 
+  defp pattern!({:pbits, segments}, v) when is_list(segments) do
+    Enum.each(segments, fn
+      {pattern, type, size, endian, signed?}
+      when type in [:integer, :binary, :utf8] and endian in [:big, :little] and
+             is_boolean(signed?) ->
+        pattern!(pattern, v)
+        segment_size!(size, v)
+
+      _other ->
+        wrong("a segment of <<>> is not one")
+    end)
+  end
+
   defp pattern!(_other, _v), do: wrong("it has something that is not a pattern")
+
+  defp segment_size!(nil, _v), do: :ok
+  defp segment_size!({:slot, slot}, _v), do: slot!(slot)
+  defp segment_size!(size, v) when is_integer(size) and size >= 0, do: literal!(size, v)
+  defp segment_size!(_other, _v), do: wrong("a segment of <<>> is not one")
 
   # ------------------------------------------------------------ for error reports
 

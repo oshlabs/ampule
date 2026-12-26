@@ -103,20 +103,29 @@ defmodule Ampule.Dialect do
 
   | Feature | Constructs | By default |
   |---|---|---|
-  | `:if` | `if` | on |
+  | `:if` | `if`, `unless` and `cond` | on |
   | `:case` | `case` | on |
   | `:with` | `with` | on |
   | `:pipe` | `\|>` | on |
-  | `:fn` | `fn` | on |
+  | `:fn` | `fn` and `&` | on |
   | `:def` | `def` and `defp` | on |
   | `:import` | script modules | on |
   | `:raise` | `raise` | on |
   | `:regex` | `~r` and `=~` | off |
-  | `:bits` | `<<value::size(n)>>` | off |
+  | `:bits` | `<<...>>`, as a value and as a pattern | off |
 
-  Values, variables, `=`, the operators, calls of commands and effects and the context
-  are always there. Of the features in the table, `:with`, `:import`, `:raise`, `:regex` and
-  `:bits` have nothing behind them yet.
+  Values, variables, `=`, patterns and guards, the operators, ranges, calls of commands
+  and effects and the context are always there. So are the functions of the language,
+  which a guard can use as well: `abs`, `div`, `rem`, `length`, `hd`, `tl`, `elem`,
+  `tuple_size`, `map_size`, `byte_size`, `is_map_key`, and the tests `is_integer`,
+  `is_float`, `is_number`, `is_binary`, `is_atom`, `is_boolean`, `is_nil`, `is_list`,
+  `is_tuple`, `is_map` and `is_function`. A command cannot have one of their names. Of
+  the features in the table, `:import` and `:regex` have nothing behind them yet.
+
+  The bit syntax is for dialects whose scripts take bytes apart, such as the frames of
+  a protocol. It is off unless a dialect asks for it, because most scripts have no use
+  for it. Switched on, it stays inside the limits like everything else: the size of
+  what `<<...>>` makes is known and checked before a byte of it is made.
 
   A dialect without `:fn` and `:def` has no way to repeat anything, so every script
   in it ends.
@@ -186,16 +195,16 @@ defmodule Ampule.Dialect do
   @base_vocabulary [nil, true, false, :ok, :error]
 
   @constructs %{
-    if: "`if`",
+    if: "`if`, `unless`, `cond`",
     case: "`case`",
     with: "`with`",
     pipe: "`|>`",
-    fn: "`fn`",
+    fn: "`fn`, `&`",
     def: "`def` and `defp`",
     import: "script modules",
     raise: "`raise`",
     regex: "`~r` and `=~`",
-    bits: "`<<value::size(n)>>`"
+    bits: "`<<>>`"
   }
 
   defstruct module: nil,
@@ -1352,14 +1361,23 @@ defmodule Ampule.Dialect do
 
     [
       heading(level, "Language"),
-      "Values, variables, patterns, the operators, the commands, the effects and the context " <>
-        "are always there.",
+      "Values, variables, patterns, guards, ranges, the operators, the commands, the effects " <>
+        "and the context are always there.",
+      "Functions of the language: #{functions()}.",
       on != [] && "Switched on: #{Enum.join(on, ", ")}.",
       off != [] && "Switched off: #{Enum.join(off, ", ")}.",
       atoms
     ]
     |> Enum.filter(&is_binary/1)
     |> Enum.join("\n\n")
+  end
+
+  # The functions of the language, each name once.
+  defp functions do
+    Compiler.functions()
+    |> Enum.map(&elem(&1, 0))
+    |> Enum.uniq()
+    |> Enum.map_join(", ", &"`#{&1}`")
   end
 
   defp atom_list(atoms),

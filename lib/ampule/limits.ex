@@ -14,7 +14,7 @@ defmodule Ampule.Limits do
   | `:call_depth` | how deep calls that are not tail calls are nested | script error | 10,000 |
   | `:value_bytes` | the size of what one operation makes: a text, or the part of a list that `++` copies, at 16 bytes for an element | script error, before it is made | 1,048,576 |
   | `:integer_bits` | the size of a whole number | script error | 1,024 |
-  | `:compare_parts` | the parts that one `==` or `!=` walks through | script error | 300,000 |
+  | `:compare_parts` | the parts that one comparison walks through. Together with `:source_bytes`, also what the patterns and guards of one choice of a clause can cost | script error | 300,000 |
   | `:value_parts` | the parts of a value that leaves a script or enters one | script error | 100,000 |
 
   The parts of a value are what somebody finds who walks through all of it: one for a

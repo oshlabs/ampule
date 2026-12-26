@@ -41,10 +41,25 @@ defmodule Ampule.Syntax do
   - `{:unary, position, operator, form}` and `{:binary, position, operator, left, right}`
   - `{:match, position, left, right}`: `left = right`
   - `{:block, position, forms}`
-  - `{:if, position, condition, then, otherwise}`, with `nil` for a missing `else`
-  - `{:case, position, subject, clauses}` and `{:fn, position, clauses}`. A clause
-    is `{:clause, position, patterns, guard, body}`, with `nil` for no guard.
+  - `{:if, position, condition, then, otherwise}` and
+    `{:unless, position, condition, then, otherwise}`, with `nil` for a missing `else`
+  - `{:case, position, subject, clauses}`, `{:cond, position, clauses}` and
+    `{:fn, position, clauses}`. A clause is `{:clause, position, patterns, guard, body}`,
+    with `nil` for no guard. A guard is a form, or `{:when, position, guard, guard}`
+    for `when a when b`.
+  - `{:with, position, steps, body, clauses}`. A step is a form, or
+    `{:step, position, pattern, guard, form}` for `pattern <- form`. The clauses are
+    those of `else`, or `nil`.
   - `{:def, position, :def | :defp, name, parameters, guard, body}`
+  - `{:access, position, form, key}`: `value[key]`
+  - `{:range, position, first, last, step}`: `first..last//step`. `first..last` is a
+    `:binary` form.
+  - `{:capture, position, what}`: `&`. What it captures is `{:local, name, arity}`,
+    `{:remote, target, name, arity}` or `{:body, form}`, and `&1` inside it is
+    `{:placeholder, position, number}`.
+  - `{:bits, position, segments}`: `<<...>>`. A segment is
+    `{:segment, position, form, modifiers}`, and a modifier is `{name, form}` or
+    `{name, nil}`.
   - `{:other, position, kind}`: something Elixir can parse that is no part of the
     language, with a word for what it is
   - `{:invalid, position, message}`: a construct of the language in a wrong shape
@@ -314,8 +329,14 @@ defmodule Ampule.Syntax do
     do: {:variable, position(meta, at), name}
 
   # the constructs with a shape of their own
-  defp form({{:"$a", "if"}, meta, args}, at) when is_list(args),
-    do: if_form(args, position(meta, at))
+  defp form({{:"$a", word}, meta, args}, at) when word in ["if", "unless"] and is_list(args),
+    do: if_form(word, args, position(meta, at))
+
+  defp form({{:"$a", "cond"}, meta, args}, at) when is_list(args),
+    do: cond_form(args, position(meta, at))
+
+  defp form({{:"$a", "with"}, meta, args}, at) when is_list(args),
+    do: with_form(args, position(meta, at))
 
   defp form({{:"$a", "case"}, meta, args}, at) when is_list(args),
     do: case_form(args, position(meta, at))
@@ -345,8 +366,10 @@ defmodule Ampule.Syntax do
   end
 
   # x[key]
-  defp form({{:., meta, [Access, :get]}, _call_meta, args}, at) when is_list(args),
-    do: {:other, position(meta, at), :access}
+  defp form({{:., meta, [Access, :get]}, _call_meta, [value, key]}, at) do
+    at = position(meta, at)
+    {:access, at, form(value, at), form(key, at)}
+  end
 
   # :"a#{b}"
   defp form({{:., meta, [:erlang, :binary_to_atom]}, _call_meta, _args}, at),
@@ -382,6 +405,12 @@ defmodule Ampule.Syntax do
     {:binary, at, operator, form(left, at), form(right, at)}
   end
 
+  # first..last//step
+  defp form({:..//, meta, [first, last, step]}, at) do
+    at = position(meta, at)
+    {:range, at, form(first, at), form(last, at), form(step, at)}
+  end
+
   defp form({:__block__, meta, forms}, at) when is_list(forms) do
     at = position(meta, at)
     {:block, at, forms(forms, at)}
@@ -401,7 +430,7 @@ defmodule Ampule.Syntax do
     if Enum.all?(parts, &text_part?/1) and not Enum.all?(parts, &is_binary/1) do
       {:interpolation, at, Enum.map(parts, &text_part(&1, at))}
     else
-      {:other, at, :bits}
+      {:bits, at, Enum.map(parts, &segment(&1, at))}
     end
   end
 
@@ -415,7 +444,13 @@ defmodule Ampule.Syntax do
   defp form({:@, meta, _}, at),
     do: {:invalid, position(meta, at), "@ reads a value of the context, as in @name"}
 
+  defp form({:&, meta, [captured]}, at), do: capture(captured, position(meta, at))
   defp form({:&, meta, _}, at), do: {:other, position(meta, at), :capture}
+
+  defp form({:<-, meta, _}, at) do
+    {:invalid, position(meta, at),
+     "<- stands in a clause of with, as in: with {:ok, value} <- lookup() do"}
+  end
 
   defp form({:^, meta, [pinned]}, at) do
     at = position(meta, at)
@@ -487,6 +522,82 @@ defmodule Ampule.Syntax do
     end)
   end
 
+  # ------------------------------------------------------------ &
+  #
+  # &1 is a place for an argument. &name/2 is the function with that name, and
+  # so is &(name / 2), which the parser hands over in the same shape. Anything
+  # else is an expression with places for its arguments in it.
+
+  defp capture({:"$lit", _meta, [number]}, at) when is_integer(number),
+    do: {:placeholder, at, number}
+
+  defp capture(number, at) when is_integer(number), do: {:placeholder, at, number}
+
+  defp capture({:/, _meta, [{{:"$a", name}, _name_meta, context}, arity]} = captured, at)
+       when is_binary(name) and (is_nil(context) or context == []) do
+    case count(arity) do
+      {:ok, arity} -> {:capture, at, {:local, name, arity}}
+      :error -> {:capture, at, {:body, form(captured, at)}}
+    end
+  end
+
+  defp capture(
+         {:/, _meta, [{{:., _dot_meta, [target, {:"$a", name}]}, _call_meta, []}, arity]} =
+           captured,
+         at
+       )
+       when is_binary(name) do
+    case count(arity) do
+      {:ok, arity} -> {:capture, at, {:remote, target(target, at), name, arity}}
+      :error -> {:capture, at, {:body, form(captured, at)}}
+    end
+  end
+
+  defp capture(captured, at), do: {:capture, at, {:body, form(captured, at)}}
+
+  defp count({:"$lit", _meta, [number]}), do: count(number)
+  defp count(number) when is_integer(number) and number >= 0 and number <= 255, do: {:ok, number}
+  defp count(_other), do: :error
+
+  # ------------------------------------------------------------ <<...>>
+  #
+  # A segment is a value, or a value with what it is after "::". What it is can
+  # be several words with - between them, each a name, a name with one argument,
+  # or a number, which is a size.
+
+  defp segment({:"::", meta, [value, written]}, at) do
+    at = position(meta, at)
+
+    case modifiers(written, at) do
+      {:ok, modifiers} ->
+        {:segment, first_position([value], at), form(value, at), modifiers}
+
+      :error ->
+        {:invalid, at,
+         "what stands after :: is written as words with - between them, as in integer-size(16)"}
+    end
+  end
+
+  defp segment(value, at), do: {:segment, first_position([value], at), form(value, at), []}
+
+  defp modifiers({:-, _meta, [left, right]}, at) do
+    with {:ok, left} <- modifiers(left, at),
+         {:ok, right} <- modifiers(right, at),
+         do: {:ok, left ++ right}
+  end
+
+  defp modifiers({:"$lit", meta, [size]}, at) when is_integer(size),
+    do: {:ok, [{"size", {:literal, position(meta, at), size}}]}
+
+  defp modifiers({{:"$a", name}, _meta, arguments}, _at)
+       when is_binary(name) and (is_nil(arguments) or arguments == []),
+       do: {:ok, [{name, nil}]}
+
+  defp modifiers({{:"$a", name}, _meta, [argument]}, at) when is_binary(name),
+    do: {:ok, [{name, form(argument, at)}]}
+
+  defp modifiers(_other, _at), do: :error
+
   defp text_part?(part) when is_binary(part), do: true
 
   defp text_part?(
@@ -524,9 +635,14 @@ defmodule Ampule.Syntax do
   defp block_entry({word, body}) when word in @block_atoms, do: {Atom.to_string(word), body}
 
   defp block_entry({{:"$lit", _meta, [{:"$a", word}]}, body}) when word in @block_words,
-    do: {word, body}
+    do: {word, clauses(body)}
 
   defp block_entry(_other), do: nil
+
+  # Clauses that are written after "do:" or "else:" stand in brackets, and the
+  # parser hands them over as one value that is written out.
+  defp clauses({:"$lit", _meta, [[{:->, _, _} | _] = clauses]}), do: clauses
+  defp clauses(body), do: body
 
   # What stands between do and end: an expression, or clauses with ->.
   defp block_body([{:->, _, _} | _] = clauses, at),
@@ -541,7 +657,7 @@ defmodule Ampule.Syntax do
       case left do
         [{:when, _, parts}] when is_list(parts) and parts != [] ->
           {patterns, [guard]} = Enum.split(parts, -1)
-          {patterns, form(guard, at)}
+          {patterns, guard(guard, at)}
 
         patterns ->
           {patterns, nil}
@@ -557,25 +673,90 @@ defmodule Ampule.Syntax do
   defp first_position([{_name, meta, _args} | _], at), do: position(meta, at)
   defp first_position(_patterns, at), do: at
 
-  defp if_form(args, at) do
+  # The guard of a clause. "when a when b" holds when one of the two does.
+  defp guard({:when, meta, [one, other]}, at) do
+    at = position(meta, at)
+    {:when, at, guard(one, at), guard(other, at)}
+  end
+
+  defp guard(guard, at), do: form(guard, at)
+
+  defp if_form(word, args, at) do
+    kind = if word == "if", do: :if, else: :unless
+
     case split_blocks(args) do
       {[condition], blocks} when is_list(blocks) ->
         case blocks |> Enum.map(&elem(&1, 0)) |> Enum.sort() do
           ["do"] ->
-            {:if, at, form(condition, at), block_form(blocks, "do", at), nil}
+            {kind, at, form(condition, at), block_form(blocks, "do", at), nil}
 
           ["do", "else"] ->
-            {:if, at, form(condition, at), block_form(blocks, "do", at),
+            {kind, at, form(condition, at), block_form(blocks, "do", at),
              block_form(blocks, "else", at)}
 
           _other ->
-            {:invalid, at, "if takes a do block and at most one else block"}
+            {:invalid, at, "#{word} takes a do block and at most one else block"}
         end
 
       _other ->
-        {:invalid, at, "if needs a condition and a do block"}
+        {:invalid, at, "#{word} needs a condition and a do block"}
     end
   end
+
+  defp cond_form(args, at) do
+    case split_blocks(args) do
+      {[], [{"do", [{:->, _, _} | _] = clauses}]} ->
+        {:cond, at, Enum.map(clauses, &clause(&1, at))}
+
+      _other ->
+        {:invalid, at, "cond needs a do block with clauses written as condition -> result"}
+    end
+  end
+
+  # with pattern <- value, other <- value do ... else ... end
+  defp with_form(args, at) do
+    case split_blocks(args) do
+      {steps, blocks} when is_list(blocks) ->
+        case blocks |> Enum.map(&elem(&1, 0)) |> Enum.sort() do
+          ["do"] ->
+            {:with, at, Enum.map(steps, &step(&1, at)), block_form(blocks, "do", at), nil}
+
+          ["do", "else"] ->
+            with_else(steps, blocks, at)
+
+          _other ->
+            {:invalid, at, "with takes a do block and at most one else block"}
+        end
+
+      _other ->
+        {:invalid, at, "with needs a do block"}
+    end
+  end
+
+  defp with_else(steps, blocks, at) do
+    case List.keyfind(blocks, "else", 0) do
+      {"else", [{:->, _, _} | _] = clauses} ->
+        {:with, at, Enum.map(steps, &step(&1, at)), block_form(blocks, "do", at),
+         Enum.map(clauses, &clause(&1, at))}
+
+      _other ->
+        {:invalid, at, "the else of with has clauses written as pattern -> result"}
+    end
+  end
+
+  defp step({:<-, meta, [left, value]}, at) do
+    at = position(meta, at)
+
+    case left do
+      {:when, _, [pattern, guard]} ->
+        {:step, at, form(pattern, at), guard(guard, at), form(value, at)}
+
+      pattern ->
+        {:step, at, form(pattern, at), nil, form(value, at)}
+    end
+  end
+
+  defp step(other, at), do: form(other, at)
 
   defp block_form(blocks, word, at) do
     case List.keyfind(blocks, word, 0) do
@@ -618,7 +799,7 @@ defmodule Ampule.Syntax do
   defp def_head(kind, {:when, _, [head, guard]}, body, at) do
     case def_head(kind, head, body, at) do
       {:def, at, kind, name, parameters, nil, body} ->
-        {:def, at, kind, name, parameters, form(guard, at), body}
+        {:def, at, kind, name, parameters, guard(guard, at), body}
 
       invalid ->
         invalid

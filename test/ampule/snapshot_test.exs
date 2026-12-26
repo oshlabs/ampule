@@ -177,6 +177,37 @@ defmodule Ampule.SnapshotTest do
       {stored, _stops} = stored_at_every_step(Ampule.run(program, context: @context, steps: 1))
       assert summary(stored) == summary(straight)
     end
+
+    test "can be stored at every step of a script that goes through every branch" do
+      program = program(branching())
+      straight = program |> Ampule.run(context: @context) |> Ampule.drive(&Host.reply/1)
+      assert {:done, value, _run} = straight
+      assert value == branching_result()
+
+      {stored, stops} = stored_at_every_step(Ampule.run(program, context: @context, steps: 1))
+
+      assert summary(stored) == summary(straight)
+      assert stops > 200
+    end
+
+    test "can be stored in the middle of with, and goes on with the step it was at" do
+      source = ~S"""
+      with {:ok, a} <- {:ok, pick(1, 3)},
+           b when b > a <- pick(10, 20),
+           "re: " <> rest <- ask("x") do
+        {a, b, rest}
+      else
+        other -> {:no, other}
+      end
+      """
+
+      {:waiting, %{effect: :pick, args: [1, 3]}, run} = start(source)
+      {:waiting, %{effect: :pick, args: [10, 20]}, run} = Ampule.resume(stored!(run), 2)
+      {:waiting, %{effect: :ask}, run} = Ampule.resume(stored!(run), 15)
+
+      assert {:done, {2, 15, "x"}, _run} = Ampule.resume(stored!(run), "re: x")
+      assert {:done, {%Symbol{name: "no"}, "other"}, _run} = Ampule.resume(stored!(run), "other")
+    end
   end
 
   describe "a run that is paused" do
@@ -674,6 +705,56 @@ defmodule Ampule.SnapshotTest do
         assert {why, Ampule.load(forge(snapshot, change), program)} ==
                  {why, {:error, {:damaged, why}}}
       end
+    end
+
+    test "says what is wrong with a frame of with that does not fit" do
+      program = program(~S|with a <- 1, b <- ask("x"), c <- 2, do: {a, b, c}|)
+      {:waiting, _request, run} = Ampule.run(program, context: @context)
+      {:ok, snapshot} = Ampule.dump(run)
+
+      frame = fn change ->
+        fn state ->
+          wait = elem(state, 6)
+
+          frames =
+            Enum.map(elem(wait, 4), fn
+              {:with, _id, _step} = frame -> change.(frame)
+              other -> other
+            end)
+
+          put_elem(state, 6, put_elem(wait, 4, frames))
+        end
+      end
+
+      assert Enum.any?(elem(elem(state(snapshot), 6), 4), &match?({:with, _id, 2}, &1))
+
+      for {change, why} <- [
+            {frame.(fn {:with, id, _step} -> {:with, id, 0} end),
+             "a frame does not fit its node"},
+            {frame.(fn {:with, id, _step} -> {:with, id, 4} end),
+             "a frame does not fit its node"},
+            {frame.(fn {:with, id, _step} -> {:with, id, :two} end),
+             "a frame does not fit its node"},
+            {frame.(fn {:with, _id, step} -> {:with, 0, step} end),
+             "a frame does not fit its node"},
+            {frame.(fn {:with, _id, step} -> {:with, 99_999, step} end),
+             "it names a node that the program does not have"},
+            {frame.(fn {:with, id, step} -> {:with, id, step, 1} end),
+             "the continuation has something that is not a frame"}
+          ] do
+        assert {why, Ampule.load(forge(snapshot, change), program)} ==
+                 {why, {:error, {:damaged, why}}}
+      end
+
+      # Another step of the same with passes the check, and is a state that no
+      # run reaches: the body reads b, which no step has bound. The run ends.
+      assert {:ok, moved} =
+               Ampule.load(
+                 forge(snapshot, frame.(fn {:with, id, _} -> {:with, id, 3} end)),
+                 program
+               )
+
+      assert {:error, %Error{reason: :internal}, _run} = Ampule.resume(moved, "re: x")
     end
 
     test "a paused run that holds too much is refused without anything being built" do

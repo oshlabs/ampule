@@ -121,6 +121,8 @@ defmodule Ampule.Report do
   @max_variables 20
   @max_keys_for_a_hint 64
   @excerpt_characters 160
+  @raised_bytes 300
+  @max_arguments 8
 
   @doc ~S"""
   The report as text.
@@ -391,8 +393,67 @@ defmodule Ampule.Report do
   defp sentence(:no_match, [a], _limits), do: "the pattern on the left does not match #{show(a)}"
   defp sentence(:no_clause, [a], _limits), do: "no clause of this case matches #{show(a)}"
 
-  defp sentence(:no_function_clause, [], _limits),
-    do: "no clause of the function matches these arguments"
+  # The first value is the name of the function, or nil for a function value.
+  # The more arguments there are, the less of each is shown.
+  defp sentence(:no_function_clause, [name | arguments], _limits) when is_list(arguments) do
+    function = if is_binary(name), do: name, else: "the function"
+    width = arguments |> length() |> max(1) |> then(&div(180, &1)) |> max(20) |> min(60)
+    shown = arguments |> Enum.take(@max_arguments) |> Enum.map(&Render.text(&1, width))
+
+    case shown do
+      [] ->
+        "no clause of #{function} matches a call without arguments"
+
+      [one] ->
+        "no clause of #{function} matches the argument #{one}"
+
+      shown ->
+        more = if length(arguments) > @max_arguments, do: ", ...", else: ""
+        {last, first} = List.pop_at(shown, -1)
+
+        list =
+          if more == "",
+            do: Enum.join(first, ", ") <> " and " <> last,
+            else: Enum.join(shown, ", ")
+
+        "no clause of #{function} matches the arguments #{list}#{more}"
+    end
+  end
+
+  defp sentence(:no_cond_clause, [], _limits),
+    do: "none of the conditions of this cond is true"
+
+  defp sentence(:no_with_clause, [a], _limits),
+    do: "no clause of the else of this with matches #{show(a)}"
+
+  # raise "text": the text is the message, as one line of limited length. A
+  # script could otherwise write lines of its own into the log of the host.
+  defp sentence(:raised, [text], _limits) when is_binary(text) do
+    cut? = byte_size(text) > @raised_bytes
+    start = binary_part(text, 0, min(byte_size(text), @raised_bytes))
+    shown = start |> whole_characters(cut?) |> String.replace_invalid() |> one_line()
+
+    cond do
+      text == "" -> "the script raised an error without a text"
+      cut? -> shown <> "..."
+      true -> shown
+    end
+  end
+
+  defp sentence(:not_whole_bytes, [bits], _limits) when is_integer(bits),
+    do: "this would be #{bits} bits, and a text is made of whole bytes"
+
+  defp sentence(:range_without_step, [first, last], _limits)
+       when is_integer(first) and is_integer(last) do
+    "#{show(first)}..#{show(last)} would count down, and a range that counts down " <>
+      "is written with its step, as in #{show(first)}..#{show(last)}//-1"
+  end
+
+  # A function or an operator of the language that was given a value it cannot
+  # work on.
+  defp sentence(:bad_argument, [name, needs, value], _limits)
+       when is_atom(name) and is_binary(needs),
+       do: "#{name} needs #{needs}, but this is #{show(value)}"
 
   defp sentence(:not_a_function, [a], _limits),
     do: "#{show(a)} is not a function, so it cannot be called"
@@ -412,11 +473,17 @@ defmodule Ampule.Report do
   defp sentence(:comparison_too_large, [parts], _limits) when is_integer(parts),
     do: "this comparison goes through more than #{parts} parts"
 
+  defp sentence(:comparison_too_large, [parts, :choice], _limits) when is_integer(parts),
+    do: "the patterns and the guards that are tried here go through more than #{parts} parts"
+
+  defp sentence(:comparison_too_large, [parts, :keys], _limits) when is_integer(parts),
+    do: "the keys that are written here are too long to be looked up in one step"
+
   defp sentence(:improper_list, [tail], _limits),
     do: "the tail of a list must be a list, but this is #{show(tail)}"
 
   defp sentence(:not_lists, [a, b], _limits),
-    do: "++ joins two lists, but this is #{show(a)} and #{show(b)}"
+    do: "++ and -- work on two lists, but this is #{show(a)} and #{show(b)}"
 
   defp sentence(:list_too_large, [most], _limits) when is_integer(most),
     do: "the list on the left of ++ has more than #{most} elements"
@@ -429,6 +496,9 @@ defmodule Ampule.Report do
 
   defp sentence(:no_key, [key, map], _limits),
     do: "the map #{Render.text(map, 40)} has no key #{show(key)}"
+
+  defp sentence(:no_field, [%Range{}, key], _limits),
+    do: "a range has first, last and step, and no #{show(key)}"
 
   defp sentence(:no_field, [value, key], _limits),
     do: "#{show(value)} is not a map, so it has no key #{show(key)}"
@@ -492,6 +562,27 @@ defmodule Ampule.Report do
     do: "the interpreter failed. That is a mistake in Ampule, not in the script"
 
   defp show(value), do: Render.text(value, 60)
+
+  # A text that was cut after a number of bytes, without the bytes of a
+  # character that the cut went through.
+  defp whole_characters(text, false), do: text
+
+  defp whole_characters(text, true) do
+    Enum.find_value(0..3, text, fn drop ->
+      part = binary_part(text, 0, max(byte_size(text) - drop, 0))
+      if String.valid?(part), do: part
+    end)
+  end
+
+  # Every character that would start a new line or steer a terminal becomes a
+  # space.
+  defp one_line(text) do
+    for <<char::utf8 <- text>>, into: "" do
+      if char < 0x20 or (char >= 0x7F and char <= 0x9F) or char in [0x2028, 0x2029],
+        do: " ",
+        else: <<char::utf8>>
+    end
+  end
 
   @doc false
   # What may help, to be said after the sentence. For a key that a map does not

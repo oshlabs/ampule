@@ -48,6 +48,7 @@ defmodule Ampule.Door do
           | :map_key
           | :same_name_twice
           | :invalid_symbol
+          | :invalid_range
           | :struct
           | :process_identifier
           | :reference
@@ -83,6 +84,10 @@ defmodule Ampule.Door do
   def words(:same_name_twice), do: "it holds a map in which one name is two keys"
   def words(:invalid_symbol), do: "it holds an Ampule.Symbol that is not a name"
   def words(:struct), do: "it holds a struct"
+
+  def words(:invalid_range),
+    do: "it holds a range that is not whole numbers within the limit with a step that is not 0"
+
   def words(:process_identifier), do: "it holds a process identifier"
   def words(:reference), do: "it holds a reference"
   def words(:port), do: "it holds a port"
@@ -143,6 +148,17 @@ defmodule Ampule.Door do
   end
 
   defp enter(%{__struct__: Symbol}, _left, _lim), do: refuse(:invalid_symbol)
+
+  # A range is the one struct of Elixir that a script has.
+  defp enter(%Range{first: first, last: last, step: step} = range, left, {_names, limit, _bytes}) do
+    whole? = fn number -> is_integer(number) and number < limit and number > -limit end
+
+    if map_size(range) == 4 and whole?.(first) and whole?.(last) and whole?.(step) and step != 0,
+      do: {range, left - 4},
+      else: refuse(:invalid_range)
+  end
+
+  defp enter(%{__struct__: Range}, _left, _lim), do: refuse(:invalid_range)
 
   defp enter(term, _left, _lim) when is_map(term) and is_map_key(term, :__struct__),
     do: refuse(:struct)

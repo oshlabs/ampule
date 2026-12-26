@@ -29,7 +29,7 @@ defmodule Ampule.DialectTest do
       dialect = Toolbox.__dialect__()
 
       assert %Dialect{module: Toolbox, atoms: :any, limits: %Limits{}} = dialect
-      assert dialect.features == [:if, :case, :with, :pipe, :fn, :def, :import, :raise]
+      assert dialect.features == [:if, :case, :with, :pipe, :fn, :def, :import, :raise, :bits]
       assert Dialect.fetch!(Toolbox) == dialect
       assert Dialect.fetch!(dialect) == dialect
 
@@ -271,6 +271,47 @@ defmodule Ampule.DialectTest do
     end
   end
 
+  describe "a feature that is switched off" do
+    test "takes its constructs away, and each says so with its own word" do
+      all = %Dialect{features: Dialect.features()}
+
+      for {feature, word, source} <- [
+            {:if, "if", "if true, do: 1"},
+            {:if, "unless", "unless true, do: 1"},
+            {:if, "cond", "cond do\n  true -> 1\nend"},
+            {:case, "case", "case 1 do\n  _ -> 1\nend"},
+            {:with, "with", "with 1 <- 1, do: 2"},
+            {:pipe, "|>", "1 |> abs()"},
+            {:fn, "fn", "fn -> 1 end"},
+            {:fn, "&", "&(&1 + 1)"},
+            {:fn, "&", "&abs/1"},
+            {:def, "def", "def f(), do: 1"},
+            {:def, "def", "defp f(), do: 1"},
+            {:raise, "raise", ~S|raise "x"|},
+            {:bits, "<<>>", "<<1>>"},
+            {:bits, "<<>>", "<<a>> = 1"}
+          ] do
+        without = %Dialect{features: Dialect.features() -- [feature]}
+
+        assert {:ok, _program} = Ampule.compile(source, all)
+
+        assert diagnostic!(source, dialect: without).message ==
+                 "#{word} is switched off in this dialect"
+      end
+    end
+
+    test "leaves what is always there" do
+      bare = [dialect: %Dialect{features: []}]
+
+      assert value!("abs(-1)", bare) == 1
+      assert value!("1 in [1] and 1 === 1", bare) == true
+      assert value!("[a: 1][:a]", bare) == 1
+      assert value!("1..2", bare) == 1..2
+      assert value!("[1, 2] -- [1]", bare) == [2]
+      assert value!("{a, _} = {1, 2}\na", bare) == 1
+    end
+  end
+
   describe "defcommand" do
     for {declaration, message} <- [
           {~S|defcommand now() do "x" end|,
@@ -301,6 +342,14 @@ defmodule Ampule.DialectTest do
            "a command cannot have the name spawn, which is a word of the language"},
           {~S|defcommand div(a :: 0..9, b :: 1..9) :: integer do a end|,
            "a command cannot have the name div, which is a word of the language"},
+          {~S|defcommand length(a :: any) :: integer do a end|,
+           "a command cannot have the name length, which is a word of the language"},
+          {~S|defcommand is_list(a :: any, b :: any) :: any do {a, b} end|,
+           "a command cannot have the name is_list, which is a word of the language"},
+          {~S|defcommand raise(a :: text) :: text do a end|,
+           "a command cannot have the name raise, which is a word of the language"},
+          {~S|defcommand unless(a :: text) :: text do a end|,
+           "a command cannot have the name unless, which is a word of the language"},
           {~S|defcommand f() :: text, price: 5 do "x" end|,
            "f/0: the one option of a command is cost: with a whole number of steps, as in cost: 50"},
           {~S|defcommand f() :: text, cost: -1 do "x" end|,
@@ -568,11 +617,13 @@ vocabulary [:a, "b"]|)
 
                ## Language
 
-               Values, variables, patterns, the operators, the commands, the effects and the context are always there.
+               Values, variables, patterns, guards, ranges, the operators, the commands, the effects and the context are always there.
 
-               Switched on: `if`, `case`.
+               Functions of the language: `abs`, `byte_size`, `div`, `elem`, `hd`, `is_atom`, `is_binary`, `is_boolean`, `is_float`, `is_function`, `is_integer`, `is_list`, `is_map`, `is_map_key`, `is_nil`, `is_number`, `is_tuple`, `length`, `map_size`, `rem`, `tl`, `tuple_size`.
 
-               Switched off: `with`, `|>`, `fn`, `def` and `defp`, script modules, `raise`, `~r` and `=~`, `<<value::size(n)>>`.
+               Switched on: `if`, `unless`, `cond`, `case`.
+
+               Switched off: `with`, `|>`, `fn`, `&`, `def` and `defp`, script modules, `raise`, `~r` and `=~`, `<<>>`.
 
                The host application knows the atoms `:deep`, `:weekend`. A script can make up others of its own.
 
@@ -598,7 +649,7 @@ vocabulary [:a, "b"]|)
       refute reference =~ "## Context"
       refute reference =~ "## Commands"
       refute reference =~ "Switched off: `with`"
-      assert reference =~ "Switched off: `~r` and `=~`, `<<value::size(n)>>`."
+      assert reference =~ "Switched off: `~r` and `=~`, `<<>>`."
       assert reference =~ "A script can make up atoms of its own."
     end
 

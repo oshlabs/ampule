@@ -91,6 +91,8 @@ defmodule Ampule.Compiler do
             spaces: %{},
             table: %{},
             function_count: 0,
+            # the functions that &name/2 has made, by name and number of arguments
+            captures: %{},
             features: [],
             limits: nil,
             # of the dialect: its commands and its effects by name and number of
@@ -121,10 +123,40 @@ defmodule Ampule.Compiler do
   @arithmetic [:+, :-, :*, :/]
   @comparison [:==, :!=, :<, :<=, :>, :>=]
 
-  # Written as calls and compiled as operators.
-  @operator_calls %{{"div", 2} => :div, {"rem", 2} => :rem}
+  @exact [:===, :!==]
 
-  @reserved ~w(if unless case cond with fn def defp import on raise div rem and or not in when do end else true false nil)
+  # Written as calls and compiled as operators. These are the functions that a
+  # guard can call.
+  @operator_calls %{
+    {"div", 2} => :div,
+    {"rem", 2} => :rem,
+    {"abs", 1} => :abs,
+    {"length", 1} => :length,
+    {"hd", 1} => :hd,
+    {"tl", 1} => :tl,
+    {"elem", 2} => :elem,
+    {"tuple_size", 1} => :tuple_size,
+    {"map_size", 1} => :map_size,
+    {"byte_size", 1} => :byte_size,
+    {"is_map_key", 2} => :is_map_key,
+    {"is_integer", 1} => :is_integer,
+    {"is_float", 1} => :is_float,
+    {"is_number", 1} => :is_number,
+    {"is_binary", 1} => :is_binary,
+    {"is_atom", 1} => :is_atom,
+    {"is_boolean", 1} => :is_boolean,
+    {"is_nil", 1} => :is_nil,
+    {"is_list", 1} => :is_list,
+    {"is_tuple", 1} => :is_tuple,
+    {"is_map", 1} => :is_map,
+    {"is_function", 1} => :is_function,
+    {"is_function", 2} => :is_function
+  }
+
+  @operator_names @operator_calls |> Map.keys() |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+
+  @reserved ~w(if unless case cond with fn def defp import on raise and or not in when do end else true false nil) ++
+              @operator_names
 
   @left_out %{
     "spawn" => "spawn is not part of the language: a script has one flow and no processes",
@@ -182,9 +214,16 @@ defmodule Ampule.Compiler do
   a command cannot take.
   """
   @spec word?(String.t(), non_neg_integer) :: boolean
-  def word?(name, arity) when is_binary(name) and is_integer(arity) do
-    name in @reserved or is_map_key(@left_out, name) or is_map_key(@operator_calls, {name, arity})
+  def word?(name, arity) when is_binary(name) and is_integer(arity) and arity >= 0 do
+    name in @reserved or is_map_key(@left_out, name)
   end
+
+  @doc ~S"""
+  The functions of the language that are written as calls, as `{name, arity}`,
+  in the order of their names.
+  """
+  @spec functions() :: [{String.t(), non_neg_integer}]
+  def functions, do: @operator_calls |> Map.keys() |> Enum.sort()
 
   @doc ~S"""
   Makes the code ready to run in one dialect.
@@ -236,13 +275,37 @@ defmodule Ampule.Compiler do
   defp link_node({:case, subject, clauses}, names),
     do: {:case, subject, Enum.map(clauses, &link_clause(&1, names))}
 
+  defp link_node({:with, steps, body, clauses}, names) do
+    steps = steps |> Tuple.to_list() |> Enum.map(&link_clause(&1, names)) |> List.to_tuple()
+    {:with, steps, body, clauses && Enum.map(clauses, &link_clause(&1, names))}
+  end
+
   defp link_node(node, _names), do: node
 
   defp link_clause({patterns, guard, body}, names) when is_list(patterns),
-    do: {Enum.map(patterns, &link_pattern(&1, names)), guard, body}
+    do: {Enum.map(patterns, &link_pattern(&1, names)), link_guard(guard, names), body}
 
   defp link_clause({pattern, guard, body}, names),
-    do: {link_pattern(pattern, names), guard, body}
+    do: {link_pattern(pattern, names), link_guard(guard, names), body}
+
+  defp link_guard({:atom, name}, names), do: {:lit, atom(name, names)}
+
+  defp link_guard({kind, parts}, names) when kind in [:tuple, :list, :range],
+    do: {kind, Enum.map(parts, &link_guard(&1, names))}
+
+  defp link_guard({:op1, operator, operand}, names),
+    do: {:op1, operator, link_guard(operand, names)}
+
+  defp link_guard({:field, operand, name}, names),
+    do: {:field, link_guard(operand, names), atom(name, names)}
+
+  defp link_guard({:op2, operator, left, right}, names),
+    do: {:op2, operator, link_guard(left, names), link_guard(right, names)}
+
+  defp link_guard({kind, left, right}, names) when kind in [:and, :or, :when],
+    do: {kind, link_guard(left, names), link_guard(right, names)}
+
+  defp link_guard(guard, _names), do: guard
 
   defp link_pattern({:patom, name}, names) do
     case atom(name, names) do
@@ -311,6 +374,11 @@ defmodule Ampule.Compiler do
   defp unlink_node({:case, subject, clauses}),
     do: {:case, subject, Enum.map(clauses, &unlink_clause/1)}
 
+  defp unlink_node({:with, steps, body, clauses}) do
+    steps = steps |> Tuple.to_list() |> Enum.map(&unlink_clause/1) |> List.to_tuple()
+    {:with, steps, body, clauses && Enum.map(clauses, &unlink_clause/1)}
+  end
+
   defp unlink_node({:command, {_module, function, _params, _result, _cost, _label}, arguments}),
     do: {:command, Atom.to_string(function), arguments}
 
@@ -320,9 +388,27 @@ defmodule Ampule.Compiler do
   defp unlink_node(node), do: node
 
   defp unlink_clause({patterns, guard, body}) when is_list(patterns),
-    do: {Enum.map(patterns, &unlink_pattern/1), guard, body}
+    do: {Enum.map(patterns, &unlink_pattern/1), unlink_guard(guard), body}
 
-  defp unlink_clause({pattern, guard, body}), do: {unlink_pattern(pattern), guard, body}
+  defp unlink_clause({pattern, guard, body}),
+    do: {unlink_pattern(pattern), unlink_guard(guard), body}
+
+  defp unlink_guard({:lit, atom}) when is_named(atom), do: {:atom, Atom.to_string(atom)}
+  defp unlink_guard({:lit, %Symbol{name: name}}), do: {:atom, name}
+
+  defp unlink_guard({kind, parts}) when kind in [:tuple, :list, :range],
+    do: {kind, Enum.map(parts, &unlink_guard/1)}
+
+  defp unlink_guard({:op1, operator, operand}), do: {:op1, operator, unlink_guard(operand)}
+  defp unlink_guard({:field, operand, key}), do: {:field, unlink_guard(operand), name(key)}
+
+  defp unlink_guard({:op2, operator, left, right}),
+    do: {:op2, operator, unlink_guard(left), unlink_guard(right)}
+
+  defp unlink_guard({kind, left, right}) when kind in [:and, :or, :when],
+    do: {kind, unlink_guard(left), unlink_guard(right)}
+
+  defp unlink_guard(guard), do: guard
 
   defp unlink_pattern({:plit, atom}) when is_named(atom), do: {:patom, Atom.to_string(atom)}
   defp unlink_pattern({:psym, name}), do: {:patom, name}
@@ -367,23 +453,19 @@ defmodule Ampule.Compiler do
 
   defp script(forms, st) do
     {definitions, main} = Enum.split_with(forms, &match?({:def, _, _, _, _, _, _}, &1))
+    functions = grouped(definitions)
 
     # Functions can be seen in the whole script, whatever the order. So all of
     # them get their number before anything is compiled. The main flow is number 0.
-    st = Enum.reduce(definitions, %{st | function_count: 1}, &declare/2)
-
-    st = function(st, 0, "the main flow", fn st -> block(main, {1, 1}, false, st) end)
+    st = Enum.reduce(functions, %{st | function_count: 1}, &declare/2)
 
     st =
-      Enum.reduce(definitions, st, fn {:def, _at, _kind, name, parameters, guard, body}, st ->
-        index = Map.fetch!(st.table, {name, length(parameters)})
-        label = "#{cut(name)}/#{length(parameters)}"
-
-        function(st, index, label, fn st ->
-          clause(parameters, guard, body, st)
-        end)
+      function(st, 0, "the main flow", fn st ->
+        {id, st} = scoped(st, &block(main, {1, 1}, false, &1))
+        {{0, [{[], nil, id}]}, st}
       end)
 
+    st = Enum.reduce(functions, st, &definition/2)
     count = st.function_count
     functions = for index <- 0..(count - 1), do: Map.fetch!(st.functions, index)
 
@@ -399,9 +481,51 @@ defmodule Ampule.Compiler do
     }
   end
 
-  defp declare({:def, at, _kind, name, parameters, _guard, _body}, st) do
-    key = {name, length(parameters)}
+  # Compiles a function of the script, with all of its clauses.
+  defp definition({{name, arity} = key, _kind, _at, clauses}, st) do
+    function(st, Map.fetch!(st.table, key), "#{cut(name)}/#{arity}", fn st ->
+      {clauses, st} = Enum.map_reduce(clauses, st, &definition_clause/2)
+      {{arity, clauses}, st}
+    end)
+  end
 
+  defp definition_clause({:def, _, _, _, parameters, guard, body}, st),
+    do: scoped(st, &clause(parameters, guard, body, &1))
+
+  # The functions of a script, in the order they are written, each with its
+  # clauses. A function with several clauses is written as one def after the
+  # other, all of them def or all of them defp.
+  defp grouped(definitions) do
+    {groups, _seen} =
+      Enum.reduce(definitions, {[], %{}}, fn definition, {groups, seen} ->
+        {:def, at, kind, name, parameters, _guard, _body} = definition
+        key = {name, length(parameters)}
+
+        case groups do
+          [{^key, ^kind, first, clauses} | rest] ->
+            {[{key, kind, first, [definition | clauses]} | rest], seen}
+
+          [{^key, _other, _first, _clauses} | _rest] ->
+            fail(at, "#{cut(name)}/#{length(parameters)} is defined with def and with defp")
+
+          _other when is_map_key(seen, key) ->
+            fail(
+              at,
+              "the clauses of #{cut(name)}/#{length(parameters)} do not stand together",
+              "a function with several clauses is written as one #{kind} after the other"
+            )
+
+          _other ->
+            {[{key, kind, at, [definition]} | groups], Map.put(seen, key, true)}
+        end
+      end)
+
+    groups
+    |> Enum.reverse()
+    |> Enum.map(fn {key, kind, at, clauses} -> {key, kind, at, Enum.reverse(clauses)} end)
+  end
+
+  defp declare({{name, arity} = key, _kind, at, _clauses}, st) do
     cond do
       :def not in st.features ->
         fail(at, "def is switched off in this dialect")
@@ -409,20 +533,17 @@ defmodule Ampule.Compiler do
       name in @reserved or is_map_key(@left_out, name) ->
         fail(at, "a function cannot have the name #{cut(name)}, which is a word of the language")
 
-      is_map_key(st.table, key) ->
-        fail(at, "#{cut(name)}/#{length(parameters)} is defined more than once")
-
       is_map_key(st.commands, key) ->
         fail(
           at,
-          "#{cut(name)}/#{length(parameters)} is a command of this dialect, " <>
+          "#{cut(name)}/#{arity} is a command of this dialect, " <>
             "and a function of a script cannot have its name"
         )
 
       is_map_key(st.effects, key) ->
         fail(
           at,
-          "#{cut(name)}/#{length(parameters)} is an effect of this dialect, " <>
+          "#{cut(name)}/#{arity} is an effect of this dialect, " <>
             "and a function of a script cannot have its name"
         )
 
@@ -435,35 +556,155 @@ defmodule Ampule.Compiler do
     end
   end
 
-  # Compiles one function with slots of its own: the main flow, or a def.
-  defp function(st, index, label, body) do
-    st = %{st | owner: index, space: index, next_slot: 0, pending: []}
-    st = open_scope(%{st | scopes: [], visible: %{}})
-
+  # Compiles one function with slots of its own: the main flow, or a def. What
+  # compiles its clauses gives the number of its parameters and the clauses.
+  defp function(st, index, label, clauses) do
     st = %{
       st
-      | labels: Map.put(st.labels, index, label),
+      | owner: index,
+        space: index,
+        next_slot: 0,
+        pending: [],
+        scopes: [],
+        visible: %{},
+        labels: Map.put(st.labels, index, label),
         spaces: Map.put(st.spaces, index, index)
     }
 
-    case body.(st) do
-      {:clause, clause, st} ->
-        st = close_scope(st)
-        %{st | functions: Map.put(st.functions, index, {length(elem(clause, 0)), [clause]})}
+    {function, st} = clauses.(st)
+    %{st | functions: Map.put(st.functions, index, function)}
+  end
 
-      {id, st} ->
-        st = close_scope(st)
-        %{st | functions: Map.put(st.functions, index, {0, [{[], nil, id}]})}
+  # The parameters, the guard and the body of a function, in the scope that is
+  # open.
+  defp clause(parameters, guard, body, st) do
+    {patterns, st} = patterns(parameters, st)
+    {guard, st} = guard(guard, commit(st))
+    {id, st} = expression(body, true, st)
+    {{patterns, guard, id}, st}
+  end
+
+  # The clauses of case, and of the else of with: one pattern each.
+  defp branches(clauses, tail?, word, st) do
+    Enum.map_reduce(clauses, st, fn
+      {:clause, _at, [one], guard, body}, st ->
+        scoped(st, fn st ->
+          {pattern, st} = pattern(one, false, st)
+          {guard, st} = guard(guard, commit(st))
+          {body, st} = expression(body, tail?, st)
+          {{pattern, guard, body}, st}
+        end)
+
+      {:clause, clause_at, _patterns, _guard, _body}, _st ->
+        fail(clause_at, "a clause of #{word} has one pattern on the left of ->")
+    end)
+  end
+
+  # ------------------------------------------------------------ guards
+  #
+  # A guard is a test on the values that the patterns of its clause have bound.
+  # It is kept as a tree inside the clause, and is not made of nodes: the
+  # machine works it out in one go while it looks for the clause, so it holds
+  # only what ends by itself.
+
+  defp guard(nil, st), do: {nil, st}
+
+  defp guard({:when, _at, one, other}, st) do
+    {one, st} = guard(one, st)
+    {other, st} = guard(other, st)
+    {{:when, one, other}, st}
+  end
+
+  defp guard(form, st), do: test(form, st)
+
+  defp test({:literal, at, value}, st), do: {{:lit, literal(value, at, st)}, st}
+
+  defp test({:atom, _at, name}, st) when name in ["nil", "true", "false"],
+    do: {{:lit, String.to_existing_atom(name)}, st}
+
+  defp test({:atom, at, name}, st), do: {{:atom, declared(name, at, st)}, st}
+
+  defp test({:variable, at, "_"}, _st),
+    do: fail(at, "_ stands for anything in a pattern, and has no value to read")
+
+  defp test({:variable, at, name}, st) do
+    case lookup(name, st) do
+      nil -> fail(at, "undefined variable #{cut(name)}", variable_hint(name, st))
+      slot -> {{:var, slot}, %{st | reads: Map.put(st.reads, slot, true)}}
     end
   end
 
-  # The parameters and the body of a function, in the scope that is open.
-  defp clause(parameters, guard, body, st) do
-    if guard, do: not_part(elem(guard, 1))
-    {patterns, st} = patterns(parameters, st)
-    st = commit(st)
-    {id, st} = expression(body, true, st)
-    {:clause, {patterns, nil, id}, st}
+  defp test({:context, at, name}, st), do: {{:context, context(name, at, st)}, st}
+
+  defp test({kind, _at, elements}, st) when kind == :tuple, do: tests(:tuple, elements, st)
+  defp test({:list, _at, elements, nil}, st), do: tests(:list, elements, st)
+  defp test({:binary, _at, :.., first, last}, st), do: tests(:range, [first, last], st)
+  defp test({:range, _at, first, last, step}, st), do: tests(:range, [first, last, step], st)
+
+  defp test({:unary, at, operator, {:literal, _, number}}, st)
+       when operator in [:-, :+] and is_number(number),
+       do: {{:lit, literal(if(operator == :-, do: -number, else: number), at, st)}, st}
+
+  defp test({:unary, _at, operator, operand}, st) when operator in [:-, :+, :not] do
+    {operand, st} = test(operand, st)
+    {{:op1, operator, operand}, st}
+  end
+
+  defp test({:binary, _at, operator, left, right}, st)
+       when operator in @arithmetic or operator in @comparison or operator in @exact or
+              operator == :in do
+    {left, st} = test(left, st)
+    {right, st} = test(right, st)
+    {{:op2, operator, left, right}, st}
+  end
+
+  defp test({:binary, _at, operator, left, right}, st) when operator in [:and, :or] do
+    {left, st} = test(left, st)
+    {right, st} = test(right, st)
+    {{operator, left, right}, st}
+  end
+
+  defp test({:call, _at, name, arguments, nil}, st)
+       when is_map_key(@operator_calls, {name, length(arguments)}) do
+    operator = Map.fetch!(@operator_calls, {name, length(arguments)})
+
+    case Enum.map_reduce(arguments, st, &test/2) do
+      {[one], st} -> {{:op1, operator, one}, st}
+      {[left, right], st} -> {{:op2, operator, left, right}, st}
+    end
+  end
+
+  # map.name
+  defp test({:remote, at, target, name, [], false}, st)
+       when elem(target, 0) not in [:module, :atom] do
+    {operand, st} = test(target, st)
+    {{:field, operand, declared(name, at, st)}, st}
+  end
+
+  defp test({:call, at, name, arguments, _blocks}, _st) do
+    fail(
+      at,
+      "#{cut(name)}/#{length(arguments)} cannot be called in a guard",
+      "a guard can call " <> Enum.join(@operator_names |> Enum.sort(), ", ")
+    )
+  end
+
+  defp test({:binary, at, operator, _left, _right}, _st) when operator in [:&&, :||] do
+    word = if operator == :&&, do: "and", else: "or"
+    fail(at, "#{operator} cannot stand in a guard, where it is written as #{word}")
+  end
+
+  defp test({:unary, at, :!, _operand}, _st),
+    do: fail(at, "! cannot stand in a guard, where it is written as not")
+
+  defp test({:invalid, at, message}, _st), do: fail(at, message)
+
+  defp test(form, _st) when is_tuple(form) and tuple_size(form) >= 2,
+    do: fail(elem(form, 1), "this cannot stand in a guard")
+
+  defp tests(kind, forms, st) do
+    {parts, st} = Enum.map_reduce(forms, st, &test/2)
+    {{kind, parts}, st}
   end
 
   # ------------------------------------------------------------ scopes
@@ -483,7 +724,12 @@ defmodule Ampule.Compiler do
 
   defp close_scope(%{scopes: [{_own, entries, visible} | rest]} = st) do
     last = st.next - 1
-    seen = for {name, slot, from} <- entries, do: {slot, name, from, last}
+    # The parameters of &name/2 have no name in the script, and are not shown.
+    seen =
+      for {name, slot, from} <- entries, not String.starts_with?(name, "&/") do
+        {slot, name, from, last}
+      end
+
     slots = Map.update(st.slots, st.space, seen, &(seen ++ &1))
     %{st | scopes: rest, visible: visible, slots: slots}
   end
@@ -570,24 +816,8 @@ defmodule Ampule.Compiler do
   defp expr({:atom, at, name}, _tail?, _statement?, st),
     do: emit({:atom, declared(name, at, st)}, at, st)
 
-  defp expr({:context, at, name}, _tail?, _statement?, st) do
-    cond do
-      is_map_key(st.context, name) ->
-        emit({:context, name}, at, st)
-
-      st.context == %{} ->
-        fail(at, "this dialect has no context, so there is nothing to read with @#{cut(name)}")
-
-      true ->
-        hint = Suggest.closest(name, st.context |> Map.keys() |> Enum.sort())
-
-        fail(
-          at,
-          "the context of this dialect has no @#{cut(name)}",
-          hint && "did you mean @#{hint}?"
-        )
-    end
-  end
+  defp expr({:context, at, name}, _tail?, _statement?, st),
+    do: emit({:context, context(name, at, st)}, at, st)
 
   defp expr({:tuple, at, elements}, _tail?, _statement?, st) do
     {ids, st} = Enum.map_reduce(elements, st, &expression(&1, false, &2))
@@ -660,10 +890,29 @@ defmodule Ampule.Compiler do
   end
 
   defp expr({:binary, at, operator, left, right}, _tail?, _statement?, st)
-       when operator in @arithmetic or operator in @comparison or operator in [:<>, :++] do
+       when operator in @arithmetic or operator in @comparison or operator in @exact or
+              operator in [:<>, :++, :--, :in] do
     {left, st} = expression(left, false, st)
     {right, st} = expression(right, false, st)
     emit({:op2, operator, left, right}, at, st)
+  end
+
+  # first..last and first..last//step
+  defp expr({:binary, at, :.., first, last}, _tail?, _statement?, st) do
+    {ids, st} = Enum.map_reduce([first, last], st, &expression(&1, false, &2))
+    emit({:range, ids}, at, st)
+  end
+
+  defp expr({:range, at, first, last, step}, _tail?, _statement?, st) do
+    {ids, st} = Enum.map_reduce([first, last, step], st, &expression(&1, false, &2))
+    emit({:range, ids}, at, st)
+  end
+
+  # value[key]
+  defp expr({:access, at, value, key}, _tail?, _statement?, st) do
+    {value, st} = expression(value, false, st)
+    {key, st} = expression(key, false, st)
+    emit({:op2, :access, value, key}, at, st)
   end
 
   # The right side is worked on only for some values of the left side, so what
@@ -710,73 +959,108 @@ defmodule Ampule.Compiler do
     emit({:if, condition, then, otherwise}, at, st)
   end
 
+  # unless is if with its two sides the other way round.
+  defp expr({:unless, at, condition, then, otherwise}, tail?, _statement?, st) do
+    feature(:if, "unless", at, st)
+    {condition, st} = expression(condition, false, st)
+    st = commit(st)
+
+    {otherwise, st} =
+      if otherwise,
+        do: scoped(st, &expression(otherwise, tail?, &1)),
+        else: emit({:lit, nil}, at, st)
+
+    {then, st} = scoped(st, &expression(then, tail?, &1))
+    emit({:if, condition, otherwise, then}, at, st)
+  end
+
+  # cond is one if inside the other, and the innermost else ends the run.
+  defp expr({:cond, at, clauses}, tail?, _statement?, st) do
+    feature(:if, "cond", at, st)
+    pending = st.pending
+    {id, st} = conditions(clauses, at, tail?, st)
+    {id, %{st | pending: pending}}
+  end
+
   defp expr({:case, at, subject, clauses}, tail?, _statement?, st) do
     feature(:case, "case", at, st)
     {subject, st} = expression(subject, false, st)
-    st = commit(st)
+    {clauses, st} = branches(clauses, tail?, "case", commit(st))
+    emit({:case, subject, clauses}, at, st)
+  end
 
-    {clauses, st} =
-      Enum.map_reduce(clauses, st, fn
-        {:clause, _at, [one], nil, body}, st ->
-          scoped(st, fn st ->
-            {pattern, st} = pattern(one, false, st)
-            {body, st} = expression(body, tail?, commit(st))
-            {{pattern, nil, body}, st}
-          end)
+  defp expr({:with, at, steps, body, clauses}, tail?, _statement?, st) do
+    feature(:with, "with", at, st)
+    pending = st.pending
 
-        {:clause, clause_at, [_one], _guard, _body}, _st ->
-          not_part(clause_at)
-
-        {:clause, clause_at, _patterns, _guard, _body}, _st ->
-          fail(clause_at, "a clause of case has one pattern on the left of ->")
+    {{steps, body}, st} =
+      scoped(st, fn st ->
+        {steps, st} = Enum.map_reduce(steps, st, &step/2)
+        {body, st} = expression(body, tail?, st)
+        {{steps, body}, st}
       end)
 
-    emit({:case, subject, clauses}, at, st)
+    {clauses, st} =
+      if clauses, do: branches(clauses, tail?, "the else of with", st), else: {nil, st}
+
+    st = %{st | pending: pending}
+
+    # Without a step there is nothing that can fail to match.
+    if steps == [],
+      do: {body, st},
+      else: emit({:with, List.to_tuple(steps), body, clauses}, at, st)
   end
 
   defp expr({:fn, at, clauses}, _tail?, _statement?, st) do
     feature(:fn, "fn", at, st)
-
-    case clauses do
-      [{:clause, _at, parameters, nil, body}] ->
-        index = st.function_count
-        label = "a function in #{Map.fetch!(st.labels, st.space)}"
-
-        st = %{
-          st
-          | function_count: index + 1,
-            labels: Map.put(st.labels, index, label),
-            spaces: Map.put(st.spaces, index, st.space)
-        }
-
-        owner = st.owner
-        pending = st.pending
-        reads = st.reads
-        # Every slot from this one on is bound inside the function value.
-        first_inside = st.next_slot
-
-        {{:clause, clause, _st}, st} =
-          scoped(%{st | owner: index, reads: %{}}, fn st ->
-            {:clause, clause, st} = clause(parameters, nil, body, st)
-            {{:clause, clause, st}, st}
-          end)
-
-        # What the body reads from outside, the function value keeps. A function
-        # value around this one has to keep the same, to hand it on.
-        kept = st.reads |> Map.keys() |> Enum.filter(&(&1 < first_inside)) |> Enum.sort()
-        reads = Enum.reduce(kept, reads, &Map.put(&2, &1, true))
-
-        st = %{st | owner: owner, pending: pending, reads: reads}
-        st = %{st | functions: Map.put(st.functions, index, {length(parameters), [clause]})}
-        emit({:fn, index, length(parameters), kept}, at, st)
-
-      _other ->
-        not_part(at)
-    end
+    function_value(clauses, "a function in #{Map.fetch!(st.labels, st.space)}", at, st)
   end
 
   defp expr({:def, at, kind, _name, _parameters, _guard, _body}, _tail?, _statement?, _st),
     do: fail(at, "#{kind} can only stand at the top level of a script")
+
+  # &name/2 is a function value that calls the function with that name. It keeps
+  # no variable, so every &name/2 of a script is a value of the one function
+  # that the first of them makes: a script cannot make the program grow by the
+  # number of the arguments with every & that it writes.
+  defp expr({:capture, at, {:local, name, arity}}, _tail?, _statement?, st) do
+    feature(:fn, "&", at, st)
+
+    case st.captures do
+      %{{^name, ^arity} => index} ->
+        emit({:fn, index, arity, []}, at, st)
+
+      _none ->
+        index = st.function_count
+        parameters = for number <- 1..arity//1, do: {:variable, at, "&/#{number}"}
+        clause = {:clause, at, parameters, nil, {:call, at, name, parameters, nil}}
+        {id, st} = function_value([clause], "&#{cut(name)}/#{arity}", at, st)
+        {id, %{st | captures: Map.put(st.captures, {name, arity}, index)}}
+    end
+  end
+
+  defp expr(
+         {:capture, at, {:remote, {:module, _at, names}, _name, _arity}},
+         _tail?,
+         _statement?,
+         _st
+       ),
+       do: fail(at, "module #{cut(Enum.join(names, "."))} is not available")
+
+  defp expr({:capture, at, {:remote, _target, _name, _arity}}, _tail?, _statement?, _st),
+    do: fail(at, "& takes the name of a function, as in &name/1")
+
+  # &(&1 + 1) is a function value whose parameters are &1, &2 and so on.
+  defp expr({:capture, at, {:body, body}}, _tail?, _statement?, st) do
+    feature(:fn, "&", at, st)
+    arity = places(body, at)
+    parameters = for number <- 1..arity//1, do: {:variable, at, "&#{number}"}
+    label = "a function in #{Map.fetch!(st.labels, st.space)}"
+    function_value([{:clause, at, parameters, nil, named(body)}], label, at, st)
+  end
+
+  defp expr({:placeholder, at, number}, _tail?, _statement?, _st),
+    do: fail(at, "&#{number} stands inside what & captures, as in &(&1 + 1)")
 
   defp expr({:call, at, name, args, blocks}, tail?, _statement?, st) do
     arity = length(args)
@@ -788,28 +1072,20 @@ defmodule Ampule.Compiler do
       blocks != nil ->
         not_part(at)
 
+      name == "raise" ->
+        raise_call(args, at, st)
+
       is_map_key(@operator_calls, {name, arity}) ->
-        [left, right] = args
-        {left, st} = expression(left, false, st)
-        {right, st} = expression(right, false, st)
-        emit({:op2, Map.fetch!(@operator_calls, {name, arity}), left, right}, at, st)
+        operator = Map.fetch!(@operator_calls, {name, arity})
 
-      is_map_key(st.table, {name, arity}) ->
-        {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
-        # A call of the main flow always leaves its mark on the stack, so that
-        # a report can say where the main flow stood.
-        emit({:call, Map.fetch!(st.table, {name, arity}), ids, tail? and st.space != 0}, at, st)
-
-      is_map_key(st.commands, {name, arity}) ->
-        {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
-        emit({:command, name, ids}, at, st)
-
-      is_map_key(st.effects, {name, arity}) ->
-        {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
-        emit({:effect, name, ids}, at, st)
+        case Enum.map_reduce(args, st, &expression(&1, false, &2)) do
+          {[one], st} -> emit({:op1, operator, one}, at, st)
+          {[left, right], st} -> emit({:op2, operator, left, right}, at, st)
+        end
 
       true ->
-        fail(at, "undefined function #{cut(name)}/#{arity}", call_hint(name, arity, st))
+        {node, st} = called(name, args, at, tail?, st)
+        emit(node, at, st)
     end
   end
 
@@ -856,6 +1132,42 @@ defmodule Ampule.Compiler do
     )
   end
 
+  # <<...>>. The value of every segment is a part of the node, and so is a size
+  # that is not written out as a number.
+  defp expr({:bits, at, segments}, _tail?, _statement?, st) do
+    feature(:bits, "<<>>", at, st)
+
+    {parts, st} =
+      Enum.map_reduce(segments, st, fn
+        {:segment, segment_at, value, modifiers}, st ->
+          {type, size, endian, _signed?} = segment(modifiers, value, segment_at)
+          {value, st} = expression(value, false, st)
+
+          case size do
+            nil ->
+              {{[value], {type, nil, endian}}, st}
+
+            {:literal, size_at, number} when is_integer(number) ->
+              {{[value], {type, literal(number, size_at, st), endian}}, st}
+
+            form ->
+              {size, st} = expression(form, false, st)
+              {{[value, size], {type, :dynamic, endian}}, st}
+          end
+
+        {:invalid, invalid_at, message}, _st ->
+          fail(invalid_at, message)
+      end)
+
+    case parts do
+      [] ->
+        emit({:lit, ""}, at, st)
+
+      parts ->
+        emit({:bits, Enum.flat_map(parts, &elem(&1, 0)), Enum.map(parts, &elem(&1, 1))}, at, st)
+    end
+  end
+
   defp expr({:dynamic_atom, at}, _tail?, _statement?, _st),
     do: fail(at, "an atom cannot be made from text in a script")
 
@@ -872,8 +1184,303 @@ defmodule Ampule.Compiler do
   defp expr(form, _tail?, _statement?, _st) when is_tuple(form) and tuple_size(form) >= 2,
     do: not_part(elem(form, 1))
 
+  # raise "text" ends the run.
+  defp raise_call([{:other, _at, {:module, _names}} | _rest], at, _st) do
+    fail(
+      at,
+      "raise takes one text, as in raise \"no route\"",
+      "a script has no kinds of errors with a name: the text says what went wrong"
+    )
+  end
+
+  defp raise_call([text], at, st) do
+    feature(:raise, "raise", at, st)
+    {id, st} = expression(text, false, st)
+    emit({:op1, :raise, id}, at, st)
+  end
+
+  defp raise_call(_arguments, at, _st),
+    do: fail(at, "raise takes one text, as in raise \"no route\"")
+
+  # The clauses of cond, from the first one on.
+  defp conditions([], at, _tail?, st), do: emit({:fail, :no_cond_clause}, at, st)
+
+  defp conditions([{:clause, clause_at, [condition], nil, body} | rest], at, tail?, st) do
+    {{condition, then}, st} =
+      scoped(st, fn st ->
+        {condition, st} = expression(condition, false, st)
+        {then, st} = expression(body, tail?, commit(st))
+        {{condition, then}, st}
+      end)
+
+    {otherwise, st} = conditions(rest, at, tail?, st)
+    emit({:if, condition, then, otherwise}, clause_at, st)
+  end
+
+  defp conditions([{:clause, clause_at, _conditions, _guard, _body} | _rest], _at, _tail?, _st),
+    do: fail(clause_at, "a clause of cond has one condition on the left of ->, and no guard")
+
+  # One step of with. What it binds, the steps after it and the body can see.
+  defp step({:step, _at, pattern, guard, value}, st) do
+    {value, st} = expression(value, false, st)
+    {pattern, st} = pattern(pattern, false, commit(st))
+    {guard, st} = guard(guard, commit(st))
+    {{pattern, guard, value}, st}
+  end
+
+  defp step(form, st) do
+    {value, st} = expression(form, false, st)
+    {{:pany, nil, value}, commit(st)}
+  end
+
+  # The node for a call of a function of the script, of a command or of an
+  # effect. What is called is looked up before the arguments are compiled, so
+  # that a name that is not there is the first thing a script is told.
+  defp called(name, args, at, tail?, st) do
+    key = {name, length(args)}
+
+    node =
+      cond do
+        # A call of the main flow always leaves its mark on the stack, so that
+        # a report can say where the main flow stood.
+        is_map_key(st.table, key) ->
+          &{:call, Map.fetch!(st.table, key), &1, tail? and st.space != 0}
+
+        is_map_key(st.commands, key) ->
+          &{:command, name, &1}
+
+        is_map_key(st.effects, key) ->
+          &{:effect, name, &1}
+
+        true ->
+          arity = length(args)
+          fail(at, "undefined function #{cut(name)}/#{arity}", call_hint(name, arity, st))
+      end
+
+    {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
+    {node.(ids), st}
+  end
+
+  # A function value: a function of its own, which reads the variables around
+  # it that it keeps.
+  defp function_value(clauses, label, at, st) do
+    arity = arity(clauses, at)
+    index = st.function_count
+
+    st = %{
+      st
+      | function_count: index + 1,
+        labels: Map.put(st.labels, index, label),
+        spaces: Map.put(st.spaces, index, st.space)
+    }
+
+    owner = st.owner
+    pending = st.pending
+    reads = st.reads
+    # Every slot from this one on is bound inside the function value.
+    first_inside = st.next_slot
+
+    {clauses, st} =
+      Enum.map_reduce(clauses, %{st | owner: index, reads: %{}}, fn clause, st ->
+        {:clause, _at, parameters, guard, body} = clause
+        scoped(st, &clause(parameters, guard, body, &1))
+      end)
+
+    # What the clauses read from outside, the function value keeps. A function
+    # value around this one has to keep the same, to hand it on.
+    kept = st.reads |> Map.keys() |> Enum.filter(&(&1 < first_inside)) |> Enum.sort()
+    reads = Enum.reduce(kept, reads, &Map.put(&2, &1, true))
+
+    st = %{st | owner: owner, pending: pending, reads: reads}
+    st = %{st | functions: Map.put(st.functions, index, {arity, clauses})}
+    emit({:fn, index, arity, kept}, at, st)
+  end
+
+  # The clauses of a function value take the same number of arguments.
+  defp arity([{:clause, _at, parameters, _guard, _body} | rest], at) do
+    arity = length(parameters)
+
+    if Enum.all?(rest, fn {:clause, _, others, _, _} -> length(others) == arity end),
+      do: arity,
+      else: fail(at, "the clauses of a function value take the same number of arguments")
+  end
+
+  # The number of arguments of what & captures: the highest of &1, &2 and so on.
+  defp places(body, at) do
+    numbers = body |> placeholders([]) |> Enum.uniq() |> Enum.sort()
+
+    cond do
+      numbers == [] ->
+        fail(
+          at,
+          "& needs a place for an argument in what it captures, as in &(&1 + 1)",
+          "a function is captured with its name and the number of its arguments, as in &name/1"
+        )
+
+      numbers != Enum.to_list(1..length(numbers)) ->
+        missing = Enum.find(1..length(numbers), &(&1 not in numbers))
+        fail(at, "what & captures has &#{List.last(numbers)}, and no &#{missing}")
+
+      true ->
+        length(numbers)
+    end
+  end
+
+  # A form is made of tuples and lists, and nothing a script writes out is one
+  # of the two inside a form, so every part of it can be visited like this.
+  defp placeholders({:placeholder, at, number}, _found) when number < 1 or number > 255,
+    do: fail(at, "a place for an argument is counted from &1, up to &255")
+
+  defp placeholders({:placeholder, _at, number}, found), do: [number | found]
+
+  defp placeholders({:capture, at, _captured}, _found),
+    do: fail(at, "& cannot stand inside what another & captures")
+
+  defp placeholders(form, found) when is_tuple(form),
+    do: form |> Tuple.to_list() |> placeholders(found)
+
+  defp placeholders([first | rest], found), do: placeholders(rest, placeholders(first, found))
+  defp placeholders(_other, found), do: found
+
+  # The places for arguments as the variables that they are inside the function.
+  defp named({:placeholder, at, number}), do: {:variable, at, "&#{number}"}
+  defp named(form) when is_tuple(form), do: form |> Tuple.to_list() |> named() |> List.to_tuple()
+  defp named([first | rest]), do: [named(first) | named(rest)]
+  defp named(other), do: other
+
   @spec not_part(Syntax.position() | nil) :: no_return
   defp not_part(at), do: fail(at, "this piece of syntax is not part of the language")
+
+  # ------------------------------------------------------------ <<...>>
+
+  @segment_types %{
+    "integer" => :integer,
+    "binary" => :binary,
+    "bytes" => :binary,
+    "utf8" => :utf8
+  }
+  @segment_words "integer, binary, utf8, size(n), signed, unsigned, big and little"
+
+  # What a segment is, from the words after "::": its type, its size as a form
+  # or nil, the order of its bytes, and whether it has a sign.
+  defp segment(modifiers, value, at) do
+    empty = %{type: nil, size: nil, endian: nil, signed: nil}
+    spec = Enum.reduce(modifiers, empty, &segment_word(&1, &2, at))
+    type = segment_type(spec, match?({:literal, _, text} when is_binary(text), value), at)
+
+    if type != :integer and (spec.endian != nil or spec.signed != nil),
+      do: fail(at, "signed, unsigned, big and little are for integer segments")
+
+    {type, spec.size, spec.endian || :big, spec.signed == :signed}
+  end
+
+  # The type of a segment, from the word for it and from whether its value is a
+  # text that is written out. Such a text is a binary segment, and it is UTF-8
+  # as it stands.
+  defp segment_type(%{type: :integer}, true, at),
+    do: fail(at, "a text in <<>> is a binary segment, and cannot be marked as integer")
+
+  defp segment_type(%{type: :utf8, size: size}, _text?, at) when size != nil,
+    do: fail(at, "a utf8 segment has no size")
+
+  defp segment_type(%{type: nil}, text?, _at), do: if(text?, do: :binary, else: :integer)
+  defp segment_type(%{type: :utf8}, true, _at), do: :binary
+  defp segment_type(%{type: type}, _text?, _at), do: type
+
+  defp segment_word({name, nil}, spec, at) when is_map_key(@segment_types, name),
+    do: once(spec, :type, Map.fetch!(@segment_types, name), at)
+
+  defp segment_word({"big", nil}, spec, at), do: once(spec, :endian, :big, at)
+  defp segment_word({"little", nil}, spec, at), do: once(spec, :endian, :little, at)
+  defp segment_word({"signed", nil}, spec, at), do: once(spec, :signed, :signed, at)
+  defp segment_word({"unsigned", nil}, spec, at), do: once(spec, :signed, :unsigned, at)
+  defp segment_word({"size", size}, spec, at) when size != nil, do: once(spec, :size, size, at)
+
+  defp segment_word({name, _argument}, _spec, at)
+       when name in ~w(float bits bitstring utf16 utf32 native unit) do
+    fail(
+      at,
+      "#{name} is not part of <<>> in a script",
+      "the words for a segment are " <> @segment_words
+    )
+  end
+
+  defp segment_word({name, _argument}, _spec, at) do
+    fail(
+      at,
+      "#{cut(name)} is not a word for a segment of <<>>",
+      "the words for a segment are " <> @segment_words
+    )
+  end
+
+  defp once(spec, key, value, at) do
+    if Map.fetch!(spec, key) == nil,
+      do: Map.put(spec, key, value),
+      else: fail(at, "a segment of <<>> says the same thing twice")
+  end
+
+  # The size of a segment in a pattern is known when the pattern is matched: a
+  # number, a variable that the pattern has bound before it, or a pinned one.
+  defp segment_size(nil, _at, st), do: {nil, st}
+
+  defp segment_size({:literal, at, number}, _at, st) when is_integer(number) and number >= 0,
+    do: {literal(number, at, st), st}
+
+  defp segment_size({:variable, _at, name}, _segment_at, st) when is_map_key(st.bound, name),
+    do: {{:slot, Map.fetch!(st.bound, name)}, st}
+
+  defp segment_size({:pin, at, {:variable, _, name}}, _segment_at, st) do
+    {slot, st} = pinned(name, at, st)
+    {{:slot, slot}, st}
+  end
+
+  defp segment_size(_other, at, _st) do
+    fail(
+      at,
+      "in a pattern, the size of a segment is a number, a variable that the pattern " <>
+        "has bound before it, or a pinned variable such as ^size"
+    )
+  end
+
+  # What a segment holds in a pattern.
+  defp segment_pattern({kind, _, _} = form, st) when kind in [:variable, :pin],
+    do: pat(form, false, st)
+
+  defp segment_pattern({:literal, _, value} = form, st)
+       when is_integer(value) or is_binary(value),
+       do: pat(form, false, st)
+
+  defp segment_pattern({:unary, _, operator, {:literal, _, number}} = form, st)
+       when operator in [:-, :+] and is_integer(number),
+       do: pat(form, false, st)
+
+  defp segment_pattern(form, _st) do
+    fail(
+      elem(form, 1),
+      "in a pattern, a segment of <<>> is a variable, a pinned variable, " <>
+        "or a number or a text that is written out"
+    )
+  end
+
+  # A name of the context, which the dialect must have.
+  defp context(name, at, st) do
+    cond do
+      is_map_key(st.context, name) ->
+        name
+
+      st.context == %{} ->
+        fail(at, "this dialect has no context, so there is nothing to read with @#{cut(name)}")
+
+      true ->
+        hint = Suggest.closest(name, st.context |> Map.keys() |> Enum.sort())
+
+        fail(
+          at,
+          "the context of this dialect has no @#{cut(name)}",
+          hint && "did you mean @#{hint}?"
+        )
+    end
+  end
 
   defp feature(feature, word, at, st) do
     if feature not in st.features, do: fail(at, "#{word} is switched off in this dialect")
@@ -1093,6 +1700,44 @@ defmodule Ampule.Compiler do
     {{:pboth, one, other}, st}
   end
 
+  # <<...>>
+  defp pat({:bits, at, segments}, _reuse?, st) do
+    feature(:bits, "<<>>", at, st)
+    last = length(segments) - 1
+
+    {segments, st} =
+      segments
+      |> Enum.with_index()
+      |> Enum.map_reduce(st, fn
+        {{:segment, segment_at, value, modifiers}, index}, st ->
+          {type, size, endian, signed?} = segment(modifiers, value, segment_at)
+          {size, st} = segment_size(size, segment_at, st)
+
+          # A text that is written out takes as many bytes as it has.
+          size =
+            case value do
+              {:literal, _, text} when is_binary(text) and size == nil -> byte_size(text)
+              _other -> size
+            end
+
+          if type == :binary and size == nil and index != last do
+            fail(
+              segment_at,
+              "a binary segment without a size takes all that is left, " <>
+                "so it can only be the last segment of a pattern"
+            )
+          end
+
+          {pattern, st} = segment_pattern(value, st)
+          {{pattern, type, size, endian, signed?}, st}
+
+        {{:invalid, invalid_at, message}, _index}, _st ->
+          fail(invalid_at, message)
+      end)
+
+    {{:pbits, segments}, st}
+  end
+
   defp pat({:interpolation, at, _parts}, _reuse?, _st),
     do: fail(at, "a text in a pattern cannot have \#{} in it")
 
@@ -1106,8 +1751,20 @@ defmodule Ampule.Compiler do
 
   defp pat({:invalid, at, message}, _reuse?, _st), do: fail(at, message)
 
+  defp pat({:binary, at, :.., _first, _last}, _reuse?, _st), do: range_pattern(at)
+  defp pat({:range, at, _first, _last, _step}, _reuse?, _st), do: range_pattern(at)
+
   defp pat(form, _reuse?, _st) when is_tuple(form) and tuple_size(form) >= 2,
     do: fail(elem(form, 1), "this cannot stand in a pattern")
+
+  @spec range_pattern(Syntax.position() | nil) :: no_return
+  defp range_pattern(at) do
+    fail(
+      at,
+      "a range cannot stand in a pattern",
+      "give the range a name, and read its parts as name.first, name.last and name.step"
+    )
+  end
 
   # What can stand after <> in a pattern: the rest of the text.
   defp rest_of_text({kind, _, _} = form, _at, st) when kind in [:variable, :literal, :pin],

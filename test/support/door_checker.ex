@@ -83,6 +83,8 @@ defmodule Ampule.Test.DoorChecker do
   def parts(value) when is_list(value), do: 1 + length(value) + parts_of_all(value)
   def parts(value) when is_tuple(value), do: 1 + parts_of_all(Tuple.to_list(value))
 
+  def parts(%Range{}), do: 4
+
   def parts(value) when is_map(value),
     do: 1 + parts_of_all(Map.keys(value)) + parts_of_all(Map.values(value))
 
@@ -120,6 +122,9 @@ defmodule Ampule.Test.DoorChecker do
   defp wrong(%{__struct__: Symbol} = term, _limits),
     do: if(symbol?(term), do: [], else: [:invalid_symbol])
 
+  defp wrong(%{__struct__: Range} = term, limits),
+    do: if(range?(term, limits), do: [], else: [:invalid_range])
+
   defp wrong(%{__struct__: _any}, _limits), do: [:struct]
 
   defp wrong(term, limits) when is_map(term) do
@@ -156,6 +161,16 @@ defmodule Ampule.Test.DoorChecker do
 
   defp symbol?(_symbol), do: false
 
+  # A range has three whole numbers within the limit, and its step is not 0.
+  # Without limits, this is about its shape alone.
+  defp range?(range, limits) do
+    numbers = for key <- [:first, :last, :step], do: Map.get(range, key)
+
+    Enum.sort(Map.keys(range)) == [:__struct__, :first, :last, :step] and
+      Enum.all?(numbers, &(is_integer(&1) and (limits == nil or wrong(&1, limits) == []))) and
+      range.step != 0
+  end
+
   defp name(key) when is_atom(key), do: Atom.to_string(key)
   defp name(%{__struct__: Symbol} = key), do: if(symbol?(key), do: key.name)
   defp name(_key), do: nil
@@ -181,6 +196,9 @@ defmodule Ampule.Test.DoorChecker do
   defp weight(%{__struct__: Symbol} = term, names),
     do: if(symbol?(term), do: parts(named(term.name, names)), else: 1)
 
+  defp weight(%{__struct__: Range} = term, _names),
+    do: if(range?(term, nil), do: 4, else: 1)
+
   defp weight(%{__struct__: _any}, _names), do: 1
 
   defp weight(term, names) when is_map(term) do
@@ -193,6 +211,7 @@ defmodule Ampule.Test.DoorChecker do
 
   defp value(term, names) when is_atom(term), do: named(Atom.to_string(term), names)
   defp value(%{__struct__: Symbol, name: name}, names), do: named(name, names)
+  defp value(%{__struct__: Range} = term, _names), do: term
   defp value(term, names) when is_list(term), do: Enum.map(term, &value(&1, names))
 
   defp value(term, names) when is_tuple(term),

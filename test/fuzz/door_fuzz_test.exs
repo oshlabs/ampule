@@ -94,6 +94,8 @@ defmodule Ampule.DoorFuzzTest do
   defp atoms_in_one_form?(value, vocabulary) when is_tuple(value),
     do: value |> Tuple.to_list() |> atoms_in_one_form?(vocabulary)
 
+  defp atoms_in_one_form?(%Range{}, _vocabulary), do: true
+
   defp atoms_in_one_form?(value, vocabulary) when is_map(value),
     do: value |> Map.to_list() |> atoms_in_one_form?(vocabulary)
 
@@ -119,6 +121,7 @@ defmodule Ampule.DoorFuzzTest do
              :bitstring,
              :function,
              :improper_list,
+             :invalid_range,
              :invalid_symbol,
              :map_key,
              :ok,

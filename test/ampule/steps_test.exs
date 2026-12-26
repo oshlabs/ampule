@@ -337,7 +337,57 @@ defmodule Ampule.StepsTest do
        0},
       {"a function value and a function",
        "def loop(n), do: step(fn f, n -> step(f, n) end, n)\ndef step(f, n), do: (if n == 0, do: 0, else: f.(f, n - 1))",
-       0}
+       0},
+      {"unless", "def loop(n) do\n  unless n == 0 do\n    loop(n - 1)\n  else\n    0\n  end\nend",
+       0},
+      {"cond",
+       "def loop(n) do\n  cond do\n    n == 0 -> 0\n    n > 5 -> loop(n - 2)\n    true -> loop(n - 1)\n  end\nend",
+       0},
+      {"a clause with a guard",
+       "def loop(n) do\n  case n do\n    0 -> 0\n    m when m > 5 -> loop(m - 2)\n    m -> loop(m - 1)\n  end\nend",
+       0},
+      {"the body of with",
+       "def loop(n) do\n  with true <- n > 0, m = n - 1 do\n    loop(m)\n  end\nend", false},
+      {"the else of with",
+       "def loop(n) do\n  with 0 <- n do\n    0\n  else\n    m -> loop(m - 1)\n  end\nend", 0},
+      {"the clauses of a function",
+       "def loop(0), do: 0\ndef loop(n) when n > 5, do: loop(n - 2)\ndef loop(n), do: loop(n - 1)",
+       0},
+      {"the clauses of a function value",
+       "def loop(n) do\n  f = fn\n    _, 0 -> 0\n    f, n when n > 5 -> f.(f, n - 2)\n    f, n -> f.(f, n - 1)\n  end\n\n  f.(f, n)\nend",
+       0},
+      {"a function that & made",
+       "def loop(n) do\n  next = &loop/1\n  if n == 0, do: 0, else: next.(n - 1)\nend", 0},
+      {"what & captures", "def loop(n) do\n  next = &(&1 == 0 || loop(&1 - 1))\n  next.(n)\nend",
+       true},
+      # Every construct that branches, in one loop.
+      {"every branch there is",
+       """
+       def loop(0), do: 0
+
+       def loop(n) when n > 0 do
+         cond do
+           rem(n, 7) == 0 ->
+             step(n)
+
+           true ->
+             case n do
+               m when rem(m, 5) == 0 ->
+                 unless m < 0, do: loop(m - 1), else: 1
+
+               m ->
+                 with true <- m > 0,
+                      k when k >= 0 <- m - 1 do
+                   if rem(k, 3) == 0, do: k >= 0 and loop(k), else: k < 0 || loop(k)
+                 else
+                   _ -> loop(0)
+                 end
+             end
+         end
+       end
+
+       def step(n), do: (fn m when m > 0 -> loop(m - 1); _ -> 0 end).(n)
+       """, 0}
     ]
 
     for {name, definition, result} <- @loops do

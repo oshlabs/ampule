@@ -331,7 +331,7 @@ Variables are bound with `=` and can be bound again, as in Elixir. The left side
 
 A variable can be read from the statement after the one that binds it, until its block ends. What the condition of an `if` or the subject of a `case` binds can be read in the branches and after them. What is bound inside a branch, inside a function value, or on the right of `and`, `or`, `&&` and `||` ends there, because that code may not have run. A variable that can be read was therefore bound on every path that leads to the place, and a script that reads one that was not is refused when it is compiled: `undefined variable x`. Elixir has the same rules. **(B1)**
 
-Patterns can be: a literal, a variable, `_`, a tuple, a list (`[]`, `[a, b]`, `[head | tail]`), a map (`%{key: pattern}`), an exposed struct (`%SIP.URI{host: h}`), a text with a fixed start (`"1" <> rest`), and a pinned variable (`^expected`). A pattern that does not match is a script error that shows the value: `the pattern on the left does not match {:error, :bad_uri}`.
+Patterns can be: a literal, a variable, `_`, a tuple, a list (`[]`, `[a, b]`, `[head | tail]`), a map (`%{key: pattern}`), an exposed struct (`%SIP.URI{host: h}`), a text with a fixed start (`"1" <> rest`), a pinned variable (`^expected`), and `<<...>>` in a dialect that has the bit syntax (below). A range cannot stand in a pattern: the compiler says to give it a name and to read `name.first`, `name.last` and `name.step`. A pattern that does not match is a script error that shows the value: `the pattern on the left does not match {:error, :bad_uri}`.
 
 Patterns mean what they mean in Elixir. **(B15)**
 
@@ -349,7 +349,20 @@ Patterns mean what they mean in Elixir. **(B15)**
 | Text and lists | `<>` `++` `--` `in` |
 | Other | `\|>` (pipe), `..` (range), `=~` (text against a regular expression) |
 
-A field is read with `state.tries`, an entry of a map or keyword list with `options[:timeout]`. A value of the context is read with `@caller`.
+A field is read with `state.tries`, an entry of a map or of a list of options with `options[:timeout]`. `value[key]` gives `nil` when the map has no such key, when the list has no such name, and when the value is `nil`, so `settings[:retry][:delay]` needs no check in between. On anything else it is a script error. A value of the context is read with `@caller`.
+
+`===` and `!==` tell `1` from `1.0`, which `==` and `!=` take for equal. `in` and `--` compare in that strict way, as they do in Elixir: `1 in [1.0]` is `false`. `in` on a list costs a step for every element it compares, and `--` a step for every comparison, which is the product of the two lengths at worst. All the comparisons of one `in` or one `--` count towards the one limit `compare_parts`, so that product has a ceiling. **(B48)**
+
+**Ranges.** `first..last` and `first..last//step` make a range of whole numbers. A script reads `range.first`, `range.last` and `range.step`, asks `x in range`, which costs one step whatever the size of the range, compares two ranges, and hands a range to the host and takes one from it. `first..last` needs a first number that is not above the last one. Elixir counts down in that case and warns about it, and `10..1` is nearly always a mistake, so a script that means it writes `10..1//-1`. **(B47)**
+
+**The bit syntax.** In a dialect that switches the feature `:bits` on, `<<...>>` puts a text together from bytes and takes one apart:
+
+```elixir
+<<version, length::16, body::binary-size(length), rest::binary>> = packet
+reply = <<version, 0::16, "ok">>
+```
+
+A segment is `integer` (8 bits unless it says otherwise), `binary` (also written `bytes`) or `utf8`, with `size(n)`, `signed` or `unsigned`, and `big` or `little`. What Elixir has besides these is refused by its name: `float`, `bits` and `bitstring`, `utf16` and `utf32`, `native` and `unit`. A value of a script is made of whole bytes. Segments of any size can add up to them, as in `<<high::4, low::4>>`, and a whole that does not is the script error `:not_whole_bytes`. In a pattern, the size of a segment is a number, a variable that the same pattern binds before it, or a pinned variable, `size(^n)`, as Elixir 1.20 asks for it. Section 9.3 says how a size is checked before anything is made. **(B50)**
 
 Inside a text, `#{...}` accepts numbers, atoms and text. An exposed struct is accepted if the dialect names a function that turns it into text (section 6.6). Lists, tuples and maps are refused there, because turning them into text walks the whole value (section 9.4).
 
@@ -363,7 +376,15 @@ Inside a text, `#{...}` accepts numbers, atoms and text. An exposed struct is ac
 
 A `case` or `cond` in which no clause applies is a script error that shows the value: `no clause of this case matches :busy`.
 
-Guards can use the comparison, logic and arithmetic operators, `in` with a written-out list or range, and these functions: `is_integer`, `is_float`, `is_number`, `is_binary`, `is_atom`, `is_boolean`, `is_nil`, `is_list`, `is_tuple`, `is_map`, `is_function`, `is_struct`, `abs`, `div`, `rem`, `length`, `hd`, `tl`, `elem`, `tuple_size`, `map_size`, `byte_size`, `is_map_key`. As in Elixir, a guard that fails inside counts as false.
+A `with` without `else` gives the value that did not match, as in Elixir. With `else`, a value that none of its clauses matches is a script error, and so is a `cond` in which no condition holds.
+
+Guards can use: values that are written out, variables, `@name` of the context, tuples, lists and ranges of these, `map.field`, the comparison operators with `===` and `!==`, `and`, `or` and `not`, arithmetic, `in` and `not in`, and these functions: `is_integer`, `is_float`, `is_number`, `is_binary`, `is_atom`, `is_boolean`, `is_nil`, `is_list`, `is_tuple`, `is_map`, `is_function` with one and with two arguments, `abs`, `div`, `rem`, `length`, `hd`, `tl`, `elem`, `tuple_size`, `map_size`, `byte_size`, `is_map_key`. `is_struct` comes with structs (milestone 8). `when a when b` holds when one of the two does.
+
+These functions are part of the language. They can be called anywhere, `&length/1` makes a function value of one, and neither a function of a script nor a command can have one of their names. Given a value they cannot work on, they end the run with the error `:bad_argument`: `length needs a list, but this is 5`.
+
+A guard holds when it gives `true`. As in Elixir, a guard that fails inside does not hold, and the next clause is tried: `when length(x) > 1` is false for a number. A limit is the exception. A guard that compares more parts than `compare_parts`, or that would make a number or a list over its limit, ends the run with that error. Otherwise a script could put work that reaches a limit behind a guard, and which clause is chosen would depend on how large a value is. **(B46)**
+
+A guard is not made of nodes of the program. It is a tree of its own that the machine works through in one go, at a step for every operation in it, and it cannot call a function of the script, a command or an effect. A run therefore never pauses or waits inside a guard, and a stored run is never in the middle of one. **(B45)**
 
 There is no `try`. Section 5.11 says how failures are handled.
 
@@ -387,7 +408,9 @@ names = Enum.map(candidates, & &1.name)
 
 - `def` and `defp` define named functions, with several clauses, patterns and guards. Functions can call themselves and each other.
 - `fn` makes a function value, with one clause or several. It keeps the variables it uses. It is called with `f.(x)`. Two function values are equal when the same `fn` in the text made them and they keep equal variables. **(B2)**
-- `&` is short for `fn`: `&(&1 + 1)`, `&weight/2`, `&String.upcase/1`.
+- `&` is short for `fn`: `&(&1 + 1)`, `&weight/2`, and `&String.upcase/1` once the library is there (milestone 7). `&name/2` takes a function of the script, a function of the language, a command or an effect. Every `&name/2` of a script is the same function value, whose place in a report is where it is first written. **(B52)**
+- The clauses of a function stand together: no other function between them, and all of them `def` or all of them `defp`. Statements of the main flow can stand between them, since a definition is not a statement (section 5.8).
+- A call that no clause matches is a script error that names the function and shows the arguments: `no clause of weight/2 matches the arguments %{priority: "high"} and 3`. Up to eight arguments are shown, each the shorter the more there are. **(B51)**
 - A function defined in a script cannot have the name and number of arguments of a command, an effect or a library function that needs no module name. That is a compile error.
 
 **Loops are calls.** A script has no other way to repeat itself than calling a function again, and every step of that is counted (section 9.2).
@@ -498,7 +521,7 @@ A function is added to the list when it has a price, a size check, documentation
 A script has no `try`, so nothing in a script can catch an error. Failures are handled in three ways. **(P4)**
 
 - **A failure that the script should handle is a value.** Commands and effects return `{:ok, value}` and `{:error, reason}`, or an atom such as `:no_answer`, and the script uses `case` or `with`. The types in the dialect say which values can come back (section 6.4).
-- **A script can give up with `raise "text"`.** The run ends with a script error that carries the text and the place.
+- **A script can give up with `raise "text"`.** The run ends with a script error that carries the text and the place. `raise` takes one text and nothing else: a script has no kinds of errors with a name, so `raise ArgumentError` is a compile error that says so. The message shows the text on one line and 300 bytes of it at most, with a space in the place of every control character. What a script raises is written by its author and ends up in the logs of the host, where a line break in it could pass for a line of the host's own. **(B53)**
 - **Any other error ends the run.** A pattern that does not match, arithmetic on text, a cap that is reached, a command that failed: the host receives an error with a report (section 10), and the script does not continue.
 
 A run that ended with an error does not destroy what was stored before. The last snapshot is still valid, and section 8.4 describes how a host starts again from it.
@@ -535,6 +558,11 @@ A script author who knows Elixir should expect these differences.
 - **Comparing two very large values can fail.** `==` walks both values and is charged for it. One comparison of more than 300,000 parts is a script error.
 - **An error cannot be caught.**
 - **An atom cannot be made from text.**
+- **`first..last` does not count down.** `10..1` is a script error, and `10..1//-1` is the range. A range cannot stand in a pattern.
+- **A guard that reaches a limit ends the run,** where any other failure inside a guard only makes it false.
+- **`raise` takes a text and nothing else.**
+- **The bit syntax is off unless the dialect switches it on,** a value is made of whole bytes, and a segment is `integer`, `binary` or `utf8`.
+- **A text that is written out in `<<>>` can have a size,** as in `<<"abc"::binary-size(2)>>`, which Elixir refuses.
 
 ## 6. Dialects
 
@@ -637,6 +665,8 @@ The types in a signature are Ampule's own small set. They look like Elixir's typ
 | `a \| b` | a value that either type accepts |
 
 A list written with keys, such as `[retry: 0..5]`, is always read as options and never as a list of pairs. Elixir reads `[{:retry, 0..5}]` as the same text, so that is options as well.
+
+There is no type for a range yet. A range passes the door, so a parameter of type `any` takes one, and the code of the host checks what it gets. **(B55)**
 
 A type that is not one of these is refused when the dialect is compiled. Where a typespec of Elixir has another name for the same thing, the message says so: `String.t() is written as text`.
 
@@ -755,9 +785,11 @@ use Ampule.Dialect, features: [:if, :case, :pipe]    # exactly these
 | `:import` | script modules | on |
 | `:raise` | `raise` | on |
 | `:regex` | `~r` and `=~` | off |
-| `:bits` | `<<value::size(n)>>` | off |
+| `:bits` | `<<...>>` as a value and as a pattern | off |
 
-Values, variables, patterns with `=`, operators, calls to commands and effects, the context and text interpolation are always there. **(P10)**
+Values, variables, patterns with `=`, operators, guards, ranges, the functions of the language such as `length`, calls to commands and effects, the context and text interpolation are always there. **(P10)**
+
+A stored program names the features that its code uses, among them `:with`, `:raise` and `:bits`, and is refused by a dialect that has one of them switched off (section 7.2).
 
 A dialect without `:fn`, `:def` and `:import` has no way to repeat anything, so every script in it ends. That is a property worth having for a language of routing rules.
 
@@ -826,6 +858,8 @@ A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use 
 | `warnings` | diagnostics that did not stop the compilation |
 | `format` | the version of the stored form |
 
+What a program needs is read off its code: the features whose constructs are in it, among them `:with`, `:raise` and `:bits`, the commands and the effects that it calls, and the names of the context that it reads, in its nodes and in its guards. `unless` and `cond` are code of `if`, and `&` is code of `fn`.
+
 **A stored program (B38)** holds the version of its form, the hash, the name of the file, the code with every atom as its name, and what error reports need. It does not hold the dialect or the limits. `Ampule.Program.load/3` is given the dialect, and links the code to it as compiling does.
 
 Loading a program is a border, like loading a snapshot (section 8.6). The binary is decoded without making an atom. Every node, pattern, clause and function of the code is checked for its form and for what it refers to, and what is written out in it against the limits. The hash is made again from the code and compared. What the program needs is compared with the dialect. A program that is refused comes with a reason: `:not_a_program`, `{:format, version}`, `{:damaged, why}` or `{:missing, list}`. Nothing a stored program holds makes `load/3` raise.
@@ -858,6 +892,8 @@ Section 10.2 shows more messages.
 
 **Measured.** A script of 1,718 bytes compiled to 239 nodes in 594 µs. The stored program is 5,322 bytes, of which 2,177 bytes are the information for error reports (9.1 bytes per node). 16 modules with 960 functions in 85 KB compiled in 13 ms.
 
+**A program is never much larger than its text.** The one construct that could make it so was `&name/255`, which stands for a function value with 255 parameters. With a function of its own for each, a script of 73 kB that wrote it 8,000 times compiled to 2 million nodes in 2.2 seconds and 441 MB. Every `&name/255` of a script is now a value of one function, and the same script compiles to 16,000 nodes in 26 ms. **(B52)** The tests hold the compiler to a time limit on the largest scripts of each shape that fit under the size limit: a guard of 20,000 operations, a function of 10,000 clauses, a `with` of 10,000 steps, `<<>>` of 50,000 segments. Each takes under 80 ms.
+
 ## 8. Running
 
 ### 8.1 The machine
@@ -874,6 +910,7 @@ All of it is ordinary data: node numbers, tuples, lists and the values of the sc
 - **Every call of the interpreter is given a number of steps.** When they are used up, it returns the state.
 - **Stopping is exact.** The same program with the same state and the same answers gives the same next state, step for step.
 - **An operation of bounded size may overdraw.** The debt is part of the state and is paid first by the next call.
+- **What one step can cost has a limit,** so a call of 1,000 steps is never long (section 9.2). **(B49)**
 
 **Measured.**
 
@@ -883,6 +920,7 @@ All of it is ordinary data: node numbers, tuples, lists and the values of the sc
 - While a script looped for 20 million steps on one scheduler thread, another process was never delayed by more than 2 ms. The interpreter is ordinary Elixir code, and the BEAM takes turns as usual.
 - In the library as it stands after milestone 2, on the same machine: 25 ns per step in a loop of tail calls (12 million steps in 302 ms), and 21 ns with calls that are not tail calls. A run in calls of 2,000 steps takes the same time as a run in one call. A script of 12 lines compiles in 24 µs, and one of 200 kB with 14,000 variables in 42 ms. The time grows with the length of the script. A test holds the compiler to that with the largest scripts that fit under the size limit, after a first version had taken 1.5 seconds for that script.
 - After milestone 3: 20 ns per step in the loop of tail calls (12 million steps in 239 ms), because `==` on two numbers no longer goes through the counted walk, and 21 ns with calls that are not tail calls. A list of 100,000 elements is built and added up in 46 ms (2.1 million steps, 22 ns each). A map with three keys that are script atoms is changed 100,000 times in 46 ms (1.8 million steps, 25 ns each). Compiling takes what it took: 26 µs for the script of 12 lines, 48 ms for the one of 200 kB.
+- After milestone 6: 20 ns per step in the loop of tail calls (12 million steps in 247 ms), and `fib(24)` with its 150,049 calls that are not tail calls in 31 ms. Choosing a clause counts what it uses against a limit of its own, which costs two additions for every call and nothing that could be measured.
 - The functions of the interpreter's loop call each other at every step, and hand the same five values on. With those at the same places in the arguments of each function, a step takes 24 ns. With one function taking them one place later, a step took 54 ns, because every call then moved every argument. The benchmark of the machine is there to notice this.
 
 ### 8.2 The functional interface
@@ -1191,13 +1229,26 @@ The charges as they are built **(B9)**:
 | The context of a run | 1 for every part of its values, when the run starts **(B29)** |
 | A call of an effect | 1 more for every part of the arguments, as for a command, and 1 for every 4 parts of what the run holds where it waits (section 8.6) **(B35)** |
 | The answer of the host | 1 for every part |
+| A guard | 1 for every operation, `and`, `or` and `when` in it that is worked on, and what the operation costs by size, as it does outside a guard |
+| `cond` | 2 for every condition that does not hold |
+| `length` | 1 more for every 8 elements |
+| `in` on a list, and `--` | 1 more for every element that is compared. `in` on a range costs nothing more. |
+| `value[key]` on a list of options | 1 more for every 4 entries that are looked at |
+| `===` and `!==` | as `==`, and for two texts 1 more for every 8 bytes |
+| `<<>>` as a value | 1 more for every segment, and for every 16 bytes of the result |
+| `<<>>` as a pattern | 1 for every segment, and 1 more for every 64 bytes of a whole number that is read |
 
 An operation is charged when it is done, so the count can go below zero. The run then pauses before the next node, and the next call pays what is owed (section 8.1).
+
+**What one step can cost has a limit. (B49)** A run pauses between two steps and not inside one. Most steps do one thing, and that thing has a limit of its own: a comparison stops at `compare_parts`, a text at `value_bytes`. Two kinds of step do as many things as a script writes into them. Choosing a clause tries patterns and guards one after the other, for a `case`, a `with`, a `=` or a call. And a map that is written out is made or changed with all its keys at once. A script decides how many comparisons stand in one choice and how large the values are that each of them walks, and the product of the two is not bounded by any limit for a single comparison.
+
+So what one choice costs, all the patterns and guards that are tried between two steps, counts towards one limit: the parts of one comparison and the bytes of a script, which is 562,144 steps with the defaults. A choice also does work that does not grow with any value, at most a step for every two bytes of the script. The second half of the limit is there for that work, which must never reach the limit by itself: a function of 10,000 clauses is chosen from at 10,000 steps, whatever `compare_parts` is set to. Where the cost grows with a value, at a pinned variable, a name that stands twice, a key, a segment of bytes or an operation of a guard, the work stops once the limit is used up, and the run ends with the error `:comparison_too_large`. The keys of one map that is written out are held to the same number. The alternative is a choice that can pause between two clauses, which is in section 14.
 
 The list on the left of `++` can have as many elements as fit into the limit for one value at 16 bytes each, which is 65,536 with the default. A longer one is a script error, so that no single operation copies more than that limit. **(B18)**
 
 **Measured.**
 
+- Before one step had a limit, a guard that asked `x in list` 2,000 times for a list of 100,000 elements kept one call of 1,000 steps busy for 2 seconds, and charged it 200 million steps. A `case` of 2,000 clauses that each pinned a list of 50,000 elements took 0.8 seconds, and so did one pattern with 2,000 pinned variables, which had been possible since milestone 3. A map that was changed with a key of 1 MB written 2,000 times took 0.8 seconds. A script of the largest size can write each of these ten times as often. With the limit, the longest call of 1,000 steps over all these scripts takes 7 ms and 660,000 steps.
 - With 1,000,000 steps, a function that calls itself, a function value that calls itself, and two functions that call each other were all paused at the budget after about 20 ms. The stored state was 74 bytes for the named functions, still 74 bytes after 5 million steps, and under 200 bytes for the function value.
 - With a fresh budget at every resume, a loop with an effect in it was still running after 20,000 effects. A budget for the life of the run stopped it at 1,000,000 steps, and a quota stopped it after 50 calls of `notify`.
 - Recursion that is not a tail call reached 166,666 nested calls and 5.3 MB of state within 1,000,000 steps. Hence the cap of 10,000.
@@ -1223,7 +1274,7 @@ Further rules:
 - **The caps of the first layer must add up to well below the process limit.** With a process limit of 8 MB, 5 to 9 of 30,000 random scripts were killed by the limit instead of getting an error. With 32 MB none were.
 - **A slice of a binary is copied at the door.** In the trial a slice of 65 bytes kept the 100 MB binary it came from alive.
 - **Storing costs memory in the process that does it,** in proportion to the limit `value_parts`: up to 32 MB for writing a run of 100,000 parts and reading it back (section 8.6). A process limit leaves room for that, or the run is stored by another process than the one that is limited.
-- **The bit syntax is off by default.** A dialect for binary protocols can switch it on. The interpreter then holds the size as a number before it builds anything, and checks it first.
+- **The bit syntax is off by default.** A dialect for binary protocols can switch it on. The interpreter then holds the size as a number before it builds anything, and checks it first: the sizes of all segments are added up as numbers, and a whole that is over `value_bytes` or is not whole bytes is refused before a byte of it is made. A whole number that a pattern reads is held to `integer_bits` like any other, and a segment of 4,194,304 bits or more, which the VM does not read as a number, is refused without being read. **(B50)**
 
 **Measured** for the bit syntax, with a limit of 1 MB for one value inside a process limited to 8 MB:
 
@@ -1248,7 +1299,7 @@ Further rules:
 
 **Measured.** The door was tested with 200,000 random terms against a checker that was written separately. It made no wrong decision and raised no exception. It also refuses a script atom with extra keys, and a map in which the atom `:x` and the script atom `x` are two different keys.
 
-As built so far **(B16)**, the door lets in numbers, text, atoms in both forms, lists, tuples and maps, and gives one of these reasons for anything else: `:process_identifier`, `:reference`, `:port`, `:function`, `:improper_list`, `:bitstring`, `:whole_number_too_large`, `:struct`, `:invalid_symbol`, `:map_key`, `:same_name_twice`, `:too_large`. It makes the value anew as it walks, and stops at the limit: a tuple or a map with more elements than the limit has parts left is refused before anything is made of it. Exposed structs come with milestone 8.
+As built so far **(B16)**, the door lets in numbers, text, atoms in both forms, lists, tuples, maps and ranges of three whole numbers with a step that is not 0 (reason `:invalid_range` for any other), and gives one of these reasons for anything else: `:process_identifier`, `:reference`, `:port`, `:function`, `:improper_list`, `:bitstring`, `:whole_number_too_large`, `:struct`, `:invalid_symbol`, `:map_key`, `:same_name_twice`, `:too_large`. It makes the value anew as it walks, and stops at the limit: a tuple or a map with more elements than the limit has parts left is refused before anything is made of it. Exposed structs come with milestone 8.
 
 The size of a value is counted in **parts**, and the limit is `value_parts`:
 
@@ -1376,7 +1427,7 @@ Each limit is a field of `%Ampule.Limits{}`. A dialect sets the limits for its r
 | Depth of calls | script error | 10,000 |
 | Size of one value | script error, before allocating | 1 MB |
 | Size of a whole number | script error | 1024 bits |
-| Parts walked by one comparison | script error | 300,000 |
+| Parts walked by one comparison. With the bytes of a script: what the patterns and guards of one choice of a clause cost together (section 9.2) | script error | 300,000 |
 | Parts of a value that leaves, and of the state at a wait | script error | 100,000 |
 | Memory of the worker process | worker killed, run failed | 8 MB and 32 MB |
 | Time without a report from the worker | worker killed, run failed | 2 s |
@@ -1767,6 +1818,8 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   A fuzz test passes when there is no exception, no internal error, nothing stopped from outside by the memory limit or the watchdog, every call of bounded steps within a time limit, no atom made from script text, every report small and with a place, and no broken value handed to the host.
 
   The generator of the trial has a known weakness: about nine in ten of its scripts end early on a type error, so long interactions are thinly covered. The real generator also makes scripts that are right in their types.
+- **Tests that no step is long.** Scripts write the same costly comparison a thousand times into one choice of a clause, and the same long key into one map. They run in calls of 1,000 steps, and a test fails when one call takes more steps than the limit for one step, or when the run ends at another step than it does in a single call.
+- **A long loop through every branch.** 200,000 rounds through each of `if`, `unless`, `cond`, `case` with and without guards, `with` and its `else`, the clauses of a function and of a function value, `&`, `and`, `or`, `&&` and `||`, and through all of them in one loop, with a stack of two frames at most and a state that stays under 150 words.
 - **A test with two Erlang VMs.** A run is stored by the VM of the tests and finished by a second one, which is started for it and is given the files alone (section 4.4).
 - **A short fuzz run in every build,** with fixed seeds and one new seed. Long runs are started with `mix fuzz`, and run every night once the build runs on a server.
 - **Every supported version of Elixir and OTP** is in the build matrix, with a test of the shapes that the parser gives (section 5.1).
@@ -1865,6 +1918,22 @@ Milestone 5, effects and snapshots:
 43. **A step for every `=` inside a pattern** (section 9.2). Without it, a pattern of many `=` around one value did work that nobody was charged for.
 44. **The hint for a wrong number of arguments names the nearest one** (section 10.2), now that an effect with defaults has several.
 
+Milestone 6, the rest of the language:
+
+45. **A guard is a tree that is worked through in one go** (section 5.6), and not nodes of the program. A run never pauses inside a guard, so no state of a guard has to be stored or checked. The price is choice 49. The alternative is guards as nodes, which can pause, and which make every choice of a clause a place where a run can be stored.
+46. **A guard that reaches a limit ends the run** (section 5.6). The design said that a guard that fails inside counts as false. For the limits on comparisons, numbers, lists and texts that would let a script hide such work behind a guard.
+47. **`first..last` counts up** (section 5.5). `10..1` is a script error that says how to write it. Elixir counts down and warns. The alternative is what Elixir does today.
+48. **`in` and `--` compare as `===` does, and each counts all its comparisons towards `compare_parts`** (section 5.5). The first is what Elixir does. The second bounds `--`, whose cost is the product of two lengths.
+49. **What one step can cost has a limit** (sections 8.1, 9.2). The patterns and guards of one choice of a clause, and the keys of one map that is written out, are held to the parts of one comparison and the bytes of a script. This also closes what milestone 3 left open with pinned variables. A run that reaches it ends with `:comparison_too_large`. The alternative is in section 14.
+50. **The bit syntax** (sections 5.5, 9.3): whole bytes only, three kinds of segment, a size in a pattern that is written out, bound before it in the same pattern, or pinned. A text that is written out can have a size, which Elixir refuses. A segment for a whole number of 4,194,304 bits or more is refused.
+51. **A call that no clause matches names the function and shows up to eight arguments** (section 5.7). The alternative is the list of the arguments alone, as the trial had it.
+52. **Every `&name/2` of a script is one function value** (sections 5.7, 7.5). A report for an error inside it shows the first place it is written. The alternative, a function for each place, let a script of 73 kB compile to 2 million nodes.
+53. **The text of `raise` is shown on one line, 300 bytes at most** (section 5.11), and `raise` takes a text alone. The alternative is to show the text as it is, with which a script could write lines into the log of a host.
+54. **The functions of the language are words of the language** (section 5.6): neither a function of a script nor a command can have the name of one, with any number of arguments. A value that one of them cannot work on is the error `:bad_argument`.
+55. **No type for a range in signatures yet** (section 6.4). A parameter of type `any` takes a range.
+56. **The clauses of a function stand together, and statements can stand between them** (section 5.7). The second follows from choice 3. The alternative is to refuse a statement between two clauses.
+57. **`is_struct` and `&Module.name/1` wait** for structs and for the library (sections 5.6, 5.7).
+
 ## 14. Later
 
 Not in the first version, in no particular order:
@@ -1878,6 +1947,8 @@ Not in the first version, in no particular order:
 - **Function values and regular expressions as arguments of commands.**
 - **Warnings and several errors in one compilation. Type checks from the types of the dialect.**
 - **A graceful limit on the total memory of a run** while it computes (section 9.3).
+- **A choice of a clause that can pause between two clauses,** so that one which compares much takes its steps instead of ending the run (section 9.2).
+- **A type for ranges in signatures.**
 - **Storing a run with less memory.** `dump/2` and `load/3` build the written form of a run in memory (section 8.6).
 - **A formatter for scripts.** Elixir's formatter makes an atom of every name in the text, so it must not run on a text from a stranger inside the VM of the host.
 - **Dialects that include other dialects,** and dialects built while the host runs.

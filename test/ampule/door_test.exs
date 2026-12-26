@@ -51,6 +51,14 @@ defmodule Ampule.DoorTest do
       assert admit(%{1 => 1, 1.0 => 2}) == {:ok, %{1 => 1, 1.0 => 2}, 5}
     end
 
+    test "a range, which is four parts" do
+      assert admit(1..3) == {:ok, 1..3, 4}
+      assert admit(10..1//-3) == {:ok, 10..1//-3, 4}
+      assert admit([1..2]) == {:ok, [1..2], 6}
+      assert admit(1..3, value_parts: 4) == {:ok, 1..3, 4}
+      assert admit(1..3, value_parts: 3) == {:error, :too_large}
+    end
+
     test "a map of more than 32 entries" do
       map = Map.new(1..500, &{&1, "v#{&1}"})
       assert admit(map) == {:ok, map, 1001}
@@ -117,8 +125,20 @@ defmodule Ampule.DoorTest do
       assert admit(%{<<1::1>> => 1}) == {:error, :bitstring}
     end
 
+    test "a range that is not one" do
+      assert admit(%Range{first: 1, last: 3, step: 0}) == {:error, :invalid_range}
+      assert admit(%Range{first: 1.0, last: 3, step: 1}) == {:error, :invalid_range}
+      assert admit(%Range{first: 1, last: :end, step: 1}) == {:error, :invalid_range}
+      assert admit(Map.put(1..3, :more, 1)) == {:error, :invalid_range}
+      assert admit(%{__struct__: Range}) == {:error, :invalid_range}
+      assert admit([%{__struct__: Range, first: 1, last: 2}]) == {:error, :invalid_range}
+
+      assert admit(1..Integer.pow(2, 16), integer_bits: 16) == {:error, :invalid_range}
+      assert admit(%{(1..3) => 1}) == {:error, :map_key}
+    end
+
     test "a struct, also one of Ampule" do
-      assert admit(1..3) == {:error, :struct}
+      assert admit(%URI{}) == {:error, :struct}
       assert admit(~D[2026-12-26]) == {:error, :struct}
       assert admit(MapSet.new([1])) == {:error, :struct}
       assert admit(%Function{index: 0, arity: 0, env: %{}}) == {:error, :struct}

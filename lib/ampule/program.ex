@@ -162,24 +162,73 @@ defmodule Ampule.Program do
   defp needs({nodes, functions, _main}) do
     nodes = Tuple.to_list(nodes)
     made = for {:fn, index, _arity, _kept} <- nodes, uniq: true, do: index
+    clauses = clauses(nodes, functions)
+
+    patterns =
+      for({:match, pattern, _value} <- nodes, do: pattern) ++
+        for {patterns, _guard, _body} <- clauses, pattern <- List.wrap(patterns), do: pattern
 
     features =
       for {feature, true} <- [
             if: Enum.any?(nodes, &match?({:if, _condition, _then, _otherwise}, &1)),
             case: Enum.any?(nodes, &match?({:case, _subject, _clauses}, &1)),
+            with: Enum.any?(nodes, &match?({:with, _steps, _body, _clauses}, &1)),
             fn: made != [],
             # Function 0 is the main flow. The others are those of def and of fn.
-            def: tuple_size(functions) - 1 > length(made)
+            def: tuple_size(functions) - 1 > length(made),
+            raise: Enum.any?(nodes, &match?({:op1, :raise, _text}, &1)),
+            bits:
+              Enum.any?(nodes, &match?({:bits, _nodes, _segments}, &1)) or
+                Enum.any?(patterns, &bits?/1)
           ],
           do: feature
+
+    in_guards = for {_patterns, guard, _body} <- clauses, name <- read_by(guard), do: name
 
     %{
       features: features,
       commands: called(nodes, :command),
       effects: called(nodes, :effect),
-      context: Enum.sort(for {:context, name} <- nodes, uniq: true, do: name)
+      context: Enum.sort(Enum.uniq(for({:context, name} <- nodes, do: name) ++ in_guards))
     }
   end
+
+  # The clauses of a program: those of case, the steps and the else of with, and
+  # the clauses of its functions. Each is {pattern or patterns, guard, body}.
+  defp clauses(nodes, functions) do
+    in_nodes =
+      Enum.flat_map(nodes, fn
+        {:case, _subject, clauses} -> clauses
+        {:with, steps, _body, clauses} -> Tuple.to_list(steps) ++ (clauses || [])
+        _other -> []
+      end)
+
+    in_nodes ++ for {_arity, clauses} <- Tuple.to_list(functions), clause <- clauses, do: clause
+  end
+
+  # Whether a pattern has <<...>> in it.
+  defp bits?({:pbits, _segments}), do: true
+  defp bits?({:ptuple, _size, patterns}), do: Enum.any?(patterns, &bits?/1)
+  defp bits?({:plist, patterns, tail}), do: Enum.any?(patterns, &bits?/1) or bits?(tail)
+  defp bits?({:pmap, pairs}), do: Enum.any?(pairs, fn {_key, pattern} -> bits?(pattern) end)
+  defp bits?({:pprefix, _text, rest}), do: bits?(rest)
+  defp bits?({:pboth, one, other}), do: bits?(one) or bits?(other)
+  defp bits?(_other), do: false
+
+  # The names of the context that a guard reads.
+  defp read_by({:context, name}), do: [name]
+
+  defp read_by({kind, parts}) when kind in [:tuple, :list, :range] and is_list(parts),
+    do: Enum.flat_map(parts, &read_by/1)
+
+  defp read_by({:op1, _operator, operand}), do: read_by(operand)
+  defp read_by({:field, operand, _name}), do: read_by(operand)
+  defp read_by({:op2, _operator, left, right}), do: read_by(left) ++ read_by(right)
+
+  defp read_by({kind, left, right}) when kind in [:and, :or, :when],
+    do: read_by(left) ++ read_by(right)
+
+  defp read_by(_other), do: []
 
   defp called(nodes, kind) do
     Enum.sort(for {^kind, name, arguments} <- nodes, uniq: true, do: {name, length(arguments)})
