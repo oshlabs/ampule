@@ -6,6 +6,9 @@ defmodule Ampule.Test.GeneratorsTest do
   use ExUnit.Case, async: true
 
   alias Ampule.Limits
+  alias Ampule.Program
+  alias Ampule.Symbol
+  alias Ampule.Test.Blocks
   alias Ampule.Test.Generators
   alias Ampule.Test.Host
   alias Ampule.Test.Toolbox
@@ -47,6 +50,8 @@ defmodule Ampule.Test.GeneratorsTest do
     "a function with several clauses",
     "a guard",
     "a guard with alternatives",
+    "a handler",
+    "a handler without the value of its event",
     "a list",
     "a list in a guard",
     "a list with a tail",
@@ -240,6 +245,125 @@ defmodule Ampule.Test.GeneratorsTest do
     end
   end
 
+  describe "script/0 with event/0" do
+    test "gives runs that an event reaches, and handlers that get somewhere" do
+      scripts = Generators.sample(Generators.script(), 300, 7)
+      events = Generators.sample(Generators.event(), 300, 7)
+
+      ends =
+        for {source, {event, value}} <- Enum.zip(scripts, events) do
+          program = compile!(source)
+          handled? = Atom.to_string(event) in program.needs.events
+
+          case Ampule.run(program, limits: [run_steps: 20_000], context: Toolbox.context()) do
+            {:waiting, _request, run} -> taken(Ampule.signal(run, event, value), handled?)
+            _no_wait -> :no_wait
+          end
+        end
+
+      counts = Enum.frequencies(ends)
+
+      assert Enum.sort(Map.keys(counts)) == [
+               :bad_event,
+               :handler_done,
+               :handler_failed,
+               :handler_paused,
+               :handler_waits,
+               :no_handler,
+               :no_wait
+             ]
+
+      # One run in three waits where the event reaches it, and half of those
+      # have a handler for it that runs.
+      assert counts.no_wait < 220
+      assert counts.handler_waits > 15
+      assert counts.no_handler > 15
+      assert counts.bad_event > 5
+    end
+
+    test "gives every event, with values that it takes and values that it does not" do
+      events = Generators.sample(Generators.event(), 300, 7)
+      program = compile!(~S|ask("a")|)
+      {:waiting, _request, run} = Ampule.run(program, context: Toolbox.context())
+
+      taken =
+        for {event, value} <- events, uniq: true do
+          case Ampule.signal(run, event, value) do
+            {:done, nil, _run} -> {event, :taken}
+            {:error, %{reason: :bad_event}, _run} -> {event, :refused}
+          end
+        end
+
+      assert Enum.sort(taken) ==
+               [poke: :refused, poke: :taken, stop: :refused, stop: :taken] ++
+                 [tick: :refused, tick: :taken]
+
+      refused =
+        Enum.count(events, fn {event, value} ->
+          match?({:error, _error, _run}, Ampule.signal(run, event, value))
+        end)
+
+      assert refused in 30..100
+    end
+  end
+
+  describe "blocks/0" do
+    test "gives scripts that compile, with blocks of every kind and handlers" do
+      programs =
+        for source <- Generators.sample(Generators.blocks(), 100, 7) do
+          compile!(source, Blocks.dialect())
+        end
+
+      kinds =
+        for program <- programs, entry <- Program.entries(program), uniq: true do
+          case entry do
+            {name, %Symbol{}} -> {name, :script_atom}
+            {name, key} when is_binary(key) -> {name, :text}
+            {name, key} when is_integer(key) -> {name, :number}
+            {name, key} when is_atom(key) -> {name, :atom}
+            name -> name
+          end
+        end
+
+      assert Enum.sort(kinds) ==
+               [:main, {:mode, :atom}, {:mode, :script_atom}, {:route, :text}, {:step, :number}]
+
+      assert programs |> Enum.map(&length(Program.entries(&1))) |> Enum.uniq() |> Enum.sort() ==
+               [1, 2, 3, 4]
+
+      used = for program <- programs, operation <- operations(program), uniq: true, do: operation
+
+      assert ["a block", "a block without a key", "a handler"] -- used == []
+      assert @operations -- used == []
+    end
+
+    test "gives blocks that end in many ways" do
+      ends =
+        for source <- Generators.sample(Generators.blocks(), 60, 7),
+            program = compile!(source, Blocks.dialect()),
+            entry <- Program.entries(program) do
+          outcome =
+            Ampule.run(program,
+              entry: entry,
+              limits: [run_steps: 20_000],
+              context: Toolbox.context()
+            )
+
+          case Host.drive(outcome) do
+            {:done, _value, _run} -> :done
+            {:paused, _why, _run} -> :paused
+            {:error, _error, _run} -> :error
+          end
+        end
+
+      counts = Enum.frequencies(ends)
+
+      assert counts.done > length(ends) / 10
+      assert counts.paused > length(ends) / 10
+      assert counts.error > length(ends) / 10
+    end
+  end
+
   describe "expression/0" do
     test "gives scripts without mistakes of kind" do
       scripts = Generators.sample(Generators.expression(), 300, 2)
@@ -264,10 +388,13 @@ defmodule Ampule.Test.GeneratorsTest do
           operation
         end
 
+      # A function value that calls a function value last, in an expression of
+      # the main flow, makes a tail call there.
       assert @operations -- used == [
                "a call",
                "a call in tail position",
-               "a call of a function value in tail position",
+               "a handler",
+               "a handler without the value of its event",
                "a value of the context",
                "a value of the context in a guard",
                "raise"
@@ -326,8 +453,16 @@ defmodule Ampule.Test.GeneratorsTest do
     end
   end
 
-  defp compile!(source) do
-    case Ampule.compile(source, Toolbox) do
+  # What an event did to a run that waited.
+  defp taken({:done, nil, _run}, false), do: :no_handler
+  defp taken({:error, %{reason: :bad_event}, _run}, _handled?), do: :bad_event
+  defp taken({:waiting, _request, _run}, true), do: :handler_waits
+  defp taken({:done, _value, _run}, true), do: :handler_done
+  defp taken({:paused, _why, _run}, true), do: :handler_paused
+  defp taken({:error, _error, _run}, true), do: :handler_failed
+
+  defp compile!(source, dialect \\ Toolbox) do
+    case Ampule.compile(source, dialect) do
       {:ok, program} -> program
       {:error, [diagnostic]} -> flunk(Ampule.Diagnostic.format(diagnostic) <> "\n\n" <> source)
     end
@@ -337,7 +472,8 @@ defmodule Ampule.Test.GeneratorsTest do
   defp operations(program) do
     # The code of the library that a program calls comes after the code of its
     # script, and is not what the script wrote.
-    {nodes, functions, {script_nodes, script_functions, _library}, _names} = program.code
+    {nodes, functions, layout, _names} = program.code
+    {script_nodes, script_functions, _library, blocks, handlers} = layout
 
     of_nodes =
       for node <- nodes |> Tuple.to_list() |> Enum.take(script_nodes),
@@ -351,7 +487,20 @@ defmodule Ampule.Test.GeneratorsTest do
         operation
       end
 
-    Enum.uniq(of_nodes ++ of_functions)
+    Enum.uniq(of_nodes ++ of_functions ++ starts(blocks, handlers, functions))
+  end
+
+  # The blocks and the handlers of a script.
+  defp starts(blocks, handlers, functions) do
+    for({_name, key, _index} <- blocks) do
+      if key == nil, do: "a block without a key", else: "a block"
+    end ++
+      for {_event, index} <- handlers do
+        case elem(functions, index) do
+          {0, _clauses} -> "a handler without the value of its event"
+          {1, _clauses} -> "a handler"
+        end
+      end
   end
 
   # A function of the library that is written in the language of scripts is

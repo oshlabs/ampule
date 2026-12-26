@@ -20,7 +20,9 @@ stored as a small binary and finished later, in another VM. A script has a libra
 names of Elixir: `String`, `Integer`, `Float`, `List`, `Tuple`, `Map`, `Keyword` and `Enum`, each
 function priced by the size of its work. A dialect can share structs of the application with its
 scripts: a script reads, matches, builds and changes them, and the application is handed real
-structs that its own rule has checked. Events and script modules come with the next milestones.
+structs that its own rule has checked. A dialect can say that its scripts are made of blocks, such
+as `route "internal" do ... end`, and declare events, such as a hangup, that the host tells a run
+while it waits. Script modules come with the next milestone.
 
 ```elixir
 defmodule MyApp.Dialplan do
@@ -165,6 +167,70 @@ that a script makes. So the code of the application can use what it is handed as
 | `@call.id` | `a script cannot look into a MyApp.Call` |
 | `%MyApp.Call{id: 1}` | `a script cannot build or change a MyApp.Call in this dialect`, when it is compiled |
 
+A dialect can say that its scripts are made of blocks, and the host says at which block a run
+starts. It can declare events, which the host tells a run that waits. A script reacts with a
+handler, which takes the run over: the wait is dropped, the rest of the block never runs, and what
+the handler does is what the run does from there on.
+
+```elixir
+defmodule MyApp.Switchboard do
+  use Ampule.Dialect
+
+  @doc "What is done with a call for one department."
+  entry route(department :: text(max: 32))
+
+  @doc "The caller hung up."
+  defevent hangup(cause :: :caller_left | :network)
+
+  @doc "Rings a phone, and says how that ended."
+  defeffect ring(phone :: text(max: 32)) :: :answered | :busy
+
+  @doc "Writes a line to the log of the call."
+  defeffect log(line :: text(max: 200)) :: :ok
+end
+
+source = ~S"""
+route "sales" do
+  case ring("desk") do
+    :answered -> "answered"
+    :busy -> "busy"
+  end
+end
+
+route "support" do
+  ring "helpdesk"
+end
+
+on :hangup, cause do
+  log "the call ended: #{cause}"
+  "gone"
+end
+"""
+
+{:ok, program} = Ampule.compile(source, MyApp.Switchboard)
+[route: "sales", route: "support"] = Ampule.Program.entries(program)
+
+# The phone rings, and the caller hangs up.
+{:waiting, %Ampule.Request{effect: :ring, args: ["desk"]}, run} =
+  Ampule.run(program, entry: {:route, "sales"})
+
+{:waiting, %Ampule.Request{effect: :log, args: ["the call ended: caller_left"]}, run} =
+  Ampule.signal(run, :hangup, :caller_left)
+
+{:done, "gone", _run} = Ampule.resume(run, :ok)
+```
+
+An event is taken only while a run waits, so no two pieces of a script ever run at the same time.
+A report from inside a handler says where the script was waiting when the event arrived:
+
+```text
+waiting for the host to answer log/1
+    script:13:3: in the handler on :hangup
+    which handles an event that arrived
+    while the script was waiting at script:2, in route "sales"
+    variables there: cause = :caller_left
+```
+
 ## Development
 
 Ampule is developed on Elixir 1.20 and Erlang/OTP 29.
@@ -194,7 +260,7 @@ starts only by hand. The comment at its top says how to make it run for every pu
 | `lib/` | The library. |
 | `test/` | Unit tests, doctests and property tests, laid out like `lib/`. |
 | `test/fuzz/` | Fuzz tests. Each is a property that runs once for each seed and is tagged `:fuzz`. |
-| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. `Ampule.Test.Dialplan` is a dialect with structs, `Ampule.Test.StructGenerators` makes scripts and terms of a host for it, and `Ampule.Test.Intact` says whether what a script handed to the host is something the host could have made. |
+| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. `Ampule.Test.Dialplan` is a dialect with structs, `Ampule.Test.StructGenerators` makes scripts and terms of a host for it, and `Ampule.Test.Intact` says whether what a script handed to the host is something the host could have made. `Ampule.Test.Blocks` is the toolbox with entries, for scripts that are made of blocks. `MyPBX.Dialplan` is the dialect of section 4 of the design, which `test/ampule/dialplan_test.exs` runs from its start to its end. |
 | `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
 | `docs/` | The design and the plan. |
 

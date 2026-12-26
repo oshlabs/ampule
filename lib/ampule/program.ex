@@ -28,6 +28,26 @@ defmodule Ampule.Program do
   run names that program by its hash, so the host keeps the programs of its runs:
   `dump/1` turns one into a binary, and `load/3` turns the binary back.
 
+  ## Blocks
+
+  In a dialect with entries a script is made of blocks, and a run starts at one of
+  them. `entries/1` lists the blocks of a program, as `Ampule.run/2` takes them:
+
+      iex> dialect = %Ampule.Dialect{entries: [%{name: :route, key: {:name, {:text, 64}}, doc: nil}]}
+      iex> source = ~S\"""
+      ...> route "internal" do
+      ...>   "ring the desk"
+      ...> end
+      ...>
+      ...> route "support" do
+      ...>   "wait in the queue"
+      ...> end
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, dialect)
+      iex> Ampule.Program.entries(program)
+      [route: "internal", route: "support"]
+      iex> {:done, "wait in the queue", _run} = Ampule.run(program, entry: {:route, "support"})
+
   A stored program does not depend on the text of its script being compiled again,
   which a later version of Ampule or of Elixir may do differently. It does not hold
   the dialect either. It keeps the names of what it uses, and `load/3` puts them
@@ -72,8 +92,10 @@ defmodule Ampule.Program do
   What a program uses of its dialect: the features of the language whose constructs
   are in it, the modules of the library that it calls, the commands and the effects
   that it calls, each with the number of arguments of a call, the names of the
-  context that it reads, and the structs that it names, each with the fields that
-  it names of it and whether it builds or changes one.
+  context that it reads, the structs that it names, each with the fields that
+  it names of it and whether it builds or changes one, the events that it has a
+  handler for, and the entries that it has a block of, each with whether those
+  blocks have a key.
 
   A program runs in any dialect that has all of these.
   """
@@ -83,15 +105,18 @@ defmodule Ampule.Program do
           commands: [{String.t(), non_neg_integer}],
           effects: [{String.t(), non_neg_integer}],
           context: [String.t()],
-          structs: [{String.t(), [String.t()], boolean}]
+          structs: [{String.t(), [String.t()], boolean}],
+          events: [String.t()],
+          entries: [{String.t(), boolean}]
         }
 
   @typedoc ~S"""
   Something that a stored program uses and the dialect does not have: a feature of
   the language, a module of the library, a command or an effect with the number of
   arguments of a call, a name of the context, a struct, a field of a struct that a
-  script can read, the leave to build a struct, or, in a dialect whose scripts
-  cannot make up atoms, an atom.
+  script can read, the leave to build a struct, an event, an entry whose blocks
+  are written with a key or without one as the program has them, or, in a dialect
+  whose scripts cannot make up atoms, an atom.
   """
   @type missing ::
           {:feature, Dialect.feature()}
@@ -102,6 +127,8 @@ defmodule Ampule.Program do
           | {:struct, String.t()}
           | {:field, String.t(), String.t()}
           | {:build, String.t()}
+          | {:event, String.t()}
+          | {:entry, String.t()}
           | {:atom, String.t()}
 
   @typedoc ~S"""
@@ -174,7 +201,7 @@ defmodule Ampule.Program do
   # script uses. The functions of the library that a program brings along are
   # code of Ampule's own: they are written with every feature, whatever the
   # dialect has.
-  defp needs({nodes, functions, {script_nodes, script_functions, names}}) do
+  defp needs({nodes, functions, {script_nodes, script_functions, names, blocks, handlers}}) do
     all = Tuple.to_list(nodes)
     nodes = Enum.take(all, script_nodes)
     functions = functions |> Tuple.to_list() |> Enum.take(script_functions)
@@ -185,31 +212,38 @@ defmodule Ampule.Program do
       for({:match, pattern, _value} <- nodes, do: pattern) ++
         for {patterns, _guard, _body} <- clauses, pattern <- List.wrap(patterns), do: pattern
 
-    features =
-      for {feature, true} <- [
-            if: Enum.any?(nodes, &match?({:if, _condition, _then, _otherwise}, &1)),
-            case: Enum.any?(nodes, &match?({:case, _subject, _clauses}, &1)),
-            with: Enum.any?(nodes, &match?({:with, _steps, _body, _clauses}, &1)),
-            fn: made != [],
-            # Function 0 is the main flow. The others are those of def and of fn.
-            def: length(functions) - 1 > length(made),
-            raise: Enum.any?(nodes, &match?({:op1, :raise, _text}, &1)),
-            bits:
-              Enum.any?(nodes, &match?({:bits, _nodes, _segments}, &1)) or
-                Enum.any?(patterns, &bits?/1)
-          ],
-          do: feature
-
+    # Function 0 is the main flow. The others are those of def and of fn, the
+    # blocks and the handlers.
+    defined = length(functions) - 1 - length(blocks) - length(handlers) - length(made)
     in_guards = for {_patterns, guard, _body} <- clauses, name <- read_by(guard), do: name
 
     %{
-      features: features,
+      features: features(nodes, patterns, made != [], defined > 0),
       library: modules(nodes, script_functions, names),
       commands: called(all, :command),
       effects: called(all, :effect),
       context: Enum.sort(Enum.uniq(for({:context, name} <- all, do: name) ++ in_guards)),
-      structs: structs(nodes, patterns, for({_patterns, guard, _body} <- clauses, do: guard))
+      structs: structs(nodes, patterns, for({_patterns, guard, _body} <- clauses, do: guard)),
+      events: Enum.sort(for {event, _index} <- handlers, do: event),
+      entries: Enum.sort(for {name, key, _index} <- blocks, uniq: true, do: {name, key != nil})
     }
+  end
+
+  # The features that the code of the script uses, in the order of the list of
+  # all of them.
+  defp features(nodes, patterns, fn?, def?) do
+    for {feature, true} <- [
+          if: Enum.any?(nodes, &match?({:if, _condition, _then, _otherwise}, &1)),
+          case: Enum.any?(nodes, &match?({:case, _subject, _clauses}, &1)),
+          with: Enum.any?(nodes, &match?({:with, _steps, _body, _clauses}, &1)),
+          fn: fn?,
+          def: def?,
+          raise: Enum.any?(nodes, &match?({:op1, :raise, _text}, &1)),
+          bits:
+            Enum.any?(nodes, &match?({:bits, _nodes, _segments}, &1)) or
+              Enum.any?(patterns, &bits?/1)
+        ],
+        do: feature
   end
 
   # The structs that the code names, each with the fields that it names of it
@@ -473,6 +507,7 @@ defmodule Ampule.Program do
         ) ++
         for(name <- needs.context, not is_map_key(context, name), do: {:context, name}) ++
         without(needs.structs, dialect) ++
+        starts(needs, dialect) ++
         undeclared(code, dialect)
 
     if missing == [], do: :ok, else: {:error, {:missing, missing}}
@@ -498,6 +533,19 @@ defmodule Ampule.Program do
       if(builds? and not build, do: [{:build, name}], else: [])
   end
 
+  # The events that the code has a handler for and the entries that it has a
+  # block of, which the dialect does not have. An entry is the same entry when
+  # its blocks have a key in both, or in neither.
+  defp starts(needs, dialect) do
+    events = Dialect.events(dialect)
+    entries = Dialect.entries(dialect)
+
+    for(event <- needs.events, not is_map_key(events, event), do: {:event, event}) ++
+      for {name, keyed?} <- needs.entries,
+          not match?(%{^name => type} when is_nil(type) != keyed?, entries),
+          do: {:entry, name}
+  end
+
   # The atoms of the code that a dialect with declared atoms does not have.
   defp undeclared(code, %{atoms: :declared} = dialect) do
     names = Dialect.names(dialect)
@@ -505,6 +553,90 @@ defmodule Ampule.Program do
   end
 
   defp undeclared(_code, _dialect), do: []
+
+  @doc ~S"""
+  The blocks of a program, in the order in which the script has them, as the option
+  `:entry` of `Ampule.run/2` takes them: `{name, key}` for a block with a key, and the
+  name alone for a block without one.
+
+  A key that is an atom is an atom of the vocabulary of the dialect, or an
+  `Ampule.Symbol` for a name that the vocabulary does not have. A program of a dialect
+  without entries has no blocks.
+
+  ## Examples
+
+      iex> dialect = %Ampule.Dialect{
+      ...>   entries: [
+      ...>     %{name: :main, key: nil, doc: nil},
+      ...>     %{name: :step, key: {:number, {:integer, 1, 9}}, doc: nil}
+      ...>   ]
+      ...> }
+      iex> source = "step 1 do\n  :one\nend\n\nmain do\n  :start\nend"
+      iex> {:ok, program} = Ampule.compile(source, dialect)
+      iex> Ampule.Program.entries(program)
+      [{:step, 1}, :main]
+      iex> {:ok, plain} = Ampule.compile("1 + 2", %Ampule.Dialect{})
+      iex> Ampule.Program.entries(plain)
+      []
+
+  """
+  @spec entries(t) :: [atom | {atom, String.t() | integer | atom | Ampule.Symbol.t()}]
+  def entries(%__MODULE__{code: {_nodes, _functions, layout, shared}, dialect: dialect}) do
+    {_script_nodes, _script_functions, _names, blocks, _handlers} = layout
+    known = Map.new(dialect.entries, &{Atom.to_string(&1.name), &1.name})
+
+    for {name, key, _index} <- blocks do
+      case key do
+        nil ->
+          Map.fetch!(known, name)
+
+        {:atom, atom} ->
+          {Map.fetch!(known, name), Map.get(shared, atom, %Ampule.Symbol{name: atom})}
+
+        key ->
+          {Map.fetch!(known, name), key}
+      end
+    end
+  end
+
+  @doc false
+  # The function that a run starts at: the main flow for nil, or the block that
+  # the host names as entries/1 lists it. Gives :error for a block that the
+  # program does not have.
+  @spec start(t, term) :: {:ok, non_neg_integer} | :error
+  def start(%__MODULE__{code: {_nodes, _functions, layout, _shared}}, entry) do
+    {_script_nodes, _script_functions, _names, blocks, _handlers} = layout
+
+    wanted =
+      case entry do
+        {name, key} when is_atom(name) -> {Atom.to_string(name), stored_key(key)}
+        name when is_atom(name) and not is_nil(name) -> {Atom.to_string(name), nil}
+        _other -> nil
+      end
+
+    case Enum.find(blocks, fn {name, key, _index} -> {name, key} == wanted end) do
+      {_name, _key, index} when wanted != nil -> {:ok, index}
+      _none -> :error
+    end
+  end
+
+  # A key as the code holds it.
+  defp stored_key(%Ampule.Symbol{name: name}), do: {:atom, name}
+  defp stored_key(key) when is_atom(key) and not is_nil(key), do: {:atom, Atom.to_string(key)}
+  defp stored_key(key), do: key
+
+  @doc false
+  # The function that handles an event, by the name of the event, or nil.
+  @spec handler(t, String.t()) :: non_neg_integer | nil
+  def handler(%__MODULE__{code: {_nodes, _functions, layout, _shared}}, event)
+      when is_binary(event) do
+    {_script_nodes, _script_functions, _names, _blocks, handlers} = layout
+
+    case List.keyfind(handlers, event, 0) do
+      {_event, index} -> index
+      nil -> nil
+    end
+  end
 
   @doc false
   @spec code(t) :: {nodes :: tuple, functions :: tuple, library :: tuple, names :: map}

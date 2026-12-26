@@ -91,11 +91,12 @@ defmodule Ampule.Run do
   @doc false
   # A run that has not worked on its script yet. The context is what the host
   # gave it, by name, in the form a script holds values in. The steps are what
-  # taking the context in has cost.
-  @spec new(Program.t(), Limits.t(), map, non_neg_integer) :: t
-  def new(%Program{} = program, %Limits{} = limits, context, steps)
-      when is_map(context) and is_integer(steps) do
-    machine = Machine.start(Program.code(program))
+  # taking the context in has cost. It starts at the main flow, or at the
+  # function of a block.
+  @spec new(Program.t(), Limits.t(), map, non_neg_integer, non_neg_integer) :: t
+  def new(%Program{} = program, %Limits{} = limits, context, steps, start \\ 0)
+      when is_map(context) and is_integer(steps) and is_integer(start) do
+    machine = Machine.start(Program.code(program), start)
 
     %__MODULE__{
       program: program,

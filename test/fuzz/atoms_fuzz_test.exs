@@ -7,6 +7,10 @@ defmodule Ampule.AtomsFuzzTest do
   # have rewritten. None of these names may become an atom, whether the script
   # compiles, is refused, runs or fails.
   #
+  # Blocks and handlers add places: the key of a block, the event of a handler
+  # and the variable for its value. A host names a block when it starts a run,
+  # and sends an event with a value.
+  #
   # Each script is run twice, with one name and then with another, and the
   # atoms are counted around the second run: the first run loads the modules
   # that are used and makes what atoms they make.
@@ -17,12 +21,15 @@ defmodule Ampule.AtomsFuzzTest do
 
   alias Ampule.Diagnostic
   alias Ampule.Dialect
+  alias Ampule.Program
   alias Ampule.Render
   alias Ampule.Report
   alias Ampule.Symbol
+  alias Ampule.Test.Blocks
   alias Ampule.Test.Dialplan
   alias Ampule.Test.Fuzz
   alias Ampule.Test.StructGenerators
+  alias Ampule.Test.Toolbox
 
   @moduletag :fuzz
   @moduletag timeout: :infinity
@@ -53,23 +60,146 @@ defmodule Ampule.AtomsFuzzTest do
   end
 
   test "the test notices an atom that is made" do
+    # What Ampule must never do with a name of a script.
+    mint = &String.to_atom/1
+
     template = StructGenerators.preamble() <> "v = :NAME"
     assert counted(template) == :same
-    assert counted(template, &String.to_atom/1) == :more
+    assert counted(template, &{exercise(&1, &2), mint.(&2)}) == :more
+
+    block = ~s|mode :NAME do\n  ask("a")\nend|
+    assert counted(block, &blocks/2) == :same
+    assert counted(block, &{blocks(&1, &2), mint.(&2)}) == :more
+  end
+
+  # Scripts of blocks and handlers, each with a name in one place.
+  @blocks [
+    ~s|mode :NAME do\n  ask("a")\nend|,
+    ~s|mode :"NAME and more" do\n  [:NAME, ask("NAME")]\nend|,
+    ~s|mode :NAME do\n  NAME = 1\n  NAME + ask(1)\nend|,
+    ~s|route "NAME" do\n  ask("NAME")\nend\n\nmode :NAME do\n  notify(:NAME)\nend|,
+    ~s|main do\n  ask("a")\nend\n\non :poke, NAME do\n  [NAME, :NAME, ask("b")]\nend|,
+    ~s|main do\n  ask("a")\nend\n\non :poke, what do\n  %{NAME: what}.other\nend|,
+    ~s|main do\n  ask("a")\nend\n\non :tick do\n  raise "NAME"\nend\n\non :stop do\n  :NAME\nend|,
+    ~s|def NAME(x), do: ask(x)\n\nstep 1 do\n  NAME("a")\nend\n\non :stop do\n  NAME(:NAME)\nend|,
+    ~s|main do\n  f = fn :NAME -> ask("a") end\n  f.(:NAME)\n  f.(1)\nend|,
+    ~s|NAME do\n  1\nend|,
+    ~s|NAME :key do\n  1\nend|,
+    ~s|mode NAME do\n  1\nend|,
+    ~s|mode :NAME, :NAME do\n  1\nend|,
+    ~s|mode :NAME do\n  1\nend\n\nmode :NAME do\n  2\nend|,
+    ~s|step :NAME do\n  1\nend|,
+    ~s|route :NAME do\n  1\nend|,
+    ~s|main do\n  1\nend\n\non :NAME do\n  1\nend|,
+    ~s|main do\n  1\nend\n\non :NAME, NAME do\n  1\nend|,
+    ~s|main do\n  1\nend\n\non :poke, :NAME do\n  1\nend|,
+    ~s|main do\n  1\nend\n\non NAME do\n  1\nend|,
+    ~s|main do\n  mode(:NAME)\nend|,
+    ~s|main do\n  NAME()\nend|,
+    ~s|def mode(NAME), do: NAME\n\nmain do\n  1\nend|,
+    ~s|main do\n  on :NAME do\n    1\n  end\nend|,
+    ~s|NAME = 1|
+  ]
+
+  test "no name of a block, of a key or of an event becomes an atom" do
+    ends =
+      for script <- @blocks do
+        assert counted(script, &blocks/2) == :same, script
+        script |> blocks(fresh("ending")) |> String.split(":", parts: 2) |> hd()
+      end
+
+    assert Enum.frequencies(ends) == %{"refused" => 16, "ran" => 9}
   end
 
   # Whether there are as many atoms after a script as before it.
-  defp counted(template, also \\ fn _name -> :ok end) do
-    exercise(template, fresh("warm"))
-    also.(fresh("warm"))
+  defp counted(template, exercise \\ &exercise/2) do
+    exercise.(template, fresh("warm"))
     before = :erlang.system_info(:atom_count)
-    name = fresh("fresh")
-    exercise(template, name)
-    also.(name)
+    exercise.(template, fresh("fresh"))
     if :erlang.system_info(:atom_count) == before, do: :same, else: :more
   end
 
   defp fresh(tag), do: "#{tag}#{System.unique_integer([:positive])}x"
+
+  # Everything that is done with a script of blocks and makes text out of it:
+  # compiling it, storing and loading the program, asking for a block that it
+  # has not, running each block that it has, sending events with the name in
+  # their values, storing the run inside the handler, and the reports.
+  defp blocks(template, name) do
+    source = StructGenerators.named(template, name)
+    dialect = Blocks.dialect()
+
+    case Ampule.compile(source, dialect, file: "atoms.amp") do
+      {:error, [diagnostic]} ->
+        "refused: " <> Diagnostic.format(diagnostic)
+
+      {:ok, program} ->
+        stored = Program.dump(program)
+        {:ok, program} = Program.load(stored, dialect)
+        {:error, _refusal} = Program.load(renamed(stored, name), dialect)
+        asked = [{:mode, %Symbol{name: name <> "?"}}, {:route, name <> "?"}, {:step, 5}, :main]
+
+        "ran: " <>
+          Enum.map_join(asked -- Program.entries(program), &not_there(program, &1)) <>
+          Enum.map_join(Program.entries(program), &started(program, &1, source, name))
+    end
+  end
+
+  defp not_there(program, entry) do
+    Ampule.run(program, entry: entry, context: Toolbox.context())
+    flunk("the program has no block #{inspect(entry)}, and a run started there")
+  rescue
+    error in ArgumentError -> error.message
+  end
+
+  defp started(program, entry, source, name) do
+    symbol = %Symbol{name: name}
+    events = [poke: symbol, poke: %{symbol => [name]}, tick: symbol, tick: 3, stop: nil]
+
+    case Ampule.run(program, entry: entry, context: Toolbox.context(), steps: 5_000) do
+      {:waiting, _request, run} = outcome ->
+        shown(outcome, source) <>
+          Enum.map_join(events, fn {event, value} ->
+            run |> Ampule.signal(event, value) |> handled(program) |> shown(source)
+          end)
+
+      outcome ->
+        shown(outcome, source)
+    end
+  end
+
+  # A run that goes on inside a handler is stored and loaded there.
+  defp handled({kind, what, run}, program) when kind in [:waiting, :paused] do
+    {:ok, snapshot} = Ampule.dump(run)
+    {:ok, loaded} = Ampule.load(snapshot, program)
+    {kind, what, loaded}
+  end
+
+  defp handled(outcome, _program), do: outcome
+
+  defp shown({:done, value, run}, _source) do
+    shared = Dialect.shared(Blocks.dialect())
+    Render.text(value, 200, shared) <> Report.format(Ampule.where(run))
+  end
+
+  defp shown({:error, error, _run}, source),
+    do: Report.format(error.report, source: source, host: true)
+
+  defp shown({_kind, _what, run}, source), do: Report.format(Ampule.where(run), source: source)
+
+  # A stored program with the name for each of its blocks and for the event of
+  # each of its handlers, and with the hash of that.
+  defp renamed(<<"AMPP", 1, _hash::binary-size(32), body::binary>>, name) do
+    {file, {nodes, functions, layout}, debug} = :erlang.binary_to_term(body)
+    {script_nodes, script_functions, names, blocks, handlers} = layout
+    blocks = for {_name, key, index} <- blocks, do: {name, key, index}
+    handlers = for {_event, index} <- handlers, do: {name, index}
+    code = {nodes, functions, {script_nodes, script_functions, names, blocks, handlers}}
+    hash = :crypto.hash(:sha256, :erlang.term_to_binary({1, code}, minor_version: 2))
+
+    <<"AMPP", 1, hash::binary,
+      :erlang.term_to_binary({file, code, debug}, minor_version: 2)::binary>>
+  end
 
   # Everything that is done with a script and makes text out of it: compiling
   # it, running it with a host that answers with the name, storing and loading

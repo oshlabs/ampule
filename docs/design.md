@@ -212,6 +212,8 @@ If the caller hangs up while the phone rings, the host tells the waiting run. Th
   Ampule.signal(run, :hangup, :caller_left)
 ```
 
+**Built.** This section is a test of the library, `test/ampule/dialplan_test.exs`: the dialect of 4.1, the script of 4.2 and the calls of 4.3 to 4.5, as they stand here. The dialect of the test has one line more, an `expose` for `SIP.Params`, because the `SIP.URI` of the tests keeps its parameters in a struct of its own. The run of 4.4, which holds that URI, is stored as 684 bytes, and the run inside the handler as 325. In a second test the call is stored while the phone rings, the caller hangs up in a second Erlang VM, which stores the run inside the handler, and the first VM loads that and finishes it.
+
 ### 4.6 When something is wrong
 
 The scripts of the trial differ a little from the one above: they have a main flow, and `ring` takes its time limit as a plain number.
@@ -421,6 +423,8 @@ names = Enum.map(candidates, & &1.name)
 
 **A call in tail position does not deepen the stack.** A call is in tail position when its result is the result of the function: the last expression of a body or of a branch of `if`, `case`, `cond` or `with`. A loop written that way runs for as many rounds as the step budget allows, in constant memory. Calls that are not in tail position can be nested at most 10,000 deep. Deeper nesting is a script error.
 
+**The last call of the main flow, of a block or of a handler keeps its frame. (B97)** These three are not functions that something returns from: the result of the last statement is the result of the run. The frame of that one call is how a report knows the block or the handler that a run is in, and how a result that cannot leave is reported at the last statement. A function value that is written there is a function of its own, and a call in tail position inside it leaves no frame.
+
 **Measured.** 20 million steps of tail recursion ran in constant memory, and a paused loop was stored as 74 bytes after 5 million steps. Honest recursion 5,000 deep works. In one trial version, a loop written with `case` stopped at the depth limit because the branch left a frame behind. The compiler must therefore mark tail positions itself, and a test runs a long loop through every branching construct.
 
 **Not in the trial:** several clauses, guards and `&`. Of these, `&` and `fn` with several clauses were not discussed. **(P1)**
@@ -458,9 +462,11 @@ case review(doc, "prepress") do
 end
 ```
 
-In a dialect that declares entries, a script has no main flow. It consists of entry blocks such as `route "internal" do ... end`, and the host says which one to start (section 6.8). **(P2)**
+In a dialect that declares entries, a script has no main flow. It consists of entry blocks such as `route "internal" do ... end`, and the host says which one to start (section 6.8). **(P2)** A statement outside of a block is a compile error there: `this stands outside of a block, and a script of this dialect has no main flow`. The value of the last statement of a block is the result of a run that started at it.
 
-Functions are visible in the whole script, whatever the order. A handler does not see the variables of the main flow or of an entry block (section 8.5).
+Functions are visible in the whole script, whatever the order. A handler does not see the variables of the main flow or of an entry block (section 8.5), and a block does not see those of another block.
+
+A handler stands at the top level of a script, like a function, and like a definition it is not a statement. A dialect with a main flow has handlers too: events and entries are declared apart. **(B87)**
 
 ### 5.9 Script modules
 
@@ -701,7 +707,7 @@ For each command Ampule also generates the `@spec` of the function. In it a para
 
 The vocabulary of a dialect is derived, so that it is not typed twice:
 
-- atoms written in the types of commands, effects, events and the context;
+- atoms written in the types of commands, effects, events, entries and the context;
 - the names of the fields of exposed structs that a script can read, and the atoms among the default values of all their fields; **(B75)**
 - the names of events;
 - and what the dialect lists with `vocabulary [:udp, :tcp, :tls]`.
@@ -776,13 +782,17 @@ entry route(name :: text)
 
 With this line, a script of the dialect consists of blocks such as `route "internal" do ... end`. **(P2)**
 
-- The value after the name is the key of the block. It is written out in the script: a text, a number or an atom. Each key can be used once.
-- The host starts a run at one block: `Ampule.run(program, entry: {:route, "internal"})`. `Ampule.Program.entries/1` lists the blocks a program has.
-- `entry main()` declares a block without a key.
+- The value after the name is the key of the block. It is written out in the script: a text, a whole number or an atom. Each key can be used once.
+- **The key has a type that a script can write out: (B88)** `text`, whole numbers, `atom`, atoms that are listed such as `:inbound | :outbound`, or a union of those. The key that a script writes is checked against it when the script is compiled: `the key of a step block is a whole number from -5 to 5, and this is :night`. A whole number needs no range here, unlike a parameter of a command, because the key stands in the text of the script.
+- The host starts a run at one block: `Ampule.run(program, entry: {:route, "internal"})`. `Ampule.Program.entries/1` lists the blocks a program has, in the order of the script and in the form that `entry:` takes. A key that is an atom is an atom of the vocabulary, or an `Ampule.Symbol` for a name that the vocabulary does not have, so listing the blocks of a script makes no atom. **(B94)**
+- **No block is started when none is named. (B93)** `run/2` without `entry:` raises for a program of blocks, and so does an entry that the program does not have. The message lists the blocks that it has.
+- `entry main()` declares a block without a key, which a script has once: `main do ... end`, started with `entry: :main`.
 - A dialect can declare several entries.
 - A dialect without entries has scripts with a main flow (section 5.8).
+- **The name of an entry is written like the name of a function. (B89)** A script writes it before a block, where it could write a call. So it has no `?` or `!` at its end, is no word of the language, and is not the name of a command or of an effect.
+- A report names a block by its name and its key, as in `route "internal"`, with a key of more than 40 bytes cut.
 
-Blocks cannot call each other. What two blocks share goes into a function.
+Blocks cannot call each other. What two blocks share goes into a function. A call of a block is a compile error, and so is a function with the name of an entry, so `route "internal"` is a block wherever a script has it. **(B90)**
 
 **Not in the trial.** The first proposal of the discussion showed this form as `handler route(name)`. The trial ran scripts with a main flow only.
 
@@ -794,6 +804,11 @@ defevent hangup(cause :: atom)
 ```
 
 An event is something the host can tell a run while the run waits. A script reacts with a handler, `on :hangup, cause do ... end`. The value that comes with the event is checked at the door and against the declared type. A handler for an event that the dialect does not declare is a compile error with a suggestion.
+
+- **An event comes with one value, or with none:** `defevent deadline()`. Several values go into a tuple or a map. Any type of a signature can be the type of the value.
+- **A handler takes the value in a variable, or leaves it out: (B86)** `on :hangup, cause do` or `on :hangup do`. A pattern in that place is a compile error. With a pattern, a value that does not match would be an error of the run or an event that nobody handles, and the script says neither. What the value is can be looked at inside the handler, with `case`.
+- **A script has one handler for an event at the most.** A second one is a compile error that names the line of the first.
+- The names of events join the vocabulary (section 6.5).
 
 Section 8.5 describes what happens when an event arrives. In the first version a handler takes over the run. Handlers that run on the side and return to the wait are declared with `mode: :side` and come later.
 
@@ -889,11 +904,13 @@ A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use 
 | `warnings` | diagnostics that did not stop the compilation |
 | `format` | the version of the stored form |
 
-What a program needs is read off its code: the features whose constructs are in it, among them `:with`, `:raise` and `:bits`, the commands and the effects that it calls, the modules of the library that it calls, the names of the context that it reads, and the structs that it names, each with the fields that it uses and whether it builds or changes one, in its nodes, its patterns and its guards. `unless` and `cond` are code of `if`, and `&` is code of `fn`.
+What a program needs is read off its code: the features whose constructs are in it, among them `:with`, `:raise` and `:bits`, the commands and the effects that it calls, the modules of the library that it calls, the names of the context that it reads, the structs that it names, each with the fields that it uses and whether it builds or changes one, in its nodes, its patterns and its guards, the events that it has handlers for, and the entries that it has blocks of, each with whether those blocks have keys. `unless` and `cond` are code of `if`, and `&` is code of `fn`.
+
+**The blocks and the handlers stand beside the code. (B85)** A block is a function without arguments, and a handler is one that takes the value of its event or nothing. The code lists each block with its name, its key and the number of its function, and each handler with its event. The list is part of what is hashed.
 
 **A stored program (B38)** holds the version of its form, the hash, the name of the file, the code with every atom as its name, and what error reports need. It does not hold the dialect or the limits. `Ampule.Program.load/3` is given the dialect, and links the code to it as compiling does. The functions of the library that are written in the script language are part of the stored code, as they were when the script was compiled. Those that are written in Elixir are named by the code, and a program that names one that is not there is refused.
 
-Loading a program is a border, like loading a snapshot (section 8.6). The binary is decoded without making an atom. Every node, pattern, clause and function of the code is checked for its form and for what it refers to, and what is written out in it against the limits. The hash is made again from the code and compared. What the program needs is compared with the dialect. A program that is refused comes with a reason: `:not_a_program`, `{:format, version}`, `{:damaged, why}` or `{:missing, list}`. For a struct, the list has `{:struct, name}` when the dialect does not expose it, `{:field, name, field}` when a script cannot read that field of it, and `{:build, name}` when a script can no longer build it. **(B82)** Nothing a stored program holds makes `load/3` raise.
+Loading a program is a border, like loading a snapshot (section 8.6). The binary is decoded without making an atom. Every node, pattern, clause and function of the code is checked for its form and for what it refers to, and what is written out in it against the limits. The hash is made again from the code and compared. What the program needs is compared with the dialect. A program that is refused comes with a reason: `:not_a_program`, `{:format, version}`, `{:damaged, why}` or `{:missing, list}`. For a struct, the list has `{:struct, name}` when the dialect does not expose it, `{:field, name, field}` when a script cannot read that field of it, and `{:build, name}` when a script can no longer build it. **(B82)** It has `{:event, name}` for an event that the dialect no longer declares, and `{:entry, name}` for an entry that it no longer declares or whose blocks are now written with a key where the program has them without one, or the other way round. **(B85)** Nothing a stored program holds makes `load/3` raise.
 
 **The hash is not a signature.** Whoever can change a stored program can make the hash of the changed code. What protects the host is the check of the code: code that passes it can do nothing that a script could not do, under the same limits. A host that must know that a program is the one it compiled keeps it where script authors cannot write, or keeps the text and compiles it again.
 
@@ -903,7 +920,7 @@ Loading a program is a border, like loading a snapshot (section 8.6). The binary
 
 - **The hash covers what the program does:** the nodes, the function table, the entries and handlers, and the names it needs from the dialect. It does not cover places in the text or names of variables. **(P11)** Formatting a script again or changing a comment gives the same hash, and any change of meaning gives another.
 - **Compiling is repeatable.** The same text, the same modules, the same dialect and the same Ampule version give the same program.
-- **A program lists what it needs from its dialect:** the commands and effects it calls with their number of arguments, the events it handles, the structs and fields it uses, the features, the context names, and its atoms when the dialect declares its atoms. When a stored program is loaded, the list is checked against the dialect as it is at that moment. **(P11)** A dialect can therefore grow while runs wait. Taking away or changing something that a stored program uses is reported when the program is loaded, with the list of what is missing.
+- **A program lists what it needs from its dialect:** the commands and effects it calls with their number of arguments, the events it handles, the entries whose blocks it has, the structs and fields it uses, the features, the context names, and its atoms when the dialect declares its atoms. When a stored program is loaded, the list is checked against the dialect as it is at that moment. **(P11)** A dialect can therefore grow while runs wait. Taking away or changing something that a stored program uses is reported when the program is loaded, with the list of what is missing.
 - **Atoms are stored as names.** A stored program and a stored run keep every atom as its name and give it its form again when loaded. The vocabulary can therefore change between storing and loading.
 - **The compiler gives every atom as its name, and the hash is made of that form.** **(B14)** A last pass, linking, gives each name its form in the dialect of the program: the Elixir atom for a name in the vocabulary, a script atom for any other. The same script has the same hash in every dialect, and the code that is hashed holds no atom that comes from a script. Linking can be undone, which is how a program is stored. For that, `:nil`, `:true` and `:false` compile to the same code as `nil`, `true` and `false`, which they are in Elixir. **(B39)**
 - **The hash is a SHA-256** over the code in Erlang's external term format, with the version of that format fixed and with the version of the form of the code. The code holds tuples, lists, numbers, text and a fixed set of atoms. It holds no maps, because the order of a map in that format is not fixed. **(B5)**
@@ -983,7 +1000,7 @@ Each of the first four returns an outcome:
 
 **Budgets pause, caps fail.** A run that has used up steps or a quota still has its whole state, so a host can look at where it stands and let it go on. A run that reaches a cap on size or depth has asked for something that cannot be done, and ends with an error. **(P14)**
 
-Options: `entry:` and `context:` and `limits:` for `run`, and `steps:` for every function that runs. Without `steps:` a call runs until the script needs the host or its budget is used up.
+Options: `entry:` and `context:` and `limits:` for `run`, and `steps:` for every function that runs. Without `steps:` a call runs until the script needs the host or its budget is used up. `entry:` names the block at which a run of a program of blocks starts (section 6.8). A program with a main flow takes no `entry:`.
 
 A call that makes no sense, such as answering a run that does not wait or starting at an entry the program does not have, raises `ArgumentError`. It is a mistake of the host developer and not of the script. **(P15)**
 
@@ -1057,6 +1074,14 @@ end
 - **There are no parallel branches.** When two things must happen at once, such as ringing two phones or running two preflight tools, one effect does that in the host and the script gets one combined answer.
 - **Events are paid from the same budget.**
 
+**Built. (B91, B95, B96)** `Ampule.signal(run, event, value, opts)` takes the name of the event as an atom. The value passes the door and is checked against the type of the event, as an answer is. An event without a value is sent without one.
+
+- **With a handler,** the run goes on in the handler, in the same call and for the steps that the call is given. What remained to be done is dropped, all of it. In its place stands one frame, which names the handler and keeps the place of the wait and up to 5 of the calls that led there, for reports. A run therefore does not grow with the events that it takes. A second event, while the handler waits, replaces the handler in the same way. The value of the last statement of the handler is the result of the run.
+- **Without a handler,** the run ends with `nil`.
+- **A value that the event does not take** ends the run with the error `:bad_event`, at the place where the script waits. The author of the script reads that the host sent a value that is not what the dialect declares, and the host developer is shown the value and the type (section 10.4). A run is a value, so the one that the host holds still waits: it can be sent the event again, or be answered.
+- **An event that the dialect does not declare, and an event for a run that does not wait,** are mistakes of the host and raise `ArgumentError`.
+- **An event costs a step for every part of its value,** and one step at the least. The steps, the quotas and the numbers of the requests go on from where they were, so the first request of a handler has the number after that of the wait that was dropped. The handler starts with no call open, and the depth of calls counts from there.
+
 **Measured.**
 
 | Test | Result |
@@ -1068,6 +1093,8 @@ end
 | Run parked on a review, stored in 141 bytes, deadline delivered in a second Erlang VM that was started separately | handler ran there |
 | Event that carries a process identifier, or a list of 300,000 elements | refused |
 | 20,000 random scripts with two random handlers each, events at random waits, 8,395 handler runs | no exception, nothing stopped from outside, slowest run 32 ms |
+
+**Tested.** The library has the first row as the test of section 4, the fifth as a test with two Erlang VMs, with a call that rings in place of the review, the sixth as unit tests, and the last as a fuzz test (section 12.3). Holding an event while a run computes is a job of the runner, and handlers on the side come later, so the second, the third and the fourth row have no test yet.
 
 ### 8.6 Snapshots
 
@@ -1097,6 +1124,7 @@ A snapshot holds the version of its format, the hash of the program, the state o
 
 - It is decoded with the `:safe` option. That alone is not enough: in the trial, `binary_to_term` with `:safe` still decoded a callable `&System.halt/0`.
 - So everything is checked: the format version, that the hash is the hash of the given program, that every node number exists and is of the right kind for its frame, that every value passes the door (which also puts atoms into their form and checks structs against their shape and the host's check), that the limits are limits (section 9.7), that the counters are numbers within them, and that the whole has no more parts than the limit. The run that is handed back is made anew from what was read.
+- **The frame of a block and the frame of a handler are checked like the others. (B91)** Such a frame is the last of what remains to be done, and nowhere else. It names a block or a handler of the program. That of a handler names a wait that is an effect, and at most 5 calls that are calls.
 - **A value is checked against the larger of two limits:** that of the run and that of the program. A run holds what its script writes out, which is within the limits that the program was compiled with, and what it makes, which is within its own. The two differ when the host gives one run limits of its own. **(B41)**
 - **The context is checked against the dialect as it is now.** A name that the dialect no longer declares is dropped. A name that the program reads must be there, with a value of its type.
 - **A compressed binary is refused.** Its size says nothing about the size of what it holds.
@@ -1536,6 +1564,12 @@ Section 4.6 shows the form. More messages of the trial:
 | A module that the loader does not have | `module Billing is not available` |
 | A private function of a module | `Routing.weight/2 is not defined or is private` |
 | A misspelt event | `event :hangpu is not part of this dialect, did you mean :hangup?` |
+| A second handler for an event | `there is a handler on :hangup already, at line 12` |
+| A pattern where a handler takes its value | `a handler takes the value of its event in a variable, as in on :hangup, value do ... end`, with the hint `what the value is can be looked at inside the handler, with case` |
+| A statement outside of a block | `this stands outside of a block, and a script of this dialect has no main flow` |
+| A key of the wrong kind | `the key of a step block is a whole number from -5 to 5, and this is :night` |
+| A block that is written twice | `the block route "internal" is written twice` |
+| A block that is called | `route is a block of this dialect, and a block cannot be called`, with the hint `what two blocks share goes into a function` |
 | A mistake inside a script module | the same messages, with the place in the module: `routing.amp:13:29` |
 
 ### 10.3 While a script runs
@@ -1550,7 +1584,7 @@ A run that fails returns `{:error, %Ampule.Error{}, run}`. The error has a `reas
 | `stack` | the calls that led there, nearest first. Repeated calls are folded, and at most 25 are kept. |
 | `more_calls` | how many calls there are beyond those 25 |
 | `variables` | the variables at that place, each as bounded text |
-| `waiting` | for an error inside a handler: where the script waited when the event came |
+| `waiting` | for a run inside a handler: where the script waited when the event came |
 | `hint` | a suggestion, such as the closest key of a map |
 | `host` | for the host developer only (10.4) |
 
@@ -1594,6 +1628,8 @@ Examples from the trial:
     variables there: key = 5
 ```
 
+**A report from inside a handler says where the script waited. (B92)** Its place and its calls are those of the handler, and the calls start at the handler, as in `the handler on :hangup`. Its part `waiting` is a map with `at`, the place of the wait that the event ended, `stack`, up to 5 of the calls that led to that wait, and `more_calls`, the count of the others. After a second event it is the wait inside the first handler: of the waits that a run gave up, the last one is kept. A block is named by its name and its key, where the trial has `route/1`. Section 10.5 has such a report.
+
 **A call that went through the library says so. (B69)** The functions of the library that are written in the script language are not calls of the report: the script author did not write them. The call that went into the library names the function it went through. An entry of `stack` is a map with `in`, `file`, `line`, `times` and `through`, which is `nil` for a call that did not go through the library.
 
 ```text
@@ -1628,6 +1664,8 @@ When a command raises, throws or exits, the script author reads only that the co
 
 A result of a command that is refused has a host part as well, without frames: `area_code/1 is declared to give {:ok, text} | :error, and gave 20`.
 
+A value of an event that is refused is reported at the line where the script waits as well. The script author reads `the host sent the event :digit with a value that is not what the dialect declares`, and the host part says `the event :digit is declared to come with 0..9, and the host sent 11`. **(B95)**
+
 A wrong answer of the host is reported at the line where the script waits: `the answer of the host cannot be handed to a script: :process_identifier`. When a check of the host refuses a value that holds script atoms, the host part names them (section 6.5).
 
 ### 10.5 Where a run stands
@@ -1658,6 +1696,19 @@ paused: the steps of this run are used up
 ```
 
 A run that is paused at a quota says `paused: the quota of notify/2 is used up`, at the call that went over it.
+
+A run inside a handler says where the script was waiting when the event arrived. This is the run of section 4.5, as the library shows it:
+
+```text
+waiting for the host to answer log/1
+    dialplan.amp:15:3: in the handler on :hangup
+       |
+    15 |   log "call from #{@caller} ended: #{cause}"
+       |   ^
+    which handles an event that arrived
+    while the script was waiting at dialplan.amp:7, in route "internal"
+    variables there: cause = :caller_left
+```
 
 ### 10.6 Stepping
 
@@ -1751,6 +1802,7 @@ defmodule Ampule do
           | :bad_signature
           | {:unknown_program, binary}
           | {:damaged, String.t()}
+          | {:invalid_struct, String.t()}
 
   @spec dump(Ampule.Run.t(), keyword) :: {:ok, binary} | {:error, Ampule.Error.t()}
   @spec load(binary, Ampule.Program.t() | (binary -> Ampule.Program.t() | nil), keyword) ::
@@ -1783,9 +1835,15 @@ end
 defmodule Ampule.Program do
   @type missing ::
           {:feature, atom}
+          | {:library, String.t()}
           | {:command, String.t(), non_neg_integer}
           | {:effect, String.t(), non_neg_integer}
           | {:context, String.t()}
+          | {:struct, String.t()}
+          | {:field, String.t(), String.t()}
+          | {:build, String.t()}
+          | {:event, String.t()}
+          | {:entry, String.t()}
           | {:atom, String.t()}
 
   @type load_error ::
@@ -1796,6 +1854,7 @@ defmodule Ampule.Program do
 
   @spec dump(t) :: binary
   @spec load(binary, Ampule.dialect(), keyword) :: {:ok, t} | {:error, load_error}
+  @spec entries(t) :: [atom | {atom, String.t() | integer | atom | Ampule.Symbol.t()}]
 end
 
 defmodule Ampule.Symbol do
@@ -1874,7 +1933,7 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   |---|---|
   | Random hostile scripts against the interpreter | 60,000 scripts, 10.5 billion steps |
   | Random and damaged texts against the compiler | 30,000 texts |
-  | Events and script modules | 20,000 scripts with handlers, events at random waits |
+  | Events and script modules | 20,000 scripts with handlers, events at random waits. As built for events: see below. |
   | Atoms and structs | 200,000 random terms at the door; 40,000 scripts answered with random host values. As built: see below. |
   | Error reports | 40,000 scripts |
   | Stored runs and stored programs that somebody changed | not in the trial |
@@ -1888,11 +1947,15 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   A second fuzz test counts the atoms of the VM around scripts that have a name of their own choosing in every place where a struct can stand, with a host that answers with that name and with snapshots in which the name of a struct or of a field was replaced by it.
 
   The scripts of the other fuzz tests work with two structs of the dialect of the tests as well, so structs are in the scripts that are compared with Elixir, stored at every stop, and changed where they are stored.
+
+  **The fuzz test of events and blocks, as built. (B98, B99)** The dialect of the tests declares three events: one that takes any value, one that takes a number from 0 to 9, and one without a value. Most scripts of the generators have handlers, for one, two or all three of them, and a handler does what a main flow does: it computes, calls functions, asks the host and fails. One flow in four asks the host before it does anything else, so that an event finds a run with all of its steps left. For each script the host of the test has a list of moves: at each wait it answers, or it sends an event, with a value that the event takes most of the time. Each event is held to its rules. A value that the event does not take ends the run with `:bad_event` where it waits, and nothing else does. An event without a handler ends the run with `nil`. The steps only grow. The same event to the same run gives the same end. Calls of a few steps end where one call ends. A run that is stored inside the handler and loaded is the same run, and goes on to the same end. A report says where the script waited exactly when a handler took the run over, and its calls start at the handler that took it over last. A second property runs scripts of blocks from each of their blocks, in a dialect with an entry for each kind of key. Seven mistakes planted in Ampule one at a time were each found: an event whose value is not checked against its type, one whose value does not pass the door, a handler on top of the flow that it replaces, a handler that is not given its value, a handler that takes every event, a block that starts at the main flow, and a snapshot that does not take the frame of a handler.
+
+  The fuzz test of stored runs sends an event to half of its runs before it stores them, so that runs are changed where they are stored inside a handler, and it runs scripts of blocks as well. The test of atoms has scripts with a name of their own choosing as the key of a block, as the event and as the variable of a handler, and a stored program whose blocks and handlers were given that name.
 - **Tests that no step is long.** Scripts write the same costly comparison a thousand times into one choice of a clause, and the same long key into one map. They run in calls of 1,000 steps, and a test fails when one call takes more steps than the limit for one step, or when the run ends at another step than it does in a single call.
 - **The library against Elixir.** A file of 381 calls is run as scripts and evaluated by Elixir, and both must give the same value or both an error. Every example on the pages of the library is a test. A property calls each function with random arguments of the kinds that it takes, and one time in ten with another kind, and gives Elixir the same text. Where a script gets a value, Elixir must give the same one. Where Elixir raises, the script must get an error. A script may get an error where Elixir gives a value for the reasons that section 5.13 names and for a limit, and no others. At least half of the calls must give a value in both, so that the test can tell. A second property does the same with texts of up to 60,000 bytes, made of the pieces that a cut at 4,096 bytes can go wrong on: letters whose other case is longer, characters of several code points, and a character of 4,081 bytes. Elixir's evaluator is given text that the tests made, and never text of a script author. It does what a call says with a number of any size, as in `List.duplicate(0, n)`, so it is asked in a process with a limit on its memory and its time, and never about a call that a script was refused for a limit. A long fuzz run found that out: it took 8 GB before the limit of the operating system stopped it.
 - **Tests of the time and the memory of the library.** Each function that is written in Elixir is called with six sets of the largest and most awkward values, and with the worst value that was found for it. Each call is made in a process of its own, limited to 32 MB. It may take 8 times as long as a script takes for the steps that the call charges, and 3 ms more. A call that is refused may take as long as the largest step.
 - **A long loop through every branch.** 200,000 rounds through each of `if`, `unless`, `cond`, `case` with and without guards, `with` and its `else`, the clauses of a function and of a function value, `&`, `and`, `or`, `&&` and `||`, and through all of them in one loop, with a stack of two frames at most and a state that stays under 150 words.
-- **A test with two Erlang VMs.** A run is stored by the VM of the tests and finished by a second one, which is started for it and is given the files alone (section 4.4).
+- **A test with two Erlang VMs.** A run is stored by the VM of the tests and finished by a second one, which is started for it and is given the files alone (section 4.4). In another test the second VM is told of an event: a call is stored while the phone rings, the caller hangs up in the second VM, which stores the run inside the handler, and the first VM loads that and finishes it (section 8.5).
 - **A short fuzz run in every build,** with fixed seeds and one new seed. Long runs are started with `mix fuzz`, and run every night once the build runs on a server.
 - **Every supported version of Elixir and OTP** is in the build matrix, with a test of the shapes that the parser gives (section 5.1).
 - **Tests of memory run under a limit of the operating system** and with bounded sizes (rule 4 in section 9.8).
@@ -2032,6 +2095,21 @@ Milestone 6, the rest of the language:
 82. **A stored program says which structs it names** (section 7.2), with the fields it uses and whether it builds one, and is refused with what is missing when the dialect no longer has them.
 83. **The name of a module that stands alone is a compile error** (section 10.2). In Elixir it is an atom, and a script has no use for that atom.
 84. **The fuzz test of structs holds what reaches the host to a checker that was written apart from Ampule** (section 12.3), in two dialects, of which one has the names of the hidden fields in its vocabulary.
+85. **A program lists its blocks and its handlers beside its code** (sections 7.2, 7.3): each block with its name, its key and its function, each handler with its event. The list is hashed. A stored program is refused when the dialect lacks an event or an entry that it uses, and an entry is the same one only while its blocks are written with a key, or without one, as the program has them.
+86. **A handler takes the value of its event in a variable, or leaves it out** (section 6.9). A pattern in that place is a compile error: a value that does not match it would be an error of the run or an event that nobody handles, and the script says neither. A script has one handler for an event at the most.
+87. **A dialect with a main flow has handlers too** (section 5.8). Events and entries are declared apart, and a handler stands at the top level of a script, where it is not a statement.
+88. **The key of a block has a type that a script can write out** (section 6.8): text, whole numbers, `atom`, atoms that are listed, or a union of those. A whole number needs no range, unlike a parameter of a command, because the key stands in the text of the script. The key that a script writes is checked against the type when the script is compiled.
+89. **The name of an entry is written like the name of a function** (section 6.8), without `?` or `!` at its end. It is no word of the language and not the name of a command or of an effect. A script writes it before a block, where it could write a call.
+90. **A block cannot be called, and no function of a script has the name of an entry** (section 6.8). So `route "internal"` is a block wherever a script has it, and the message for a call of it can say what to do instead.
+91. **A run that started at a block, and a run inside a handler, say so in the last frame of what remains to be done** (sections 8.5, 8.6). The frame of a handler names the handler, the wait that was dropped and up to 5 of the calls that led to it, with the count of the others. Nothing else of the flow that the handler replaced is kept. The alternative is to keep that flow, or every wait that was given up. A host that sends events could then make a run larger without the script doing anything.
+92. **A report from inside a handler says where the script waited when the event arrived** (sections 10.3, 10.5), in a part of its own, `waiting`. After a second event that is the wait inside the first handler.
+93. **A program of blocks has no block that is started when none is named** (sections 6.8, 8.2). `run/2` without `entry:` raises for it and lists the blocks that the program has. The alternative, to start at `main` or at the first block, would let a missing option run something.
+94. **`Ampule.Program.entries/1` gives the blocks as `run/2` takes them** (section 6.8): the name, or the name with the key. A key that is an atom is an atom of the vocabulary, or an `Ampule.Symbol` for a name that the vocabulary does not have.
+95. **A value that an event does not take ends the run with the error `:bad_event`** at the place where it waits (sections 8.5, 10.4), like an answer that is refused (choice P17). The run that the host holds is a value and still waits. An event that the dialect does not declare, and an event for a run that does not wait, are mistakes of the host and raise.
+96. **An event costs a step for every part of its value, and one at the least** (section 8.5), like an answer. Steps, quotas and the numbers of requests go on. The depth of calls counts from the handler on, because the handler starts with no call open.
+97. **The main flow, a block and a handler keep the frame of a call that is their last statement** (section 5.7). Inside a function a call in tail position leaves no frame. In one of those three it leaves one, which is how a report knows the block or the handler that a run is in, and how the result of a run is checked at its last statement. A function value that is written in one of them is a function of its own, and loops in constant memory by calling itself in tail position. A first version of this milestone did not let it.
+98. **The dialect of the tests has events, and a second one has entries** (section 12.3). `Ampule.Test.Toolbox` declares three events, and `Ampule.Test.Blocks` is the toolbox with four entries: one without a key, and one for each kind of key. The generators write handlers into scripts of every kind, and scripts of blocks.
+99. **The fuzz test of events holds every event to rules that are stated apart from the code** (section 12.3), and was shown seven planted mistakes, each of which it found.
 
 ## 14. Later
 
@@ -2039,6 +2117,7 @@ Not in the first version, in no particular order:
 
 - **Handlers on the side** (`mode: :side`). They work in the trial.
 - **A handler for errors,** so that a script can tidy up before a failed run ends.
+- **A handler that takes the value of its event apart in its head,** with a pattern in place of the variable.
 - **Storing the answer of an effect when it arrives,** so that a crash between an answer and the next savepoint does not repeat the effect.
 - **Structs defined by scripts.**
 - **A shorter name for a struct in scripts,** with `expose SIP.URI, as: URI`.

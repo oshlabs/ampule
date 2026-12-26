@@ -76,13 +76,24 @@ defmodule Ampule.StoredProgramTest do
                commands: [{"add", 2}, {"half", 1}],
                effects: [{"ask", 1}, {"notify", 2}, {"pick", 2}, {"review", 1}],
                context: ["level", "user"],
-               structs: []
+               structs: [],
+               events: [],
+               entries: []
              }
     end
 
     test "is nothing for a script that uses nothing" do
       assert compile!(~S|x = 1 + 2; {x, [x], "#{x}"}|).needs ==
-               %{features: [], library: [], commands: [], effects: [], context: [], structs: []}
+               %{
+                 features: [],
+                 library: [],
+                 commands: [],
+                 effects: [],
+                 context: [],
+                 structs: [],
+                 events: [],
+                 entries: []
+               }
 
       assert compile!("f = fn -> 1 end\nf.()").needs.features == [:fn]
       assert compile!("def f(), do: 1\nf()").needs.features == [:def]
@@ -147,7 +158,9 @@ defmodule Ampule.StoredProgramTest do
                commands: [{"add", 2}],
                effects: [{"ask", 1}, {"pick", 2}],
                context: ["level", "settings"],
-               structs: []
+               structs: [],
+               events: [],
+               entries: []
              }
     end
   end
@@ -460,19 +473,35 @@ defmodule Ampule.StoredProgramTest do
 
       first = fn change -> pattern.(fn [first | rest] -> [change.(first) | rest] end) end
 
+      layout = fn at, value ->
+        fn {nodes, functions, layout} -> {nodes, functions, put_elem(layout, at, value)} end
+      end
+
       for {change, why} <- [
             {fn _code -> :nope end, "it is not code"},
             {fn {nodes, functions, _library} -> {nodes, functions, 0} end,
              "it does not say where the code of the script ends"},
-            {fn {nodes, functions, {_nodes, script, names}} ->
-               {nodes, functions, {-1, script, names}}
-             end, "it does not say where the code of the script ends"},
-            {fn {nodes, functions, {count, _script, names}} ->
-               {nodes, functions, {count, 0, names}}
-             end, "it does not say where the code of the script ends"},
-            {fn {nodes, functions, {count, script, _names}} ->
-               {nodes, functions, {count, script, ["Enum.map/2"]}}
+            {fn {nodes, functions, layout} -> {nodes, functions, put_elem(layout, 0, -1)} end,
+             "it does not say where the code of the script ends"},
+            {fn {nodes, functions, layout} -> {nodes, functions, put_elem(layout, 1, 0)} end,
+             "it does not say where the code of the script ends"},
+            {fn {nodes, functions, layout} ->
+               {nodes, functions, put_elem(layout, 2, ["Enum.map/2"])}
              end, "the functions of the library do not have a name each"},
+            {fn {nodes, functions, {count, script, names, _blocks, _handlers}} ->
+               {nodes, functions, {count, script, names}}
+             end, "it does not say where the code of the script ends"},
+            {fn {nodes, functions, layout} -> {nodes, functions, put_elem(layout, 3, :nope)} end,
+             "it does not say where the code of the script ends"},
+            {layout.(4, [:nope]), "a handler is not an event and a function"},
+            {layout.(4, [{"hangup", 0}]), "a block or a handler is not a function of the script"},
+            {layout.(4, [{:hangup, 1}]), "a name is not a name"},
+            {layout.(3, [:nope]), "a block is not a name, a key and a function"},
+            {layout.(3, [{"route", nil, 10_000}]),
+             "a block or a handler is not a function of the script"},
+            {layout.(3, [{"route", 1.5, 1}]),
+             "the key of a block is not a text, a whole number or an atom"},
+            {layout.(3, [{"route", {:atom, :night}, 1}]), "a name is not a name"},
             {fn {nodes, functions, main} -> {Tuple.to_list(nodes), functions, main} end,
              "it is not code"},
             {fn {nodes, _functions, main} -> {nodes, {}, main} end, "it is not code"},

@@ -51,9 +51,10 @@ This plan builds the library described in [design.md](design.md), in milestones 
    - Builds: `expose`, with reading, matching, building, the host's check, handles, and `upgrade:` for stored structs.
    - Done when: the fuzz test for atoms and structs passes: the host is never handed a broken value.
    - Open: the choices made while building it are choices 73 to 84 at the end of design section 13 and have not been reviewed. The ones to look at first: inside a struct that the host hands over, an atom that the vocabulary does not have is now refused (choice 76); the door names the struct that it refuses, so its reason `:struct` became `{:struct, name}` (choice 77); a script names a struct by the full name of its module, and a shorter name with `as:` is left for later (choice 74). The structs of the tests are modules without a prefix, `SIP.URI`, `PBX.Call`, `Parcel` and `Ticket`, in `test/support`.
-9. **Events and entries**
+9. **Events and entries** (done)
    - Builds: `defevent`, handlers that take over, `signal`, `entry` blocks.
    - Done when: the dialplan of design section 4 runs as a test.
+   - Open: the choices made while building it are choices 85 to 99 at the end of design section 13 and have not been reviewed. The ones to look at first: a handler takes the value of its event in a variable, and a pattern in its place is a compile error (86); a program of blocks has no block that is started when none is named, so `run/2` without `entry:` raises for it (93); of the flow that a handler replaces, a run keeps the place of the wait and 5 calls for its reports and nothing else (91). The dialect of the test of section 4 has one line more than section 4.1, an `expose` for the struct that the `SIP.URI` of the tests keeps its parameters in. An `import` line in a script of blocks is refused as a statement outside of a block until milestone 10. Holding an event while a run computes is a job of the runner of milestone 12, and the fuzz test for events gets its script modules with milestone 10.
 10. **Script modules**
     - Builds: the loader, `import`, calls by module name, programs pinned to their modules.
     - Done when: an edited module gives a new program while a waiting run finishes on the old one, and the fuzz test for events and script modules passes.

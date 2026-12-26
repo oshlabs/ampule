@@ -50,6 +50,7 @@ defmodule Ampule.Error do
   | `:bad_result` | A command gave back a value that a script cannot hold, or one that is not of the type it declares. |
   | `:bad_context` | The host started the run with a value of the context that is not of its type. Nothing of the script ran. |
   | `:bad_answer` | The host answered a request with a value that a script cannot hold, or one that is not of the type that the effect declares. |
+  | `:bad_event` | The host sent an event with a value that a script cannot hold, or one that is not of the type that the event declares. |
   | `:no_host` | The script asked for an effect, and nobody answers. Only `Ampule.eval/2` gives this error: a run waits instead. |
   | `:out_of_steps` | The script used up the steps of its run. Only `Ampule.eval/2` gives this error: a run pauses instead. |
   | `:internal` | The interpreter failed. That is a mistake in Ampule. |

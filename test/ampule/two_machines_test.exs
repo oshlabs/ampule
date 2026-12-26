@@ -146,6 +146,88 @@ defmodule Ampule.TwoMachinesTest do
     assert byte_size(snapshot) < 500
   end
 
+  # The script of section 4.2 of the design document.
+  @dialplan ~S"""
+  route "internal" do
+    case lookup(national(@destination)) do
+      nil ->
+        reject :unallocated_number
+
+      uri ->
+        case ring(uri, timeout: 20) do
+          :answered -> bridge(uri)
+          _ -> voicemail uri.user
+        end
+    end
+  end
+
+  on :hangup, cause do
+    log "call from #{@caller} ended: #{cause}"
+  end
+  """
+
+  test "a call that rings is stored, and the caller hangs up in a second Erlang VM", %{
+    tmp_dir: directory
+  } do
+    {:ok, program} = Ampule.compile(@dialplan, MyPBX.Dialplan, file: "dialplan.amp")
+    context = %{caller: "+31611111111", destination: "+31201234567"}
+    alice = %SIP.URI{user: "alice", host: "example.com"}
+
+    {:waiting, %Request{effect: :lookup}, run} =
+      Ampule.run(program, entry: {:route, "internal"}, context: context)
+
+    {:waiting, %Request{effect: :ring}, run} = Ampule.resume(run, alice)
+
+    {:ok, snapshot} = Ampule.dump(run)
+    File.write!(Path.join(directory, "dialplan.program"), Program.dump(program))
+    File.write!(Path.join(directory, "ringing.snapshot"), snapshot)
+
+    # What the second VM is expected to say is worked out here, from the run
+    # that this VM still has.
+    {:waiting, _request, here} = Ampule.signal(run, :hangup, :caller_left)
+    {:done, :ok, done} = Ampule.resume(here, :ok)
+
+    {output, status} =
+      System.cmd(
+        System.find_executable("elixir"),
+        [
+          "-pa",
+          Path.join(:code.lib_dir(:ampule), "ebin"),
+          Path.expand("../support/hang_up.exs", __DIR__),
+          directory
+        ],
+        stderr_to_stdout: true
+      )
+
+    assert status == 0, output
+    assert ["vm: " <> other_vm | lines] = String.split(output, "\n", trim: true)
+    assert other_vm != System.pid()
+
+    assert lines == [
+             ~S|blocks: [route: "internal"]|,
+             "waits for: 2 ring",
+             "refused: bad_event, the host sent the event :hangup with a value " <>
+               "that is not what the dialect declares",
+             ~S|asks for: 3 log ["call from +31611111111 ended: caller_left"]|,
+             "waiting for the host to answer log/1",
+             "    dialplan.amp:15:3: in the handler on :hangup",
+             "    which handles an event that arrived",
+             ~S|    while the script was waiting at dialplan.amp:7, in route "internal"|,
+             "    variables there: cause = :caller_left",
+             "result: :ok",
+             "steps: #{done.steps}"
+           ]
+
+    # The run that the second VM stored inside the handler comes back, and is
+    # the run that this VM has at the same place.
+    handling = File.read!(Path.join(directory, "handling.snapshot"))
+    assert {:ok, there} = Ampule.load(handling, program)
+    assert there == here
+    assert {:ok, handling} == Ampule.dump(here)
+    assert {:done, :ok, ^done} = Ampule.resume(there, :ok)
+    assert byte_size(handling) < 400
+  end
+
   # A script with every kind of work that a run can be in the middle of.
   @busy ~S"""
   def total(list, sum) do

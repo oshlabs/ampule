@@ -35,9 +35,9 @@ defmodule Ampule.Dialect do
   | `defeffect/2` | something the host does for a script while the script waits |
   | `context/1` | the values a script can read with `@name` |
   | `expose/2` | a struct of the host that scripts can see |
+  | `defevent/1` | something the host can tell a script while the script waits |
+  | `entry/1` | a kind of block that scripts consist of, of which the host starts one |
   | `vocabulary/1` | atoms of the host that appear in none of the above |
-
-  Events and entries are not built yet.
 
   A command and an effect look alike in a script: both are called like a function.
   They differ in who does the work. A command is a function that runs inside the
@@ -272,7 +272,9 @@ defmodule Ampule.Dialect do
             context: [],
             structs: [],
             commands: [],
-            effects: []
+            effects: [],
+            events: [],
+            entries: []
 
   @typedoc "A part of the base language that a dialect can switch on or off."
   @type feature :: :if | :case | :with | :pipe | :fn | :def | :import | :raise | :regex | :bits
@@ -334,6 +336,18 @@ defmodule Ampule.Dialect do
         }
 
   @typedoc ~S"""
+  An event: its name, the name and the type of the value that comes with it, or `nil`
+  for an event without a value, and its `@doc`.
+  """
+  @type event :: %{name: atom, value: {atom, type} | nil, doc: String.t() | nil}
+
+  @typedoc ~S"""
+  An entry: the name of a kind of block, the name and the type of the key that a
+  script writes after it, or `nil` for a block without a key, and its `@doc`.
+  """
+  @type entry :: %{name: atom, key: {atom, type} | nil, doc: String.t() | nil}
+
+  @typedoc ~S"""
   The description of a dialect.
 
   - `:module`: the module that declares it, or `nil` for a description written by hand.
@@ -349,6 +363,9 @@ defmodule Ampule.Dialect do
   - `:structs`: the structs of the host that a script can see.
   - `:commands`: the functions of the host that a script can call.
   - `:effects`: what the host does for a script while the script waits.
+  - `:events`: what the host can tell a script while the script waits.
+  - `:entries`: the kinds of blocks that a script consists of. A dialect without any
+    has scripts with a main flow.
   """
   @type t :: %__MODULE__{
           module: module | nil,
@@ -360,7 +377,9 @@ defmodule Ampule.Dialect do
           context: [{atom, type}],
           structs: [exposed],
           commands: [command],
-          effects: [effect]
+          effects: [effect],
+          events: [event],
+          entries: [entry]
         }
 
   # ------------------------------------------------------------ the declarations
@@ -378,7 +397,9 @@ defmodule Ampule.Dialect do
           defcommand: 3,
           defeffect: 1,
           defeffect: 2,
+          defevent: 1,
           context: 1,
+          entry: 1,
           expose: 1,
           expose: 2,
           vocabulary: 1
@@ -389,6 +410,8 @@ defmodule Ampule.Dialect do
       Module.register_attribute(__MODULE__, :ampule_context, accumulate: true)
       Module.register_attribute(__MODULE__, :ampule_structs, accumulate: true)
       Module.register_attribute(__MODULE__, :ampule_vocabulary, accumulate: true)
+      Module.register_attribute(__MODULE__, :ampule_events, accumulate: true)
+      Module.register_attribute(__MODULE__, :ampule_entries, accumulate: true)
 
       @ampule_options unquote(options)
       @before_compile Ampule.Dialect
@@ -700,19 +723,153 @@ defmodule Ampule.Dialect do
     end
   end
 
+  @doc ~S"""
+  Declares an event: something the host can tell a script while the script waits.
+
+      @doc "The caller hung up."
+      defevent hangup(cause :: atom)
+
+  A script reacts to an event with a handler at its top level:
+
+      on :hangup, cause do
+        log("the caller left: #{cause}")
+      end
+
+  The host delivers an event with `Ampule.signal/4` to a run that waits. The wait is
+  dropped, the rest of what the script was doing never runs, and the handler becomes
+  what the script does. It gets the value that came with the event, and it cannot see
+  the variables of what it replaced. A script without a handler for an event ends when
+  that event arrives, with `nil`.
+
+  The value that comes with an event is taken into the script like the answer to an
+  effect, and is checked against the type that the event declares. `defevent
+  deadline()` declares an event without a value, whose handler is written as
+  `on :deadline do ... end`.
+
+  The name of an event is an atom of the vocabulary.
+
+  ## Examples
+
+      iex> defmodule MyApp.Calls do
+      ...>   use Ampule.Dialect
+      ...>
+      ...>   @doc "The caller hung up."
+      ...>   defevent hangup(cause :: atom)
+      ...>
+      ...>   @doc "Rings a phone."
+      ...>   defeffect ring(number :: text(max: 32)) :: :answered | :busy
+      ...> end
+      iex> source = ~S\"""
+      ...> ring("201")
+      ...> "the phone was answered"
+      ...>
+      ...> on :hangup, cause do
+      ...>   "the caller left: #{cause}"
+      ...> end
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, MyApp.Calls)
+      iex> {:waiting, _request, run} = Ampule.run(program)
+      iex> {:done, "the caller left: gave_up", _run} = Ampule.signal(run, :hangup, :gave_up)
+      iex> {:done, "the phone was answered", _run} = Ampule.resume(run, :answered)
+
+  """
+  defmacro defevent(signature) do
+    {name, value} = single!(signature, :event, __CALLER__)
+
+    quote do
+      @ampule_events {unquote(name), unquote(Macro.escape(value)),
+                      Ampule.Dialect.__doc__(__MODULE__), unquote(__CALLER__.line)}
+
+      # An event leaves no function behind that would take the @doc.
+      Module.delete_attribute(__MODULE__, :doc)
+    end
+  end
+
+  @doc ~S"""
+  Declares an entry: a kind of block that the scripts of the dialect consist of.
+
+      @doc "What happens to a call that comes in for a kind of number."
+      entry route(name :: text(max: 64))
+
+  A dialect without an entry has scripts with a main flow: the statements of a script
+  run from top to bottom. With an entry, a script has no main flow. It is made of
+  blocks, and the host says at which one a run starts:
+
+      route "internal" do
+        ring(@destination)
+      end
+
+      route "support" do
+        queue("support")
+      end
+
+  The value after the name is the key of the block. It is written out in the script,
+  as a text, a whole number or an atom, and it is of the type that the entry declares.
+  Each key is used once. `Ampule.run/2` takes the block to start at with its option
+  `:entry`, as `entry: {:route, "internal"}`, and `Ampule.Program.entries/1` lists the
+  blocks that a program has.
+
+  `entry main()` declares a block without a key. A script writes it as `main do ... end`,
+  once, and the host starts it with `entry: :main`.
+
+  A dialect can declare several entries. A block cannot call another block: what two
+  blocks share goes into a function of the script. Functions and handlers stand
+  beside the blocks, at the top level.
+
+  ## Examples
+
+      iex> defmodule MyApp.Routes do
+      ...>   use Ampule.Dialect
+      ...>   entry route(name :: text(max: 64))
+      ...> end
+      iex> source = ~S\"""
+      ...> route "internal" do
+      ...>   greet("desk")
+      ...> end
+      ...>
+      ...> route "support" do
+      ...>   greet("support")
+      ...> end
+      ...>
+      ...> def greet(who), do: "hello #{who}"
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, MyApp.Routes)
+      iex> Ampule.Program.entries(program)
+      [route: "internal", route: "support"]
+      iex> {:done, "hello support", _run} = Ampule.run(program, entry: {:route, "support"})
+
+  """
+  defmacro entry(signature) do
+    {name, key} = single!(signature, :entry, __CALLER__)
+
+    quote do
+      @ampule_entries {unquote(name), unquote(Macro.escape(key)),
+                       Ampule.Dialect.__doc__(__MODULE__), unquote(__CALLER__.line)}
+
+      # An entry leaves no function behind that would take the @doc.
+      Module.delete_attribute(__MODULE__, :doc)
+    end
+  end
+
   @doc false
   defmacro __before_compile__(env) do
     module = env.module
+
+    declared = fn attribute -> module |> Module.get_attribute(attribute) |> Enum.reverse() end
 
     dialect =
       build!(
         module,
         Module.get_attribute(module, :ampule_options),
-        module |> Module.get_attribute(:ampule_commands) |> Enum.reverse(),
-        module |> Module.get_attribute(:ampule_effects) |> Enum.reverse(),
-        module |> Module.get_attribute(:ampule_context) |> Enum.reverse() |> Enum.concat(),
-        module |> Module.get_attribute(:ampule_structs) |> Enum.reverse(),
-        module |> Module.get_attribute(:ampule_vocabulary) |> Enum.reverse(),
+        %{
+          commands: declared.(:ampule_commands),
+          effects: declared.(:ampule_effects),
+          context: Enum.concat(declared.(:ampule_context)),
+          structs: declared.(:ampule_structs),
+          vocabulary: declared.(:ampule_vocabulary),
+          events: declared.(:ampule_events),
+          entries: declared.(:ampule_entries)
+        },
         env
       )
 
@@ -808,6 +965,107 @@ defmodule Ampule.Dialect do
 
   defp a(:command), do: "a command"
   defp a(:effect), do: "an effect"
+
+  # name(parameter :: type), or name() for one that comes without a value: an
+  # event with its value, or an entry with its key.
+  defp single!({:"::", _meta, _sides}, kind, env), do: fail!(env, no_answer(kind))
+
+  defp single!({name, _meta, params}, kind, env) when is_atom(name) and is_list(params) do
+    name!(name, kind, env)
+    {name, single_parameter!(params, name, kind, env)}
+  end
+
+  defp single!({name, _meta, context}, kind, env) when is_atom(name) and is_atom(context),
+    do: single!({name, [], []}, kind, env)
+
+  defp single!(_other, kind, env), do: fail!(env, no_answer(kind))
+
+  defp single_parameter!([], _name, _kind, _env), do: nil
+
+  defp single_parameter!([{:"::", _, [{param, _, context}, type]}], name, kind, env)
+       when is_atom(param) and is_atom(context),
+       do: {param, single_type!(type, kind, "#{name}: #{param}", env)}
+
+  defp single_parameter!([{param, _, context}], name, _kind, env)
+       when is_atom(param) and is_atom(context),
+       do: fail!(env, "#{name}: give #{param} a type, as in #{param} :: text")
+
+  defp single_parameter!([_one], name, _kind, env),
+    do: fail!(env, "#{name}: a parameter is written as name :: type")
+
+  defp single_parameter!(_several, name, kind, env),
+    do: fail!(env, "#{name}: " <> one_at_most(kind))
+
+  defp no_answer(:event) do
+    "an event is declared with its name and the type of the value that comes with it, " <>
+      "as in defevent hangup(cause :: atom)"
+  end
+
+  defp no_answer(:entry) do
+    "an entry is declared with its name and the type of its key, " <>
+      "as in entry route(name :: text)"
+  end
+
+  defp one_at_most(:event),
+    do: "an event comes with one value at the most. Several values go into a tuple or a map"
+
+  defp one_at_most(:entry), do: "an entry has one key at the most"
+
+  defp name!(name, :event, env) do
+    if name in [nil, true, false, :__struct__],
+      do: fail!(env, "an event cannot have the name #{inspect(name)}")
+  end
+
+  defp name!(name, :entry, env) do
+    text = Atom.to_string(name)
+
+    cond do
+      Compiler.word?(text, 1) ->
+        fail!(env, "an entry cannot have the name #{name}, which is a word of the language")
+
+      not block_name?(text) ->
+        fail!(
+          env,
+          "#{inspect(name)} cannot be the name of an entry: a script writes it " <>
+            "before a block, so it is written like the name of a function"
+        )
+
+      true ->
+        :ok
+    end
+  end
+
+  # A script writes the name of an entry before a block, where it could write
+  # a call: so it is written like the name of a function, and is no word of
+  # the language.
+  defp block_name?(text) do
+    readable?(text) and not String.ends_with?(text, ["?", "!"]) and not Compiler.word?(text, 1)
+  end
+
+  defp single_type!(quoted, :event, what, env), do: type!(quoted, what, env)
+
+  defp single_type!(quoted, :entry, what, env) do
+    type = type!(quoted, what, env)
+
+    if not key_type?(type) do
+      fail!(
+        env,
+        "#{what}: the key of a block is written out in a script, so its type is text, " <>
+          "a range of whole numbers, atom, or some atoms such as :inbound | :outbound"
+      )
+    end
+
+    type
+  end
+
+  # The types of a value that a script can write out as the key of a block.
+  defp key_type?({:text, _max}), do: true
+  defp key_type?(:integer), do: true
+  defp key_type?({:integer, _from, _to}), do: true
+  defp key_type?(:atom), do: true
+  defp key_type?({:literal, atom}), do: atom not in [nil, true, false]
+  defp key_type?({:union, types}), do: Enum.all?(types, &key_type?/1)
+  defp key_type?(_other), do: false
 
   defp param!({:"::", _meta, [{param, _, context} = variable, type]}, _kind, label, env)
        when is_atom(param) and is_atom(context) do
@@ -936,12 +1194,28 @@ defmodule Ampule.Dialect do
   # ------------------------------------------------------------ the description
 
   @doc false
-  # The description of a dialect module, from what its declarations left behind.
-  @spec build!(module, term, [tuple], [tuple], [{atom, type}], [tuple], [term], Macro.Env.t()) ::
-          t
-  def build!(module, options, commands, effects, context, structs, vocabulary, %Macro.Env{} = env) do
+  # The description of a dialect module, from what its declarations left
+  # behind: each kind of them in the order in which the module has them.
+  @spec build!(
+          module,
+          term,
+          %{
+            commands: [tuple],
+            effects: [tuple],
+            context: [{atom, type}],
+            structs: [tuple],
+            vocabulary: [term],
+            events: [tuple],
+            entries: [tuple]
+          },
+          Macro.Env.t()
+        ) :: t
+  def build!(module, options, declared, %Macro.Env{} = env) do
+    %{commands: commands, effects: effects, context: context, structs: structs} = declared
+    %{vocabulary: vocabulary, events: events, entries: entries} = declared
     options = options!(options, env)
     once!(commands, effects, context, env)
+    starts!(events, entries, commands, effects, env)
     listed = listed!(vocabulary, env)
     structs = Enum.map(structs, &exposed!(&1, env))
 
@@ -972,7 +1246,9 @@ defmodule Ampule.Dialect do
             savepoint: savepoint,
             doc: doc
           }
-        end
+        end,
+      events: for({name, value, doc, _line} <- events, do: %{name: name, value: value, doc: doc}),
+      entries: for({name, key, doc, _line} <- entries, do: %{name: name, key: key, doc: doc})
     }
 
     known = Enum.uniq(listed ++ type_atoms(dialect) ++ struct_atoms(dialect)) -- @base_vocabulary
@@ -1167,12 +1443,12 @@ defmodule Ampule.Dialect do
     end)
   end
 
-  defp type_structs(%__MODULE__{context: context, commands: commands, effects: effects}) do
+  defp type_structs(%__MODULE__{context: context, commands: commands, effects: effects} = dialect) do
     Enum.flat_map(context, fn {_name, type} -> Type.structs(type) end) ++
       Enum.flat_map(commands ++ effects, fn called ->
         Type.structs(called.result) ++
           Enum.flat_map(called.params, fn {_name, type} -> Type.structs(type) end)
-      end)
+      end) ++ Enum.flat_map(start_types(dialect), &Type.structs/1)
   end
 
   # The atoms that the structs bring into the vocabulary: the names of the
@@ -1258,6 +1534,29 @@ defmodule Ampule.Dialect do
     twice!(for({name, _type} <- context, do: {name, env.line}), env, fn name ->
       "the context has #{inspect(name)} twice"
     end)
+  end
+
+  # An event and an entry are declared once. A script writes the name of an
+  # entry where it could write a call, so no command and no effect has it.
+  defp starts!(events, entries, commands, effects, env) do
+    twice!(for({name, _value, _doc, line} <- events, do: {name, line}), env, fn name ->
+      "the event #{name} is declared twice"
+    end)
+
+    twice!(for({name, _key, _doc, line} <- entries, do: {name, line}), env, fn name ->
+      "the entry #{name} is declared twice"
+    end)
+
+    called =
+      for({name, _params, _result, _cost, _doc, _line} <- commands, do: {name, "a command"}) ++
+        for {name, _params, _defaults, _result, _quota, _savepoint, _doc, _line} <- effects,
+            do: {name, "an effect"}
+
+    for {name, _key, _doc, line} <- entries, {^name, what} <- called do
+      fail!(env.file, line, "#{name} is declared as an entry and as #{what}")
+    end
+
+    :ok
   end
 
   # The atoms that the vocabulary declarations list.
@@ -1409,13 +1708,22 @@ defmodule Ampule.Dialect do
       Enum.map_join(@features, ", ", &inspect/1)
   end
 
-  defp type_atoms(%__MODULE__{context: context, commands: commands, effects: effects}) do
+  defp type_atoms(%__MODULE__{context: context, commands: commands, effects: effects} = dialect) do
     Enum.flat_map(context, fn {_name, type} -> Type.atoms(type) end) ++
       Enum.flat_map(commands ++ effects, fn called ->
         Type.atoms(called.result) ++
           Enum.flat_map(called.params, fn {_name, type} -> Type.atoms(type) end)
-      end)
+      end) ++ Enum.flat_map(start_types(dialect), &Type.atoms/1) ++ event_names(dialect)
   end
+
+  # The types of the values of the events and of the keys of the entries.
+  defp start_types(%__MODULE__{events: events, entries: entries}) do
+    for(%{value: {_name, type}} <- events, do: type) ++
+      for %{key: {_name, type}} <- entries, do: type
+  end
+
+  # The name of an event is an atom of the vocabulary.
+  defp event_names(%__MODULE__{events: events}), do: for(%{name: name} <- events, do: name)
 
   @doc ~S"""
   Every feature there is, in the order of the table in the module documentation.
@@ -1441,6 +1749,7 @@ defmodule Ampule.Dialect do
     vocabulary!(dialect.vocabulary)
     declarations!(dialect.context, dialect.commands)
     structs!(dialect.structs)
+    starts!(dialect.events, dialect.entries)
     effects!(dialect)
     dialect
   end
@@ -1615,6 +1924,32 @@ defmodule Ampule.Dialect do
   defp context?({name, type}), do: is_atom(name) and Type.valid?(type)
   defp context?(_other), do: false
 
+  defp starts!(events, entries) do
+    if not (is_list(events) and Enum.all?(events, &event?/1)) do
+      raise ArgumentError, "events: is a list of events, as the declaration defevent makes them"
+    end
+
+    if not (is_list(entries) and Enum.all?(entries, &entry?/1)) do
+      raise ArgumentError, "entries: is a list of entries, as the declaration entry makes them"
+    end
+
+    :ok
+  end
+
+  defp event?(%{name: name, value: value}) do
+    is_atom(name) and name not in [nil, true, false, :__struct__] and
+      (is_nil(value) or context?(value))
+  end
+
+  defp event?(_other), do: false
+
+  defp entry?(%{name: name, key: key}) do
+    is_atom(name) and block_name?(Atom.to_string(name)) and
+      (is_nil(key) or (context?(key) and key_type?(elem(key, 1))))
+  end
+
+  defp entry?(_other), do: false
+
   defp command?(%{name: name, params: params, result: result, cost: cost, module: module}) do
     is_atom(name) and is_atom(module) and is_integer(cost) and cost >= 0 and
       Type.valid?(result) and is_list(params) and Enum.all?(params, &context?/1)
@@ -1755,6 +2090,28 @@ defmodule Ampule.Dialect do
   end
 
   @doc false
+  # The events of a dialect by their names: the type of the value that comes
+  # with each, or nil for an event without a value.
+  @spec events(t) :: %{String.t() => type | nil}
+  def events(%__MODULE__{events: events}) do
+    Map.new(events, fn
+      %{name: name, value: {_param, type}} -> {Atom.to_string(name), type}
+      %{name: name, value: nil} -> {Atom.to_string(name), nil}
+    end)
+  end
+
+  @doc false
+  # The entries of a dialect by their names: the type of the key of each, or
+  # nil for a block without a key.
+  @spec entries(t) :: %{String.t() => type | nil}
+  def entries(%__MODULE__{entries: entries}) do
+    Map.new(entries, fn
+      %{name: name, key: {_param, type}} -> {Atom.to_string(name), type}
+      %{name: name, key: nil} -> {Atom.to_string(name), nil}
+    end)
+  end
+
+  @doc false
   # How often a run can ask for each effect that has a quota.
   @spec quotas(t) :: %{atom => pos_integer}
   def quotas(%__MODULE__{effects: effects}),
@@ -1777,10 +2134,22 @@ defmodule Ampule.Dialect do
       iex> Ampule.Dialect.locals_without_parens(MyApp.Lines)
       [shout: 1, join: 2]
 
+  A block and a handler are written without brackets as well, so a dialect with
+  entries or events has their names, with the `do` block counted as an argument:
+
+      iex> defmodule MyApp.Blocks do
+      ...>   use Ampule.Dialect
+      ...>   entry route(name :: text)
+      ...>   defevent hangup(cause :: atom)
+      ...> end
+      iex> Ampule.Dialect.locals_without_parens(MyApp.Blocks)
+      [route: 2, on: 2, on: 3]
+
   """
   @spec locals_without_parens(module | t) :: [{atom, non_neg_integer}]
   def locals_without_parens(dialect) do
-    %__MODULE__{commands: commands, effects: effects} = fetch!(dialect)
+    %__MODULE__{commands: commands, effects: effects, entries: entries, events: events} =
+      fetch!(dialect)
 
     Enum.uniq(
       for(command <- commands, do: {command.name, length(command.params)}) ++
@@ -1788,7 +2157,9 @@ defmodule Ampule.Dialect do
           effect <- effects,
           arity <- (length(effect.params) - length(effect.defaults))..length(effect.params),
           do: {effect.name, arity}
-        )
+        ) ++
+        for(entry <- entries, do: {entry.name, if(entry.key, do: 2, else: 1)}) ++
+        if(events == [], do: [], else: [on: 2, on: 3])
     )
   end
 
@@ -1797,9 +2168,10 @@ defmodule Ampule.Dialect do
   @doc ~S"""
   A reference of a dialect for the people who write scripts in it, as Markdown.
 
-  It lists the context, the structs, the commands and the effects with their types and
-  their `@doc`, the parts of the base language that are switched on, the atoms of the
-  host, the modules of the library, and the limits. A dialect module has the same text
+  It lists the blocks that a script consists of, the context, the structs, the commands,
+  the effects and the events with their types and their `@doc`, the parts of the base
+  language that are switched on, the atoms of the host, the modules of the library, and
+  the limits. A dialect module has the same text
   in its documentation.
 
   ## Examples
@@ -1833,10 +2205,12 @@ defmodule Ampule.Dialect do
 
   defp reference(%__MODULE__{} = dialect, level) do
     [
+      entries_section(dialect, level),
       context_section(dialect, level),
       structs_section(dialect, level),
       commands_section(dialect, level),
       effects_section(dialect, level),
+      events_section(dialect, level),
       language_section(dialect, level),
       library_section(dialect, level),
       limits_section(dialect, level)
@@ -1846,6 +2220,74 @@ defmodule Ampule.Dialect do
   end
 
   defp heading(level, text), do: String.duplicate("#", level) <> " " <> text
+
+  defp entries_section(%__MODULE__{entries: []}, _level), do: nil
+
+  defp entries_section(%__MODULE__{entries: entries}, level) do
+    Enum.join(
+      [
+        heading(level, "Blocks"),
+        "A script is made of blocks, and the host application starts a run at one of them. " <>
+          "Functions and handlers stand beside the blocks."
+        | Enum.map(entries, &entry_entry(&1, level + 1))
+      ],
+      "\n\n"
+    )
+  end
+
+  defp entry_entry(%{name: name, key: nil, doc: doc}, level) do
+    [
+      heading(level, "`#{name} do ... end`"),
+      doc && String.trim(doc),
+      "A script has this block once."
+    ]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join("\n\n")
+  end
+
+  defp entry_entry(%{name: name, key: {param, type}, doc: doc}, level) do
+    [
+      heading(level, "`#{name} #{param} do ... end`"),
+      doc && String.trim(doc),
+      "`#{param}` is #{Type.words(type)}, written out. " <>
+        "A script can have many of these blocks, each with another `#{param}`."
+    ]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join("\n\n")
+  end
+
+  defp events_section(%__MODULE__{events: []}, _level), do: nil
+
+  defp events_section(%__MODULE__{events: events}, level) do
+    Enum.join(
+      [
+        heading(level, "Events"),
+        "An event is something that happens while a script waits for an effect. " <>
+          "A handler at the top level of a script says what the script does then. " <>
+          "The wait is given up and what the script was doing is not finished: the " <>
+          "handler takes its place, and it does not see the variables of what it " <>
+          "replaced. A script without a handler for an event ends when the event arrives."
+        | Enum.map(events, &event_entry(&1, level + 1))
+      ],
+      "\n\n"
+    )
+  end
+
+  defp event_entry(%{name: name, value: nil, doc: doc}, level) do
+    [heading(level, "`on #{inspect(name)} do ... end`"), doc && String.trim(doc)]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join("\n\n")
+  end
+
+  defp event_entry(%{name: name, value: {param, type}, doc: doc}, level) do
+    [
+      heading(level, "`on #{inspect(name)}, #{param} do ... end`"),
+      doc && String.trim(doc),
+      "`#{param}` is #{Type.words(type)}."
+    ]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join("\n\n")
+  end
 
   defp context_section(%__MODULE__{context: []}, _level), do: nil
 

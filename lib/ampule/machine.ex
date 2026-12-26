@@ -35,6 +35,17 @@ defmodule Ampule.Machine do
   #     {:applya, node, function, rest, values}
   #     {:with, node, step}               the value of a step of with is being worked on
   #     {:ret, variables, call}           a call returns to its caller
+  #     {:block, function}                the run started at a block, which is
+  #                                       this function. It is the last frame, and
+  #                                       does nothing: it says where the run ends.
+  #     {:took, function, wait, calls, more}
+  #                                       a handler for an event is what the run
+  #                                       does, and it is this function. The rest
+  #                                       says where the run waited when the event
+  #                                       came: the node of the wait and of the
+  #                                       nearest calls that led there, and how
+  #                                       many calls more. It is the last frame,
+  #                                       and does nothing.
   #
   # A frame names its node and reads the rest from the program, which keeps a
   # stored state small.
@@ -124,14 +135,33 @@ defmodule Ampule.Machine do
              depth :: non_neg_integer, steps_left :: integer}
           | {:error, reason :: atom, values :: [term], place, steps_left :: integer}
 
-  @doc "The state of a run that has not done anything yet."
-  @spec start(tuple) ::
+  @doc ~S"""
+  The state of a run that has not done anything yet. It starts at a function
+  that takes nothing: the main flow, which is the first function, or a block.
+  """
+  @spec start(tuple, non_neg_integer) ::
           {:eval, node :: non_neg_integer, env :: map, continuation :: list,
            depth :: non_neg_integer}
-  def start({_nodes, functions, _library, _names}) do
-    # The main flow is the first function.
-    {0, [{[], nil, body}]} = elem(functions, 0)
-    {:eval, body, %{}, [], 0}
+  def start({_nodes, functions, _library, _names}, index \\ 0) do
+    {0, [{[], nil, body}]} = elem(functions, index)
+    {:eval, body, %{}, if(index == 0, do: [], else: [{:block, index}]), 0}
+  end
+
+  @doc ~S"""
+  The state of a run that an event has reached. The handler is all that the run
+  does from here on: a function of one clause that takes the value of the
+  event in a variable, or nothing. `took` is the frame that says where the run
+  waited.
+  """
+  @spec handle(tuple, term, tuple) ::
+          {:eval, node :: non_neg_integer, env :: map, continuation :: list,
+           depth :: non_neg_integer}
+  def handle({_nodes, functions, _library, _names}, value, {:took, index, _, _, _} = took) do
+    case elem(functions, index) do
+      {0, [{[], nil, body}]} -> {:eval, body, %{}, [took], 0}
+      {1, [{[:pany], nil, body}]} -> {:eval, body, %{}, [took], 0}
+      {1, [{[{:pvar, slot}], nil, body}]} -> {:eval, body, %{slot => value}, [took], 0}
+    end
   end
 
   @doc ~S"""
@@ -295,6 +325,11 @@ defmodule Ampule.Machine do
   # cont hands a value to the frame that waits for it.
 
   defp cont(value, _env, [], gas, _depth, _m), do: {:done, value, gas}
+
+  defp cont(value, _env, [{:block, _function}], gas, _depth, _m), do: {:done, value, gas}
+
+  defp cont(value, _env, [{:took, _function, _wait, _calls, _more}], gas, _depth, _m),
+    do: {:done, value, gas}
 
   defp cont(value, env, [{:op2l, id} | k], gas, depth, m) do
     {:op2, _operator, _left, right} = node_at(m, id)

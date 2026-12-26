@@ -76,7 +76,10 @@ defmodule Ampule.Verifier do
   cannot make up atoms. The code has passed `check/3`.
   """
   @spec atoms(tuple) :: [String.t()]
-  def atoms({nodes, functions, _library}) do
+  def atoms({nodes, functions, {_nodes, _functions, _names, blocks, _handlers}}) do
+    # The key of a block can be an atom.
+    in_keys = for {_name, {:atom, key}, _index} <- blocks, do: key
+
     in_nodes =
       nodes
       |> Tuple.to_list()
@@ -109,7 +112,7 @@ defmodule Ampule.Verifier do
           name <- clause_atoms(clause),
           do: name
 
-    Enum.uniq(in_nodes ++ in_functions)
+    Enum.uniq(in_nodes ++ in_functions ++ in_keys)
   end
 
   defp clause_atoms({patterns, guard, _body}) when is_list(patterns),
@@ -184,6 +187,8 @@ defmodule Ampule.Verifier do
       Enum.each(clauses, &clause!(&1, arity, v))
     end
 
+    starts!(library, functions, v)
+
     nodes |> Tuple.to_list() |> Enum.each(&node!(&1, v))
     v
   end
@@ -192,7 +197,8 @@ defmodule Ampule.Verifier do
 
   # Where the code of the script ends and the functions of the library that it
   # brings along begin, and the names of those functions.
-  defp library!({script_nodes, script_functions, names}, nodes, functions) when is_list(names) do
+  defp library!({script_nodes, script_functions, names, blocks, handlers}, nodes, functions)
+       when is_list(names) and is_list(blocks) and is_list(handlers) do
     if not (within?(script_nodes, 0, nodes) and within?(script_functions, 1, functions)),
       do: wrong("it does not say where the code of the script ends")
 
@@ -207,6 +213,58 @@ defmodule Ampule.Verifier do
 
   defp within?(number, least, most),
     do: is_integer(number) and number >= least and number <= most
+
+  # The blocks and the handlers of a script. Each is a function of the script
+  # that a run can start at: one clause, which takes nothing, or for a handler
+  # the value of its event in a variable. No block and no handler is there twice.
+  defp starts!({_nodes, script_functions, _names, blocks, handlers}, functions, v) do
+    Enum.each(blocks, fn
+      {name, key, index} ->
+        name!(name)
+        key!(key, v)
+        start!(index, script_functions, functions, false)
+
+      _other ->
+        wrong("a block is not a name, a key and a function")
+    end)
+
+    Enum.each(handlers, fn
+      {event, index} ->
+        name!(event)
+        start!(index, script_functions, functions, true)
+
+      _other ->
+        wrong("a handler is not an event and a function")
+    end)
+
+    keys = for {name, key, _index} <- blocks, do: {name, key}
+    events = for {event, _index} <- handlers, do: event
+
+    indexes =
+      for({_name, _key, index} <- blocks, do: index) ++ for {_e, index} <- handlers, do: index
+
+    if keys != Enum.uniq(keys), do: wrong("a block is there twice")
+    if events != Enum.uniq(events), do: wrong("an event has two handlers")
+    if indexes != Enum.uniq(indexes), do: wrong("two blocks or handlers are one function")
+  end
+
+  defp start!(index, script_functions, functions, value?) do
+    if not (is_integer(index) and index >= 1 and index < script_functions),
+      do: wrong("a block or a handler is not a function of the script")
+
+    case elem(functions, index) do
+      {0, [{[], nil, _body}]} -> :ok
+      {1, [{[:pany], nil, _body}]} when value? -> :ok
+      {1, [{[{:pvar, _slot}], nil, _body}]} when value? -> :ok
+      _other -> wrong("a block or a handler is not a function that a run can start at")
+    end
+  end
+
+  # The key of a block: none, a text, a whole number or an atom.
+  defp key!(nil, _v), do: :ok
+  defp key!({:atom, name}, _v), do: atom!(name)
+  defp key!(key, v) when is_binary(key) or is_integer(key), do: literal!(key, v)
+  defp key!(_other, _v), do: wrong("the key of a block is not a text, a whole number or an atom")
 
   defp library_name!(name) do
     if not (is_binary(name) and byte_size(name) <= 255 and String.valid?(name)),

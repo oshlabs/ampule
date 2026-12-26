@@ -145,7 +145,7 @@ defmodule Ampule.EffectTest do
     test "is described in the reference" do
       reference = Dialect.reference(Toolbox)
       [_before, rest] = String.split(reference, "## Effects\n\n", parts: 2)
-      [effects, _after] = String.split(rest, "\n\n## Language", parts: 2)
+      [effects, _after] = String.split(rest, "\n\n## Events", parts: 2)
 
       assert effects ==
                String.trim_trailing(~S"""

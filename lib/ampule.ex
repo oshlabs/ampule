@@ -18,8 +18,9 @@ defmodule Ampule do
   > effects and the context of its own dialect, and a run that waits for the host can
   > be stored and finished later, in another VM. A script has a library under the names
   > of Elixir, `String`, `Enum`, `Map` and others, which `Ampule.Library` describes.
-  > A dialect can share structs of the host with its scripts. Events and script modules
-  > come with the next milestones.
+  > A dialect can share structs of the host with its scripts, say that its scripts are
+  > made of blocks, and declare events that the host tells a waiting run. Script modules
+  > come with the next milestone.
 
   ## Compiling and running
 
@@ -288,6 +289,61 @@ defmodule Ampule do
   written there. `load/3` therefore checks all of it and refuses what is damaged with a
   reason, without raising. A snapshot that was signed cannot be changed unnoticed.
 
+  ## Blocks and events
+
+  A dialect that declares entries has scripts that are made of blocks, and the host says
+  at which block a run starts. A dialect that declares events lets the host tell a run
+  that waits what has happened meanwhile, with `signal/4`. A script reacts with a handler,
+  which takes the run over: the wait is dropped, the rest of the block never runs, and
+  what the handler does is what the run does from there on.
+
+      iex> defmodule MyApp.Switchboard do
+      ...>   use Ampule.Dialect
+      ...>
+      ...>   @doc "What is done with a call for one department."
+      ...>   entry route(department :: text(max: 32))
+      ...>
+      ...>   @doc "The caller hung up."
+      ...>   defevent hangup(cause :: :caller_left | :network)
+      ...>
+      ...>   @doc "Rings a phone, and says how that ended."
+      ...>   defeffect ring(phone :: text(max: 32)) :: :answered | :busy
+      ...>
+      ...>   @doc "Writes a line to the log of the call."
+      ...>   defeffect log(line :: text(max: 200)) :: :ok
+      ...> end
+      iex> source = ~S\"""
+      ...> route "sales" do
+      ...>   case ring("desk") do
+      ...>     :answered -> "answered"
+      ...>     :busy -> "busy"
+      ...>   end
+      ...> end
+      ...>
+      ...> route "support" do
+      ...>   ring "helpdesk"
+      ...> end
+      ...>
+      ...> on :hangup, cause do
+      ...>   log "the call ended: #{cause}"
+      ...>   "gone"
+      ...> end
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, MyApp.Switchboard)
+      iex> Ampule.Program.entries(program)
+      [route: "sales", route: "support"]
+      iex> {:waiting, request, run} = Ampule.run(program, entry: {:route, "sales"})
+      iex> {request.effect, request.args}
+      {:ring, ["desk"]}
+      iex> {:waiting, request, run} = Ampule.signal(run, :hangup, :caller_left)
+      iex> {request.effect, request.args}
+      {:log, ["the call ended: caller_left"]}
+      iex> {:done, "gone", _run} = Ampule.resume(run, :ok)
+
+  An event is taken only while a run waits, so no two pieces of a script ever run at the
+  same time. The value that comes with it is checked like the answer of an effect. A
+  script without a handler for an event ends with `nil` when the event arrives.
+
   ## Errors
 
   A mistake in the text of a script is found by `compile/3` and comes back as a list of
@@ -445,9 +501,14 @@ defmodule Ampule do
   - `:context`: the values that the script reads with `@name`, as a map or a keyword
     list. It has a value for every name that the dialect declares with
     `Ampule.Dialect.context/1`, and no others.
+  - `:entry`: the block at which the run starts, in a dialect whose scripts are made
+    of blocks (`Ampule.Dialect.entry/1`): `{name, key}`, or the name alone for a block
+    without a key. `Ampule.Program.entries/1` lists the blocks of a program.
 
   Raises `ArgumentError` for a context with a name that the dialect does not have, or
-  without one that it has. A value that is not what the dialect declares for its name
+  without one that it has, and for an entry that the program does not have. A host
+  that takes the key of a block from outside looks it up in
+  `Ampule.Program.entries/1` first. A value that is not what the dialect declares for its name
   is no reason to raise, since it may well depend on what the host was sent: the run
   ends with an error before it has taken a step.
 
@@ -471,21 +532,63 @@ defmodule Ampule do
   """
   @spec run(Program.t(), keyword) :: outcome
   def run(%Program{} = program, opts \\ []) when is_list(opts) do
-    opts = Keyword.validate!(opts, steps: nil, limits: [], context: %{})
+    opts = Keyword.validate!(opts, steps: nil, limits: [], context: %{}, entry: nil)
     limits = Limits.merge(program.dialect.limits, opts[:limits])
     steps = steps!(opts[:steps])
     given = given!(program.dialect, opts[:context])
+    start = start!(program, opts[:entry])
     names = elem(Program.code(program), 3)
 
     case context(program.dialect.context, given, names, limits, %{}, 0) do
       {:ok, values, parts} ->
-        advance(Run.new(program, limits, values, parts), steps)
+        advance(Run.new(program, limits, values, parts, start), steps)
 
       {:error, message} ->
         report = %Report{kind: :error, message: message}
         error = %Error{reason: :bad_context, message: message, report: report}
         run = Run.new(program, limits, %{}, 0)
         {:error, error, Run.keep(run, :failed, {:failed, report}, 0)}
+    end
+  end
+
+  # The function at which a run starts: the main flow, or the block that the
+  # host names. Naming a block that is not there is a mistake in the code of
+  # the host.
+  defp start!(%Program{dialect: %{entries: []}}, nil), do: 0
+
+  defp start!(%Program{dialect: %{entries: []}}, _entry) do
+    raise ArgumentError,
+          "the scripts of this dialect have a main flow and no blocks, " <>
+            "so a run takes no option :entry"
+  end
+
+  defp start!(%Program{} = program, nil) do
+    raise ArgumentError,
+          "the scripts of this dialect are made of blocks, so a run is started with " <>
+            "the option :entry. " <> blocks_of(program)
+  end
+
+  defp start!(%Program{} = program, entry) do
+    case Program.start(program, entry) do
+      {:ok, index} ->
+        index
+
+      :error ->
+        raise ArgumentError,
+              "this program has no block #{inspect(entry, limit: 5, printable_limit: 60)}. " <>
+                blocks_of(program)
+    end
+  end
+
+  defp blocks_of(program) do
+    case Program.entries(program) do
+      [] ->
+        "This program has no blocks"
+
+      entries ->
+        shown = entries |> Enum.take(5) |> Enum.map_join(", ", &inspect(&1, printable_limit: 60))
+        more = if length(entries) > 5, do: " and #{length(entries) - 5} more", else: ""
+        "This program has #{shown}#{more}"
     end
   end
 
@@ -562,6 +665,8 @@ defmodule Ampule do
 
   - `:context`: the values that the script reads with `@name`, as for `run/2`.
   - `:dialect`: the dialect of the script. Its context then says which names there are.
+  - `:entry`: the block to start at, in a dialect whose scripts are made of blocks, as
+    for `run/2`.
   - `:limits`: limits that differ from those of the dialect.
   - `:file`: the name that diagnostics and reports show for the script.
 
@@ -585,11 +690,13 @@ defmodule Ampule do
   """
   @spec eval(source, keyword) :: {:ok, term} | {:error, Error.t() | [Diagnostic.t(), ...]}
   def eval(source, opts \\ []) when is_binary(source) and is_list(opts) do
-    opts = Keyword.validate!(opts, context: %{}, dialect: nil, limits: [], file: nil)
+    opts =
+      Keyword.validate!(opts, context: %{}, dialect: nil, entry: nil, limits: [], file: nil)
+
     dialect = dialect_for(opts[:dialect], opts[:context])
 
     with {:ok, program} <- compile(source, dialect, file: opts[:file], limits: opts[:limits]),
-         do: evaluated(run(program, context: opts[:context]))
+         do: evaluated(run(program, context: opts[:context], entry: opts[:entry]))
   end
 
   # Without a dialect, a script can read whatever the context holds.
@@ -745,6 +852,143 @@ defmodule Ampule do
 
         walked = if refusal == :too_large, do: run.limits.value_parts, else: 0
         failed(:bad_answer, [label, refusal, host], {id, env, k}, run, run.steps + walked)
+    end
+  end
+
+  @doc ~S"""
+  Tells a run that waits that something has happened, and lets the run go on.
+
+  The event is one that the dialect declares with `Ampule.Dialect.defevent/1`. The
+  request that the run waits for is given up: the host does not answer it. What the
+  script was doing is not finished, and the handler that the script has for the event
+  becomes what the script does, with the value that came with the event:
+
+      on :hangup, cause do
+        log("the caller left: #{cause}")
+      end
+
+  A script without a handler for the event ends, and its result is `nil`.
+
+  The value is taken into the script like an answer: only plain data gets through, and
+  it is checked against the type that the event declares. A value that is refused
+  ends the run with an error at the place where the script waits. An event that is
+  declared without a value comes with `nil`.
+
+  An event reaches a run only while the run waits. A host whose events arrive at any
+  time keeps them until the run waits, and gives each to `signal/4` then. The run that
+  was handed in is still what it was: a host that keeps it can answer its request
+  after all.
+
+  Raises `ArgumentError` for a run that does not wait, and for an event that the
+  dialect does not have.
+
+  ## Options
+
+  - `:steps`: the most steps this call may take, as for `run/2`.
+
+  ## Examples
+
+      iex> defmodule MyApp.Phone do
+      ...>   use Ampule.Dialect
+      ...>   defevent hangup(cause :: atom)
+      ...>   defevent deadline()
+      ...>   defeffect ring(number :: text(max: 32)) :: :answered | :busy
+      ...>   defeffect log(line :: text(max: 200)) :: :ok
+      ...> end
+      iex> source = ~S\"""
+      ...> ring("201")
+      ...>
+      ...> on :hangup, cause do
+      ...>   log("the caller left: #{cause}")
+      ...>   "gone"
+      ...> end
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, MyApp.Phone)
+      iex> {:waiting, %Ampule.Request{effect: :ring}, run} = Ampule.run(program)
+      iex> {:waiting, request, handling} = Ampule.signal(run, :hangup, :gave_up)
+      iex> {request.effect, request.args}
+      {:log, ["the caller left: gave_up"]}
+      iex> {:done, "gone", _run} = Ampule.resume(handling, :ok)
+      iex> {:done, nil, _run} = Ampule.signal(run, :deadline)
+      iex> {:error, error, _run} = Ampule.signal(run, :hangup, "gave up")
+      iex> error.message
+      "the host sent the event :hangup with a value that is not what the dialect declares"
+
+  """
+  @spec signal(Run.t(), atom, term, keyword) :: outcome
+  def signal(%Run{} = run, event, value \\ nil, opts \\ [])
+      when is_atom(event) and is_list(opts) do
+    opts = Keyword.validate!(opts, steps: nil)
+    slice = steps!(opts[:steps])
+
+    if run.status != :waiting do
+      raise ArgumentError,
+            "signal is for a run that waits for an answer, and this run " <> status_words(run)
+    end
+
+    type = event!(run.program.dialect, event)
+    {{:wait, id, env, k, _depth}, debt} = Run.kept(run)
+    names = elem(Program.code(run.program), 3)
+    label = "the event #{inspect(event)}"
+
+    case Door.admit(value, names, run.limits) do
+      {:ok, value, parts} ->
+        if comes_with?(type, value) do
+          handled(run, event, value, {id, k}, debt, run.steps + parts, slice)
+        else
+          host = %{
+            message:
+              "#{label} is declared to come #{event_words(type)}, " <>
+                "and the host sent #{Render.text(value, 100, names)}",
+            stack: []
+          }
+
+          failed(:bad_event, [label, :type, host], {id, env, k}, run, run.steps + parts)
+        end
+
+      {:error, refusal} ->
+        host = Door.host(refusal, "the value of #{label} is a value that a script cannot hold")
+        walked = if refusal == :too_large, do: run.limits.value_parts, else: 0
+        failed(:bad_event, [label, refusal, host], {id, env, k}, run, run.steps + walked)
+    end
+  end
+
+  # The type of the value of an event, or nil for an event without one.
+  defp event!(dialect, event) do
+    events = Dialect.events(dialect)
+
+    case Map.fetch(events, Atom.to_string(event)) do
+      {:ok, type} ->
+        type
+
+      :error when map_size(events) == 0 ->
+        raise ArgumentError, "this dialect has no events, and signal was given #{inspect(event)}"
+
+      :error ->
+        listed = Enum.map_join(dialect.events, ", ", &inspect(&1.name))
+        raise ArgumentError, "this dialect has no event #{inspect(event)}. It has #{listed}"
+    end
+  end
+
+  defp comes_with?(nil, value), do: is_nil(value)
+  defp comes_with?(type, value), do: Type.check(type, value)
+
+  defp event_words(nil), do: "without a value"
+  defp event_words(type), do: "with #{Type.format(type)}"
+
+  # The handler takes the place of what the run was doing. A script without a
+  # handler for the event ends.
+  defp handled(run, event, value, {wait, k}, debt, steps, slice) do
+    code = Program.code(run.program)
+
+    case Program.handler(run.program, Atom.to_string(event)) do
+      nil ->
+        {:done, nil, Run.keep(run, :done, {:done}, steps)}
+
+      index ->
+        took = Report.took(index, wait, k, elem(elem(code, 2), 0))
+        machine = Machine.handle(code, value, took)
+        advance(Run.keep(run, :paused, {machine, debt}, steps), slice)
     end
   end
 
@@ -1217,11 +1461,11 @@ defmodule Ampule do
         {:done, value, Run.keep(run, :done, {:done}, steps + parts)}
 
       {:error, :sealed} ->
-        failed(:result_cannot_leave, [value], last_statement(run.program), run, steps)
+        failed(:result_cannot_leave, [value], last_statement(run), run, steps)
 
       {:error, :too_large} ->
         parts = run.limits.value_parts
-        failed(:result_too_large, [parts], last_statement(run.program), run, steps + parts)
+        failed(:result_too_large, [parts], last_statement(run), run, steps + parts)
     end
   end
 
@@ -1316,7 +1560,8 @@ defmodule Ampule do
   # The name of the function that a call names, and whether it is a function of
   # the library. A function value has no name.
   defp callee(program, {id, _env, _k}) do
-    {nodes, _functions, {_nodes, script_functions, _names}, _vocabulary} = Program.code(program)
+    {nodes, _functions, layout, _vocabulary} = Program.code(program)
+    script_functions = elem(layout, 1)
 
     case elem(nodes, id) do
       {:call, index, _arguments, _tail?} ->
@@ -1347,14 +1592,30 @@ defmodule Ampule do
     _kind, _reason -> nil
   end
 
-  # Where a script stands when it has ended: at its last statement.
-  defp last_statement(program) do
-    {nodes, functions, _library, _names} = Program.code(program)
-    {0, [{[], nil, body}]} = elem(functions, 0)
+  # Where a script stands when it has ended: at the last statement of what the
+  # run started at, which is the main flow, a block, or the handler that took
+  # over. The last frame of the continuation says which, and it is the same
+  # frame for as long as a call of the machine lasts.
+  defp last_statement(run) do
+    {nodes, functions, _library, _names} = Program.code(run.program)
+
+    {index, k} =
+      case List.last(continuation(Run.kept(run))) do
+        {:block, index} = frame -> {index, [frame]}
+        {:took, index, _wait, _calls, _more} = frame -> {index, [frame]}
+        _none -> {0, []}
+      end
+
+    {_arity, [{_parameters, nil, body}]} = elem(functions, index)
 
     case elem(nodes, body) do
-      {:seq, ids} -> {elem(ids, tuple_size(ids) - 1), %{}, []}
-      _single -> {body, %{}, []}
+      {:seq, ids} -> {elem(ids, tuple_size(ids) - 1), %{}, k}
+      _single -> {body, %{}, k}
     end
   end
+
+  defp continuation({{:eval, _id, _env, k, _depth}, _debt}), do: k
+  defp continuation({{:wait, _id, _env, k, _depth}, _debt}), do: k
+  defp continuation({{:effect, _id, _values, _env, k, _depth}, _debt}), do: k
+  defp continuation({{:cont, _id, _value, _env, k, _depth}, _debt}), do: k
 end

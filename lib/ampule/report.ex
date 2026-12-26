@@ -59,6 +59,7 @@ defmodule Ampule.Report do
             stack: [],
             more_calls: 0,
             variables: [],
+            waiting: nil,
             host: nil
 
   @typedoc ~S"""
@@ -89,6 +90,12 @@ defmodule Ampule.Report do
         }
 
   @typedoc ~S"""
+  Where a script waited when an event reached it: the place of the call of the effect,
+  the nearest calls that led there, and how many calls there were beyond those.
+  """
+  @type waiting :: %{at: place, stack: [call], more_calls: non_neg_integer}
+
+  @typedoc ~S"""
   What happened in the code of the host, for the host developer: one line that says
   it, and the frames of the host's code where it happened, innermost first. A frame
   has the number of arguments of a call and never the arguments.
@@ -109,6 +116,10 @@ defmodule Ampule.Report do
   - `:more_calls`: how many calls there are beyond those.
   - `:variables`: the variables that can be seen at the place, each with its value as
     text that is cut off. At most 20 are listed.
+  - `:waiting`: for a place inside a handler, where the script waited when the event
+    came that the handler is for. What the script was doing there is gone, so this is
+    all that is left of it: the place, and at most 5 of the calls that led there.
+    `nil` otherwise.
   - `:host`: for an error that came out of the code of the host, such as a command
     that raised, what happened there. It is meant for the host developer and not for
     the author of the script, since the message of an exception can give away what is
@@ -122,10 +133,12 @@ defmodule Ampule.Report do
           stack: [call],
           more_calls: non_neg_integer,
           variables: [{name :: String.t(), value :: String.t()}],
+          waiting: waiting | nil,
           host: host | nil
         }
 
   @max_calls 25
+  @max_calls_of_a_wait 5
   @max_variables 20
   @max_keys_for_a_hint 64
   @excerpt_characters 160
@@ -183,6 +196,7 @@ defmodule Ampule.Report do
         at_lines(report.at, opts[:source]) ++
         Enum.map(report.stack, &call_line/1) ++
         more_lines(report.more_calls) ++
+        waiting_lines(report.waiting) ++
         variable_lines(report.variables) ++
         host_lines(opts[:host] == true && report.host)
 
@@ -206,6 +220,15 @@ defmodule Ampule.Report do
   defp more_lines(0), do: []
   defp more_lines(1), do: ["    ... and 1 more call"]
   defp more_lines(count), do: ["    ... and #{count} more calls"]
+
+  defp waiting_lines(nil), do: []
+
+  defp waiting_lines(%{at: at, stack: stack, more_calls: more}) do
+    [
+      "    which handles an event that arrived",
+      "    while the script was waiting at #{at.file || "script"}:#{at.line}, in #{at.in}"
+    ] ++ Enum.map(stack, &call_line/1) ++ more_lines(more)
+  end
 
   defp variable_lines([]), do: []
 
@@ -308,8 +331,8 @@ defmodule Ampule.Report do
   def build(%Program{file: file} = program, kind, message, hint, place) do
     debug = Program.debug(program)
 
-    {_nodes, _functions, {script_nodes, _script_functions, _names}, shared} =
-      Program.code(program)
+    {_nodes, _functions, layout, shared} = Program.code(program)
+    script_nodes = elem(layout, 0)
 
     case outside(place, script_nodes) do
       nil ->
@@ -325,10 +348,36 @@ defmodule Ampule.Report do
           at: place(id, debug, file),
           stack: calls,
           more_calls: more,
-          variables: variables(id, env, debug, shared)
+          variables: variables(id, env, debug, shared),
+          waiting: waiting(List.last(k), debug, file)
         }
     end
   end
+
+  @doc false
+  # The frame that a handler leaves at the end of its continuation: where the
+  # run waited when the event came, read off the continuation of that moment.
+  # It keeps the node of the wait and those of the nearest calls of the script.
+  @spec took(non_neg_integer, non_neg_integer, list, non_neg_integer) ::
+          {:took, non_neg_integer, non_neg_integer, [non_neg_integer], non_neg_integer}
+  def took(handler, wait, k, first)
+      when is_integer(handler) and is_integer(wait) and is_list(k) and is_integer(first) do
+    calls = for {:ret, _env, call} <- k, call < first, do: call
+    {kept, more} = Enum.split(calls, @max_calls_of_a_wait)
+    {:took, handler, wait, kept, length(more)}
+  end
+
+  defp waiting({:took, _handler, wait, calls, more}, debug, file) do
+    stack =
+      for call <- calls do
+        at = place(call, debug, file)
+        %{in: at.in, file: at.file, line: at.line, times: 1, through: nil}
+      end
+
+    %{at: place(wait, debug, file), stack: fold(stack), more_calls: more}
+  end
+
+  defp waiting(_frame, _debug, _file), do: nil
 
   # A place inside a function of the library is shown as the place of the call
   # that led into the library: that is where the script stands. The code of the
@@ -661,6 +710,13 @@ defmodule Ampule.Report do
   defp sentence(:bad_answer, [label, refusal, _host], _limits, _shared) when is_binary(label),
     do: "the answer of the host to #{label} cannot be handed to a script: #{Door.words(refusal)}"
 
+  defp sentence(:bad_event, [label, :type, _host], _limits, _shared) when is_binary(label),
+    do: "the host sent #{label} with a value that is not what the dialect declares"
+
+  defp sentence(:bad_event, [label, refusal, _host], _limits, _shared) when is_binary(label),
+    do:
+      "the value that the host sent with #{label} cannot be handed to a script: #{Door.words(refusal)}"
+
   defp sentence(:command_failed, [_label, _host], _limits, _shared),
     do: "the command failed inside the host application"
 
@@ -746,6 +802,7 @@ defmodule Ampule.Report do
 
   def host(:bad_result, [_label, _why, %{message: _, stack: _} = host]), do: host
   def host(:bad_answer, [_label, _why, %{message: _, stack: _} = host]), do: host
+  def host(:bad_event, [_label, _why, %{message: _, stack: _} = host]), do: host
   def host(_reason, _values), do: nil
 
   defp closest(name, named) do

@@ -63,11 +63,14 @@ defmodule Ampule.DialectTest do
                  :name,
                  :off,
                  :on,
+                 :poke,
                  :rejected,
                  :retries,
                  :secure,
                  :serial,
                  :silver,
+                 :stop,
+                 :tick,
                  :timeout
                ]
 
@@ -76,7 +79,7 @@ defmodule Ampule.DialectTest do
       assert names["gold"] == :gold
       assert names["ok"] == :ok
       assert names["approved"] == :approved
-      assert map_size(names) == 14 + 5
+      assert map_size(names) == 17 + 5
       refute is_map_key(names, "host")
     end
 

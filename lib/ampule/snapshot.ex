@@ -492,7 +492,8 @@ defmodule Ampule.Snapshot do
   defp checked(body, program) do
     {limits, steps, debt, effects, quotas, context, machine} = shape(decode(body))
     limits = limits(limits)
-    {nodes, _functions, _library, names} = Program.code(program)
+    {nodes, _functions, layout, names} = Program.code(program)
+    {_script_nodes, _script_functions, _names, blocks, handlers} = layout
 
     # A run holds what its script writes out, which is within the limits that
     # the program was compiled with, and what it makes, which is within its own.
@@ -512,6 +513,8 @@ defmodule Ampule.Snapshot do
         ),
       limits: limits,
       plain: false,
+      blocks: for({_name, _key, index} <- blocks, into: %{}, do: {index, true}),
+      handlers: for({_event, index} <- handlers, into: %{}, do: {index, true}),
       made: made(nodes),
       bytes: max(limits.value_bytes, written.value_bytes),
       whole: bsl(1, max(limits.integer_bits, written.integer_bits)),
@@ -696,6 +699,11 @@ defmodule Ampule.Snapshot do
 
   defp request(_machine, _args, _effects, _d), do: nil
 
+  # A list of at most so many elements.
+  defp few?([], _most), do: true
+  defp few?([_one | rest], most) when most > 0, do: few?(rest, most - 1)
+  defp few?(_other, _most), do: false
+
   defp full!(left) when left >= 0, do: :ok
   defp full!(_left), do: damaged("the run holds more parts than its limit")
 
@@ -738,6 +746,10 @@ defmodule Ampule.Snapshot do
   defp get_frames([frame | rest], left, d, frames, depth) do
     {frame, left} = get_frame(frame, left - 1, d)
     depth = if elem(frame, 0) == :ret, do: depth + 1, else: depth
+
+    if elem(frame, 0) in [:took, :block] and rest != [],
+      do: damaged("the frame of a block or of a handler is not the last one")
+
     get_frames(rest, left, d, [frame | frames], depth)
   end
 
@@ -779,6 +791,28 @@ defmodule Ampule.Snapshot do
     if not fits?(:ret, node!(call, d)), do: damaged("a frame does not fit its node")
     {env, left} = get_env(env, left, d)
     {{:ret, env, call}, left}
+  end
+
+  # The block that the run started at.
+  defp get_frame({:block, function} = frame, left, d) do
+    if not is_map_key(d.blocks, function), do: damaged("a frame names a block that is not one")
+    {frame, left}
+  end
+
+  # The handler that the run is in, and where the run waited when the event
+  # reached it: the call of an effect, a few of the calls that led there, and
+  # how many more there were.
+  defp get_frame({:took, function, wait, calls, more} = frame, left, d)
+       when is_integer(more) and more >= 0 and more < @most do
+    if not is_map_key(d.handlers, function),
+      do: damaged("a frame names a handler that is not one")
+
+    _effect = effect!(wait, d)
+
+    if not (few?(calls, 5) and Enum.all?(calls, &fits?(:ret, node!(&1, d)))),
+      do: damaged("a frame does not fit its node")
+
+    {frame, left}
   end
 
   # The pieces of a text that is being put together.

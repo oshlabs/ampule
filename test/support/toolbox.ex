@@ -1,7 +1,7 @@
 defmodule Ampule.Test.Toolbox do
   @moduledoc ~S"""
   A dialect for the tests of dialects: commands with every kind of type, commands that
-  fail in every way, effects, a context and a vocabulary.
+  fail in every way, effects, events, a context and a vocabulary.
 
   `Ampule.Test.Host` answers its effects.
 
@@ -248,4 +248,13 @@ defmodule Ampule.Test.Toolbox do
 
   @doc "Hands anything to the host, and takes anything back."
   defeffect fetch(what :: any) :: any
+
+  @doc "Something happened, and this is what."
+  defevent poke(what :: any)
+
+  @doc "Time went by: so many seconds."
+  defevent tick(seconds :: 0..9)
+
+  @doc "The run is to stop."
+  defevent stop()
 end

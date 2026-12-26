@@ -72,6 +72,16 @@ defmodule Ampule.Compiler do
   # therefore runs with the library it was compiled with, whatever a later
   # version of Ampule brings along.
   #
+  # ## Blocks and handlers
+  #
+  # The main flow is function 0. An entry block and a handler for an event are
+  # functions as well, after those of def: a block takes nothing, and a handler
+  # takes the value of its event, or nothing. The third part of the code lists
+  # them: the blocks as {name, key, function}, with nil for a block without a
+  # key and {:atom, name} for a key that is an atom, and the handlers as
+  # {event, function}. A run starts at the main flow or at a block, and an
+  # event puts the handler in the place of what the run was doing.
+  #
   # ## Atoms
   #
   # What comes out of compile/3 has every atom of the script as its name, so it
@@ -101,6 +111,7 @@ defmodule Ampule.Compiler do
   alias Ampule.Suggest
   alias Ampule.Symbol
   alias Ampule.Syntax
+  alias Ampule.Type
 
   defstruct nodes: [],
             places: [],
@@ -120,12 +131,9 @@ defmodule Ampule.Compiler do
             wanted: %{},
             # those of them that are still to be compiled
             queue: [],
-            # the modules of the library that the dialect has
-            allowed: :all,
             # the module and the name of the function of the library that is
             # being compiled, or nil in the code of the script
             library: nil,
-            features: [],
             limits: nil,
             # of the dialect: its commands and its effects by name and number of
             # arguments, the names of its context, and its vocabulary by name
@@ -136,6 +144,14 @@ defmodule Ampule.Compiler do
             vocabulary: nil,
             # the structs of the dialect, by the names that a script writes
             structs: %{},
+            # more of the dialect: the features that are switched on, the
+            # modules of the library that it has, its entries and its events
+            # by name, each with the type of its key or of its value, and its
+            # whole vocabulary by name
+            dialect: %{features: [], allowed: :all, entries: %{}, events: %{}, names: %{}},
+            # the blocks and the handlers of the script so far, and the
+            # functions that a run starts at: the main flow and those two
+            starts: %{blocks: [], handlers: [], roots: %{0 => true}},
             # of the function that is being compiled
             owner: 0,
             space: 0,
@@ -235,14 +251,19 @@ defmodule Ampule.Compiler do
           | {:error, {Syntax.position() | nil, String.t(), String.t() | nil}}
   def compile(forms, %Dialect{} = dialect, %Limits{} = limits) when is_list(forms) do
     st = %__MODULE__{
-      features: dialect.features,
       limits: limits,
       commands: Dialect.calls(dialect),
       effects: Dialect.asks(dialect),
       context: Map.new(dialect.context, fn {name, _type} -> {Atom.to_string(name), true} end),
       vocabulary: if(dialect.atoms == :declared, do: Dialect.names(dialect)),
       structs: Map.new(dialect.structs, &{&1.name, &1}),
-      allowed: dialect.library
+      dialect: %{
+        features: dialect.features,
+        allowed: dialect.library,
+        entries: Dialect.entries(dialect),
+        events: Dialect.events(dialect),
+        names: Dialect.names(dialect)
+      }
     }
 
     {:ok, script(forms, st)}
@@ -540,8 +561,11 @@ defmodule Ampule.Compiler do
   # ------------------------------------------------------------ the script
 
   defp script(forms, st) do
-    {definitions, main} = Enum.split_with(forms, &match?({:def, _, _, _, _, _, _}, &1))
+    {definitions, rest} = Enum.split_with(forms, &match?({:def, _, _, _, _, _, _}, &1))
+    {handlers, rest} = Enum.split_with(rest, &match?({:call, _, "on", _, _}, &1))
+    {blocks, main} = Enum.split_with(rest, &block?(&1, st))
     functions = grouped(definitions)
+    main_flow!(main, st)
 
     # Functions can be seen in the whole script, whatever the order. So all of
     # them get their number before anything is compiled. The main flow is number 0.
@@ -554,6 +578,8 @@ defmodule Ampule.Compiler do
       end)
 
     st = Enum.reduce(functions, st, &definition/2)
+    st = Enum.reduce(blocks, st, &entry_block/2)
+    st = Enum.reduce(handlers, st, &handler/2)
 
     # Here the code of the script ends. What follows are the functions of the
     # library that it calls.
@@ -568,7 +594,8 @@ defmodule Ampule.Compiler do
     %{
       code:
         {st.nodes |> Enum.reverse() |> List.to_tuple(), List.to_tuple(functions),
-         {script_nodes, script_functions, names}},
+         {script_nodes, script_functions, names, Enum.reverse(st.starts.blocks),
+          for({event, index, _at} <- Enum.reverse(st.starts.handlers), do: {event, index})}},
       debug: %{
         places: st.places |> Enum.reverse() |> List.to_tuple(),
         owners: st.owners |> Enum.reverse() |> List.to_tuple(),
@@ -577,6 +604,214 @@ defmodule Ampule.Compiler do
         slots: st.slots
       }
     }
+  end
+
+  # ------------------------------------------------------------ blocks and handlers
+
+  # A call at the top level with the name of an entry of the dialect is a block.
+  defp block?({:call, _at, name, _args, _blocks}, st), do: is_map_key(st.dialect.entries, name)
+  defp block?(_form, _st), do: false
+
+  # In a dialect with entries a script has no main flow.
+  defp main_flow!([], _st), do: :ok
+
+  defp main_flow!(_statements, %{dialect: %{entries: entries}}) when map_size(entries) == 0,
+    do: :ok
+
+  defp main_flow!([first | _rest], st) do
+    {name, type} = st.dialect.entries |> Enum.sort() |> hd()
+    example = if type, do: "#{name} ... do", else: "#{name} do"
+
+    fail(
+      elem(first, 1),
+      "this stands outside of a block, and a script of this dialect has no main flow",
+      "what a script does is written inside a block, as in #{example} ... end"
+    )
+  end
+
+  # A function that a run starts at. Its calls leave their mark on the stack
+  # like those of the main flow.
+  defp root(st, label, parameters, body) do
+    index = st.function_count
+    starts = %{st.starts | roots: Map.put(st.starts.roots, index, true)}
+    st = %{st | function_count: index + 1, starts: starts}
+
+    st =
+      function(st, index, label, fn st ->
+        {clause, st} = scoped(st, &clause(parameters, nil, body, &1))
+        {{length(parameters), [clause]}, st}
+      end)
+
+    {index, st}
+  end
+
+  # route "internal" do ... end
+  defp entry_block({:call, at, name, args, blocks}, st) do
+    key = block_key(Map.fetch!(st.dialect.entries, name), name, args, at, st)
+    label = block_label(name, key)
+    body = do_block(blocks, at, "a #{name} block")
+
+    if Enum.any?(st.starts.blocks, fn {other, other_key, _index} ->
+         {other, other_key} == {name, key}
+       end),
+       do: fail(at, "the block #{label} is written twice")
+
+    {index, st} = root(st, label, [], body)
+    %{st | starts: %{st.starts | blocks: [{name, key, index} | st.starts.blocks]}}
+  end
+
+  defp block_label(name, nil), do: name
+  defp block_label(name, {:atom, key}), do: "#{name} #{written(key)}"
+  defp block_label(name, key) when is_integer(key), do: "#{name} #{key}"
+  defp block_label(name, key) when is_binary(key), do: "#{name} #{Render.text(key, 40)}"
+
+  defp do_block([{"do", body}], _at, _what), do: body
+  defp do_block(_other, at, what), do: fail(at, "#{what} is written with do ... end")
+
+  # The key of a block, as it stands in the code: a text, a whole number, or
+  # {:atom, name}. It is of the type that the entry declares.
+  defp block_key(nil, _name, [], _at, _st), do: nil
+
+  defp block_key(nil, name, _args, at, _st),
+    do: fail(at, "a #{name} block has no key", "it is written as #{name} do ... end")
+
+  defp block_key(type, name, [form], _at, st) do
+    {key, value} = written_key(form, name, st)
+
+    if not Type.check(type, value) do
+      fail(
+        elem(form, 1),
+        "the key of a #{name} block is #{Type.words(type)}, " <>
+          "and this is #{Render.text(value, 40, st.dialect.names)}"
+      )
+    end
+
+    key
+  end
+
+  defp block_key(_type, name, [], at, _st) do
+    fail(
+      at,
+      "a #{name} block has a key, which says which one it is",
+      "it is written as #{name} ... do ... end"
+    )
+  end
+
+  defp block_key(_type, name, _several, at, _st), do: fail(at, "a #{name} block has one key")
+
+  # The key as the code holds it, and as a value.
+  defp written_key({:literal, at, value}, _name, st) when is_binary(value) or is_integer(value) do
+    value = literal(value, at, st)
+    {value, value}
+  end
+
+  defp written_key({:unary, at, :-, {:literal, _, number}}, _name, st) when is_integer(number) do
+    value = literal(-number, at, st)
+    {value, value}
+  end
+
+  defp written_key({:atom, at, atom}, _name, st) when atom not in ["nil", "true", "false"] do
+    atom = declared(atom, at, st)
+
+    case st.dialect.names do
+      %{^atom => known} -> {{:atom, atom}, known}
+      _script_atom -> {{:atom, atom}, %Symbol{name: atom}}
+    end
+  end
+
+  defp written_key(form, name, _st) do
+    fail(
+      elem(form, 1),
+      "the key of a #{name} block is written out: a text, a whole number or an atom"
+    )
+  end
+
+  # on :hangup, cause do ... end
+  defp handler({:call, at, "on", args, blocks}, st) do
+    if map_size(st.dialect.events) == 0,
+      do: fail(at, "this dialect has no events, so a script has no handlers")
+
+    {event, parameter} =
+      case args do
+        [{:atom, _at, event}] -> {event, nil}
+        [{:atom, _at, event}, parameter] -> {event, parameter}
+        _other -> fail(at, "a handler is written as on :event, value do ... end")
+      end
+
+    parameters = handler_parameters(event, parameter, at, st)
+    body = do_block(blocks, at, "a handler")
+
+    case List.keyfind(st.starts.handlers, event, 0) do
+      {_event, _index, {line, _column}} ->
+        fail(at, "there is a handler on #{written(event)} already, at line #{line}")
+
+      nil ->
+        {index, st} = root(st, "the handler on #{written(event)}", parameters, body)
+        %{st | starts: %{st.starts | handlers: [{event, index, at} | st.starts.handlers]}}
+    end
+  end
+
+  # What a handler takes: the value of its event in a variable, or nothing.
+  defp handler_parameters(event, parameter, at, st) do
+    case {st.dialect.events, parameter} do
+      {%{^event => _type}, nil} ->
+        []
+
+      {%{^event => nil}, _parameter} ->
+        fail(
+          at,
+          "the event #{written(event)} comes without a value",
+          "its handler is written as on #{written(event)} do ... end"
+        )
+
+      {%{^event => _type}, {:variable, _at, _name}} ->
+        [parameter]
+
+      {%{^event => _type}, _pattern} ->
+        fail(
+          elem(parameter, 1),
+          "a handler takes the value of its event in a variable, " <>
+            "as in on #{written(event)}, value do ... end",
+          "what the value is can be looked at inside the handler, with case"
+        )
+
+      _unknown ->
+        best = Suggest.closest(event, st.dialect.events |> Map.keys() |> Enum.sort())
+
+        fail(
+          at,
+          "event #{written(event)} is not part of this dialect",
+          best && "did you mean #{written(best)}?"
+        )
+    end
+  end
+
+  # What is written like a call and is none: a word that the language leaves
+  # out, and what stands at the top level of a script only.
+  defp call!(name, blocks, at, st) do
+    cond do
+      is_map_key(@left_out, name) ->
+        fail(at, Map.fetch!(@left_out, name))
+
+      name == "on" ->
+        fail(at, "a handler stands at the top level of a script, beside its functions")
+
+      is_map_key(st.dialect.entries, name) and blocks != nil ->
+        fail(at, "a #{name} block stands at the top level of a script, beside its functions")
+
+      is_map_key(st.dialect.entries, name) ->
+        fail(
+          at,
+          "#{name} is a block of this dialect, and a block cannot be called",
+          "what two blocks share goes into a function"
+        )
+
+      blocks != nil ->
+        not_part(at)
+
+      true ->
+        :ok
+    end
   end
 
   # ------------------------------------------------------------ the library
@@ -612,13 +847,18 @@ defmodule Ampule.Compiler do
         queue: keys,
         nodes: nodes,
         function_count: first + length(keys),
-        features: Dialect.features(),
+        dialect: %{
+          st.dialect
+          | features: Dialect.features(),
+            allowed: :all,
+            entries: %{},
+            events: %{}
+        },
         vocabulary: nil,
         commands: %{},
         effects: %{},
         context: %{},
-        captures: %{},
-        allowed: :all
+        captures: %{}
     })
   end
 
@@ -696,7 +936,7 @@ defmodule Ampule.Compiler do
   # A call from a script takes the place of its caller like any other call. A
   # function of the library leaves a frame when it calls one of another name, so
   # that a report can say which function of the library the script called.
-  defp library_tail?(_module, _name, tail?, %{library: nil} = st), do: tail? and st.space != 0
+  defp library_tail?(_module, _name, tail?, %{library: nil} = st), do: tail? and not root?(st)
   defp library_tail?(module, name, tail?, st), do: tail? and st.library == {module, name}
 
   defp library_hint(module, name, arity) do
@@ -731,7 +971,7 @@ defmodule Ampule.Compiler do
         best = Suggest.closest(module, Library.modules())
         fail(at, "module #{cut(module)} is not available", best && "did you mean #{best}?")
 
-      st.allowed != :all and module not in st.allowed ->
+      st.dialect.allowed != :all and module not in st.dialect.allowed ->
         fail(at, "the module #{module} of the library is switched off in this dialect")
 
       true ->
@@ -785,11 +1025,14 @@ defmodule Ampule.Compiler do
 
   defp declare({{name, arity} = key, _kind, at, _clauses}, st) do
     cond do
-      :def not in st.features ->
+      :def not in st.dialect.features ->
         fail(at, "def is switched off in this dialect")
 
       name in @reserved or is_map_key(@left_out, name) ->
         fail(at, "a function cannot have the name #{cut(name)}, which is a word of the language")
+
+      is_map_key(st.dialect.entries, name) ->
+        fail(at, "a function cannot have the name #{name}, which is a block of this dialect")
 
       is_map_key(st.commands, key) ->
         fail(
@@ -1374,14 +1617,9 @@ defmodule Ampule.Compiler do
 
   defp expr({:call, at, name, args, blocks}, tail?, _statement?, st) do
     arity = length(args)
+    call!(name, blocks, at, st)
 
     cond do
-      is_map_key(@left_out, name) ->
-        fail(at, Map.fetch!(@left_out, name))
-
-      blocks != nil ->
-        not_part(at)
-
       name == "raise" ->
         raise_call(args, at, st)
 
@@ -1405,7 +1643,7 @@ defmodule Ampule.Compiler do
   defp expr({:apply, at, callee, args}, tail?, _statement?, st) do
     {callee, st} = expression(callee, false, st)
     {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
-    emit({:apply, callee, ids, tail? and st.space != 0}, at, st)
+    emit({:apply, callee, ids, tail? and not root?(st)}, at, st)
   end
 
   # map.name
@@ -1586,9 +1824,10 @@ defmodule Ampule.Compiler do
     node =
       cond do
         # A call of the main flow always leaves its mark on the stack, so that
-        # a report can say where the main flow stood.
+        # a report can say where the main flow stood. The same holds for a
+        # block and for a handler.
         is_map_key(st.table, key) ->
-          &{:call, Map.fetch!(st.table, key), &1, tail? and st.space != 0}
+          &{:call, Map.fetch!(st.table, key), &1, tail? and not root?(st)}
 
         is_map_key(st.commands, key) ->
           &{:command, name, &1}
@@ -1710,6 +1949,10 @@ defmodule Ampule.Compiler do
 
   @spec not_part(Syntax.position() | nil) :: no_return
   defp not_part(at), do: fail(at, "this piece of syntax is not part of the language")
+
+  # Whether what is being compiled is written in the main flow, a block or a
+  # handler itself, and not in a function value inside one of them.
+  defp root?(st), do: is_map_key(st.starts.roots, st.owner)
 
   # ------------------------------------------------------------ <<...>>
 
@@ -1843,7 +2086,7 @@ defmodule Ampule.Compiler do
   end
 
   defp feature(feature, word, at, st) do
-    if feature not in st.features, do: fail(at, "#{word} is switched off in this dialect")
+    if feature not in st.dialect.features, do: fail(at, "#{word} is switched off in this dialect")
   end
 
   # In a dialect whose scripts cannot make up atoms, an atom is one of the

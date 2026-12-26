@@ -6,7 +6,9 @@ defmodule Ampule.Test.Generators do
     means the same in Elixir. A test can ask Elixir what such a script should give.
   - `script/0` gives a script as a careless or hostile author might write it: with
     functions that call themselves, with values that grow, and now and then with a
-    value of the wrong kind.
+    value of the wrong kind. It has handlers for events as well.
+  - `blocks/0` gives such a script for a dialect whose scripts are made of blocks.
+  - `event/0` gives an event of the toolbox with a value, as a host might send it.
   - `noise/0` gives text made of pieces of Elixir in no order.
   - `damaged/0` gives a script of `script/0` with changes at a few random places.
   - `limits/0` and `slices/0` give limits for a run and the steps of its calls.
@@ -19,7 +21,9 @@ defmodule Ampule.Test.Generators do
   The scripts of `expression/0` and `script/0` are written in the dialect
   `Ampule.Test.Toolbox`. Both call its commands, and those of `script/0` read its
   context as well, so a run of one needs the context of `Ampule.Test.Toolbox.context/0`.
-  Both ask for its effects, which `Ampule.Test.Host` answers.
+  Both ask for its effects, which `Ampule.Test.Host` answers. The scripts of `blocks/0`
+  are written in the dialect of `Ampule.Test.Blocks.dialect/0`, which is the toolbox
+  with entries.
 
   ## Kinds
 
@@ -92,7 +96,8 @@ defmodule Ampule.Test.Generators do
   end
 
   @doc """
-  A script with functions, loops, values that grow, and sometimes a mistake.
+  A script with functions, loops, values that grow, and sometimes a mistake. Beside
+  its main flow it has handlers for some of the events of the toolbox, or for none.
   """
   @spec script() :: StreamData.t(String.t())
   def script do
@@ -103,9 +108,82 @@ defmodule Ampule.Test.Generators do
   end
 
   defp script(depth, context) do
-    map(fixed_list([definitions(depth, context), main(depth, context)]), fn [defs, main] ->
-      defs <> main
+    map(
+      fixed_list([definitions(depth, context), main(depth, context), handlers(depth, context)]),
+      fn [defs, main, handlers] -> defs <> main <> handlers end
+    )
+  end
+
+  @doc """
+  A script that is made of blocks, for the dialect of `Ampule.Test.Blocks.dialect/0`:
+  the functions of `script/0`, one to four blocks with keys of every kind, and
+  handlers. Each block is a flow like the main flow of `script/0`.
+
+      iex> [source] = Ampule.Test.Generators.sample(Ampule.Test.Generators.blocks(), 1, 1)
+      iex> {:ok, program} = Ampule.compile(source, Ampule.Test.Blocks.dialect())
+      iex> Ampule.Program.entries(program) != []
+      true
+  """
+  @spec blocks() :: StreamData.t(String.t())
+  def blocks do
+    bind(member_of([nil, 40, 12]), fn sloppy ->
+      context = %__MODULE__{calls: @calls, sloppy: sloppy}
+      sized(&blocks(depth(&1), context))
     end)
+  end
+
+  defp blocks(depth, context) do
+    # A block that came twice is written once. Asking for blocks that all
+    # differ would fail now and then: there are few of them to choose from.
+    bind(list_of(block_start(), min_length: 1, max_length: 4), fn starts ->
+      [definitions(depth, context), handlers(depth, context)]
+      |> Enum.concat(starts |> Enum.uniq() |> Enum.map(&block(&1, depth, context)))
+      |> fixed_list()
+      |> map(fn [defs, handlers | blocks] -> defs <> Enum.join(blocks) <> handlers end)
+    end)
+  end
+
+  # The name of a block with its key, as a script writes them.
+  defp block_start do
+    one_of([
+      constant("main"),
+      map(member_of(["internal", "support", "", "é→", "two words"]), &"route #{inspect(&1)}"),
+      map(integer(-5..5), &"step #{&1}"),
+      map(member_of([:day, :night, :gold, :ok, :weekend, :"two words"]), &"mode #{inspect(&1)}")
+    ])
+  end
+
+  defp block(start, depth, context),
+    do: map(flow(depth, context, %{}, ""), &"#{start} do\n#{&1}end\n\n")
+
+  @doc """
+  An event of the toolbox with the value that comes with it, as `Ampule.signal/3`
+  takes them. Most values are what the event declares, and some are not: a number
+  out of its range, a value where there is none, or something that no script can
+  hold.
+
+      iex> events = Ampule.Test.Generators.sample(Ampule.Test.Generators.event(), 100, 1)
+      iex> events |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> Enum.sort()
+      [:poke, :stop, :tick]
+  """
+  @spec event() :: StreamData.t({:poke | :tick | :stop, term})
+  def event do
+    frequency([
+      {4, tuple({constant(:poke), poked()})},
+      {3, tuple({constant(:tick), frequency([{6, integer(0..9)}, {1, integer(-3..14)}])})},
+      {3, tuple({constant(:stop), constant(nil)})},
+      {1, tuple({member_of([:tick, :stop]), host_term()})}
+    ])
+  end
+
+  # What comes with a poke: mostly what a handler can do something with.
+  defp poked do
+    frequency([
+      {3, integer(-50..50)},
+      {2, string(:alphanumeric, max_length: 10)},
+      {2, list_of(integer(-9..9), max_length: 6)},
+      {3, host_term()}
+    ])
   end
 
   @doc """
@@ -436,12 +514,59 @@ defmodule Ampule.Test.Generators do
     |> map(&Enum.join/1)
   end
 
-  defp main(depth, context) do
-    context = %{
-      context
-      | call_weight: 6,
-        vars: Map.put(variables_of_the_preamble(), :fun, ["f"])
-    }
+  # The events of the toolbox that a script can have a handler for: how the
+  # handler starts, the variables that it is given, by kind, and the lines that
+  # take the value of the event into the variables of the flow.
+  @handlers %{
+    poke:
+      {"on :poke, what do\n", %{},
+       "i = if is_integer(what), do: what, else: i\n" <>
+         "s = if is_binary(what), do: what, else: s\n" <>
+         "l = if is_list(what), do: what, else: l\n"},
+    tick: {"on :tick, seconds do\n", %{int: ["seconds"]}, ""},
+    stop: {"on :stop do\n", %{}, ""}
+  }
+
+  @handled [
+    [],
+    [],
+    [:poke],
+    [:poke],
+    [:tick],
+    [:stop],
+    [:poke, :tick],
+    [:stop, :poke],
+    [:tick, :stop],
+    [:poke, :tick, :stop],
+    [:stop, :tick, :poke]
+  ]
+
+  # Handlers for some of the events of the toolbox, or for none. Each is a flow
+  # of its own, like the main flow, with the value of its event.
+  defp handlers(depth, context) do
+    bind(member_of(@handled), fn events ->
+      events
+      |> Enum.map(fn event ->
+        {start, given, lines} = Map.fetch!(@handlers, event)
+        map(flow(depth, context, given, lines), &"\n#{start}#{&1}end\n")
+      end)
+      |> fixed_list()
+      |> map(&Enum.join/1)
+    end)
+  end
+
+  defp main(depth, context), do: flow(depth, context, %{}, "")
+
+  # What a script does from a start to an end: the main flow, a block, or a
+  # handler. It can be given variables, by kind, and lines that stand after
+  # those of the preamble.
+  defp flow(depth, context, given, lines) do
+    vars =
+      variables_of_the_preamble()
+      |> Map.put(:fun, ["f"])
+      |> Map.merge(given, fn _kind, own, more -> own ++ more end)
+
+    context = %{context | call_weight: 6, vars: vars}
 
     statement =
       one_of([
@@ -456,15 +581,22 @@ defmodule Ampule.Test.Generators do
         map(any_kind(depth, context), &"#{&1}\n")
       ])
 
+    # One flow in four asks the host before it does anything else: a run then
+    # waits while it has all of its steps left, with the variables of the
+    # preamble. That is where an event reaches most runs.
+    first = frequency([{3, constant("")}, {1, constant("s = ask(t)\n")}])
+
     map(
       fixed_list([
         preamble(),
+        first,
         literal(:fun),
         list_of(statement, max_length: 3),
         any_kind(depth, context)
       ]),
-      fn [preamble, function, statements, last] ->
-        preamble <> "f = #{function}\n" <> Enum.join(statements) <> last <> "\n"
+      fn [preamble, first, function, statements, last] ->
+        preamble <>
+          lines <> first <> "f = #{function}\n" <> Enum.join(statements) <> last <> "\n"
       end
     )
   end

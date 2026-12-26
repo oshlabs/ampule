@@ -7,7 +7,11 @@ locals_without_parens = [
   defcommand: 3,
   defeffect: 1,
   defeffect: 2,
+  defevent: 1,
   context: 1,
+  entry: 1,
+  expose: 1,
+  expose: 2,
   vocabulary: 1
 ]
 
