@@ -81,6 +81,32 @@ defmodule Ampule.Test.Colliding do
     end
   end
 
+  @names_file Path.join(__DIR__, "colliding_names.txt")
+  @external_resource @names_file
+  @names @names_file |> File.read!() |> String.split("\n", trim: true)
+
+  @doc ~S"""
+  As many names of variables as asked for, 8,000 at the most, all different and
+  all with one hash: a small letter and 15 letters and digits each.
+
+  A name is not made as `texts/2` makes a text, since its bytes are letters,
+  digits and `_` and nothing else. These were found by a search, which took 32
+  cores a minute and a half: for one first half of a name in 74,000, the second
+  half that gives the hash is made of such bytes. They are in
+  `test/support/colliding_names.txt`.
+
+  ## Examples
+
+      iex> names = Ampule.Test.Colliding.names(100)
+      iex> {length(Enum.uniq(names)), Enum.all?(names, &(&1 =~ ~r/^[a-z][a-zA-Z0-9_]{15}$/))}
+      {100, true}
+      iex> Ampule.Test.Colliding.in_one_row?(names)
+      true
+
+  """
+  @spec names(pos_integer) :: [String.t(), ...]
+  def names(count) when is_integer(count) and count in 1..8_000, do: Enum.take(@names, count)
+
   @doc ~S"""
   Whether a map keeps all of these keys in one row: it hands them out in their
   order, one after the other. More than 32 keys are needed for that, since a

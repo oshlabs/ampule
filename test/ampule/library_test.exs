@@ -293,12 +293,13 @@ defmodule Ampule.LibraryTest do
       with_atoms = ~S|Map.keys(%{"b" => 1, :b => 2, 3 => 4, 2.5 => 5, :a => 6})|
       assert plain(Script.value!(with_atoms)) == [3, 2.5, :a, :b, "b"]
 
-      # An atom of the vocabulary comes before an atom that only the script has.
-      assert Script.value!("Map.keys(%{aa: 1, gold: 2, silver: 3})",
+      # An atom is in the place of its name, whether the vocabulary has it or
+      # only the script.
+      assert Script.value!("Map.keys(%{aa: 1, gold: 2, silver: 3, ha: 4})",
                dialect: Toolbox,
                context: Toolbox.context()
              ) ==
-               [:gold, :silver, %Symbol{name: "aa"}]
+               [%Symbol{name: "aa"}, :gold, %Symbol{name: "ha"}, :silver]
     end
   end
 
@@ -434,11 +435,11 @@ defmodule Ampule.LibraryTest do
 
     @other [
       {"Map.put(%{}, [1], 1)", :not_a_key,
-       "a key of a map is a number, an atom or a text, but this is [1]"},
+       "a key of a map is a number, an atom or a text of 1024 bytes at the most, but this is [1]"},
       {"Enum.frequencies([[1]])", :not_a_key,
-       "a key of a map is a number, an atom or a text, but this is [1]"},
+       "a key of a map is a number, an atom or a text of 1024 bytes at the most, but this is [1]"},
       {"Enum.group_by([1], fn x -> [x] end)", :not_a_key,
-       "a key of a map is a number, an atom or a text, but this is [1]"},
+       "a key of a map is a number, an atom or a text of 1024 bytes at the most, but this is [1]"},
       {"Map.fetch!(%{a: 1}, :b)", :no_key, "the map %{a: 1} has no key :b"},
       {"Map.update!(%{}, :a, fn v -> v end)", :no_key, "the map %{} has no key :a"},
       {~S|Enum.sort([1, "a"])|, :not_ordered,
@@ -1271,6 +1272,17 @@ defmodule Ampule.LibraryTest do
 
       assert Script.value!("1.6 |> round() |> then(fn q -> q + 1 end) |> to_string()") == "3"
       assert Script.value!("%{a: 1} |> Map.put(:b, 2) |> Map.keys() |> length()") == 2
+    end
+
+    # A stored program names the functions that it brings along, and such a name
+    # reached this function with whatever its binary said.
+    test "that the library does not have says nothing about a call that no clause takes" do
+      assert {:error, :bad_argument, ["Enum.map", _needs, 2]} =
+               Library.no_clause("Enum.map/2", [[1], 2])
+
+      for label <- ["zz", "A.B.c/1", "", "Enum.map/9", "Enum.map", "/", "Enum./2"] do
+        assert Library.no_clause(label, [[1], 2]) == nil, label
+      end
     end
   end
 end

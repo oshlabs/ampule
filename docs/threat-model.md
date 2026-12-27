@@ -3,9 +3,11 @@
 Written in milestone 14, for version 0.1.0 before its release.
 
 **Status.** This page was written by those who built Ampule. Nobody from outside has reviewed
-it or the code yet. The plan asks for that review before a first release, and the last section
-says where a reviewer should start. Read every "stops it" below as "is meant to stop it, and a
-test holds that it does for the cases the test has".
+it or the code yet. Nine agents have, each with one border of section 3 to attack, and section 5
+says what they found. They are of the same kind as the one that wrote the code, so that is not
+the review that the plan asks for before a first release, and the last section says where a
+reviewer should start. Read every "stops it" below as "is meant to stop it, and a test holds
+that it does for the cases the test has".
 
 The [design](design.md) says how Ampule is built, and its section 9 is the long form of what
 this page lists. [Limits and safety](limits-and-safety.md) is the short form for a host
@@ -39,13 +41,14 @@ diagnostic, a report, the result of a run, is output to a stranger.
    the declared types, and nothing of the BEAM: no module, no process, no file, no clock.
 6. **What the host is handed.** Every value that leaves a script is plain data within the
    limits, a struct of the host is one that its own check accepts, and a hidden field is never
-   shown to a script or set by one.
+   shown to a script or set by one. What `==` tells about hidden fields is in section 6.
 7. **The interpreter's own values.** A function value, a regular expression and a script atom
    cannot be forged or taken apart by a script.
 8. **What a script author is told.** Reports and diagnostics hold nothing of the host: no stack
    trace of Elixir, no module name, no exception of a command.
-9. **Stored runs.** A snapshot that somebody changed is refused, or is a state that a script
-   could have reached by itself.
+9. **Stored runs.** A snapshot that the host signed and somebody changed is refused. One that
+   nobody signed is refused, or is a run within the limits that the host names. It can hold
+   what no script could have put there, and it can end with the error `:internal` (section 6).
 
 ## 3. Where a stranger's bytes arrive
 
@@ -70,7 +73,8 @@ The tests are files under `test/ampule` and `test/fuzz`.
 
 | Threat | What stops it | Tests |
 |---|---|---|
-| A text that makes the parser of Elixir raise, hang or take much memory | The parser runs in a process of its own with a limit on its memory and its time that grow with the text. A text has `source_bytes` at the most. What the parser raises never reaches the caller. | `read_test`, `compile_cost_test`, `compiler_fuzz_test` |
+| A text that makes the parser of Elixir raise, hang or take much memory | The parser runs in a process of its own with a limit on its memory and its time that grow with the text. A watcher ends that process at its time limit, and when its caller ends. A text has `source_bytes` at the most. What the parser raises never reaches the caller. | `read_test`, `compile_cost_test`, `compiler_fuzz_test` |
+| A text that compiles to a program of many times its size, or takes long to compile | Function values inside each other keep no more variables together than the text has bytes. The compiler keeps long names by their SHA-256, so names that hash the same cost nothing more. | `compile_cost_test` |
 | Names that become atoms while a text is parsed | The parser is told to make no atoms of names: it hands them over as text. It makes atoms from a fixed set of its own, 52 at the most. | `atoms_test`, `atoms_fuzz_test` |
 | A construct of Elixir that Ampule does not have: `quote`, `send`, `:erlang.halt()`, a module of the BEAM | The compiler takes what it knows and refuses the rest. Nothing of a script is ever evaluated or compiled by Elixir. | `compile_errors_test`, `language_test`, `compiler_fuzz_test` |
 | A pattern of a regular expression that takes long to compile or makes a huge program | A pattern has 256 bytes, 5,000 instructions and a count of 1,000 at the most, and all patterns of a program 20,000 instructions. A group that makes no instruction is not copied by a count. | `pattern_test`, `library_bounds_test` |
@@ -85,10 +89,12 @@ The tests are files under `test/ampule` and `test/fuzz`.
 | Recursion without end | `call_depth`. A call in tail position leaves no frame. | `machine_test`, `branches_test` |
 | One operation on a large value: comparing, joining, `++`, `in`, a pattern | Each is charged by the size of its work, and stops at a limit of its own. | `operators_test`, `walk_test`, `values_test` |
 | Many costly comparisons in one choice of a clause, many guards that look into a large map, or many long keys in one map | All of them count towards one limit for a step. | `one_call_test`, `edges_test` |
+| Work in a choice that only the size of the script bounds: a clause of 255 parameters that fails at the last, a list written out in a guard, `length/1` of a list of millions | A clause that fails is charged by its parameters and a guard by what it makes. `length/1` and `list[key]` end where one step may walk no further. | `choice_cost_test` |
 | One call of the library that does much work | It works out its cost first, and work over the limit for one step is refused. It makes or copies 65,536 elements at the most. A list is walked through no further than 4 times that limit. | `library_load_test`, `library_bounds_test`, `library_fuzz_test` |
 | A function of Elixir that is slow on one kind of value: text that is no UTF-8, a letter under thousands of accents, a list of texts to look for | Each was measured with the worst value that could be made for it, and is given the value in pieces, replaced, or bounded (design 9.8, rule 16). | `library_load_test`, `library_bounds_test` |
-| **Keys of a map that all hash the same,** so that every look goes through all of them | A look with a key of more than a word into a map of 64 entries or more is charged by the entries of the map, whether it finds the key or not. Maps are made in one go, listed without a look, and compared side by side (design 9.9). | `long_keys_test`, `colliding_test`, `library_load_test`, `edges_test` |
+| **Keys of a map that all hash the same,** so that every look goes through all of them | A look with a key of more than a word into a map of 64 entries or more is charged by the entries of the map, whether it finds the key or not. Maps are made in one go, listed without a look, and compared side by side, and the first look at a row is paid for in a comparison and in showing a value. A key has 1,024 bytes at the most (design 9.9). | `long_keys_test`, `colliding_test`, `library_load_test`, `edges_test`, `render_test`, `values_test` |
 | A regular expression that goes back in the text without end, as `(a+)+$` does in most engines | No pattern of a script reaches the engine of the BEAM. Ampule's matcher never goes back, and its work is counted and done in pieces. | `regular_expressions_test`, `regex_fuzz_test` |
+| A set such as `[\w\d]` beyond ASCII, which asks the engine of the BEAM about one character, copied a thousand times by a count | The answer is kept for the character, so the copies ask once, and a question is priced by what it asks. | `pattern_test`, `regular_expressions_test` |
 | A whole number of a million digits | `integer_bits`, everywhere a number can come from. | `limits_test`, `operators_test` |
 | An effect that costs the host something, asked for without end | Quotas, and the steps of the run's life. | `effect_test` |
 | Events without end against a run | An event is taken only while the run waits, costs steps like any code, and a runner holds 32 unless the host says otherwise. | `events_test`, `runner_test` |
@@ -99,6 +105,8 @@ The tests are files under `test/ampule` and `test/fuzz`.
 |---|---|---|
 | A value that is large when it is made: `String.duplicate`, `<<0::size(n)>>`, a list of a billion numbers | The size of a result is known from what an operation is given, and is checked before anything is made. | `limits_test`, `bits_test`, `library_test` |
 | A value that is small in memory and huge to walk through: `x = {x, x}`, sixty times | Nothing walks a value of a script without counting: comparing, measuring, showing, sending and storing all use the counted walk. | `walk_test`, `render_test`, `door_test` |
+| A value that counts as little and is large: one whole number of 1,024 bits, in 49,000 places | A whole number of more than a word counts by its bytes, at the door, in a comparison and in a stored run. | `walk_test`, `edges_test` |
+| Short texts that the VM keeps outside the heap, where every garbage collection goes through them | `<>` makes a text of the size of the two, which is in the heap when it is short. | `operators_test` |
 | Many values that are each within the limit | The memory limit of the process that runs the interpreter, which a runner sets, with large binaries counted. It kills that process and nothing else. | `runner_test` |
 | Memory outside the heap of the process, which that limit does not see | A list of texts to look for has 1,024 bytes together, because the BEAM makes a table for it outside the heap. Texts over 64 bytes are counted with the option of the limit. | `library_bounds_test`, `library_load_test` |
 | A function of Elixir that needs many times the size of what it is given | Changing the case, counting characters and reading a float are done in pieces or with a bound. Every call of the library is tested in a process of 32 MB. | `library_load_test` |
@@ -111,7 +119,8 @@ The tests are files under `test/ampule` and `test/fuzz`.
 |---|---|---|
 | Atoms | No name of a script becomes an atom. A name that the vocabulary of the dialect does not have is a script atom, a sealed struct around a text. | `atoms_test`, `symbol_test`, `atoms_fuzz_test`, which counts the atoms of the VM around hostile scripts |
 | Processes, ports, ETS tables, loaded code | A script has no word for any of them. A runner costs two processes while its run works and none while it is parked. | by construction |
-| The area for terms that all processes share | The storage of programs has a bound and copies a program that it has no room for. | `programs_test`, `runner_fuzz_test` |
+| The area for terms that all processes share | The storage of programs has a bound on its bytes and on the number of its programs, stores nothing where the VM does not say how full the area is, and copies a program that it has no room for. | `programs_test`, `runner_fuzz_test` |
+| The look through every process that the VM does when a shared term is taken out | The storage takes one program out in a second, however many scripts there were. | `programs_test` |
 | References | A script cannot make one. | by construction |
 | Timers | A script has no word that starts one. Ampule keeps one for each runner that works. A host has one for each run that waits, and bounds the time that a script may ask for. | by construction |
 | The mailbox of a runner | Values are checked by the door in the process that has them, before they are sent. The events that a runner holds have a maximum. | `runner_test` |
@@ -123,8 +132,8 @@ The tests are files under `test/ampule` and `test/fuzz`.
 |---|---|---|
 | A value of the host that a script should not get: a pid, a reference, a function, a struct that is not exposed | The door refuses it, with a reason for the host developer. | `door_test`, `door_fuzz_test`, with a checker that was written apart |
 | A value that looks like one of the interpreter's own: a map with `__struct__`, a forged function value | Only plain data enters. The interpreter's values are sealed structs that a script can neither open nor make, and `:__struct__` is in no vocabulary. | `values_test`, `struct_fuzz_test` |
-| A struct of the host with a field that its check refuses, or a hidden field read or set | A struct is checked where a script builds or changes one and where one comes in, and hidden fields are kept out of patterns, of `inspect/1` and of reports. | `structs_test`, `struct_host_test`, `struct_fuzz_test` with `Ampule.Test.Intact` |
-| A small part of a large binary that keeps the whole alive | A text is copied at the door. | `door_test` |
+| A struct of the host with a field that its check refuses, or a hidden field read or set | A struct is checked where a script builds or changes one and where one comes in, and hidden fields are kept out of patterns, of `inspect/1`, of reports and of the reasons that the door gives. | `structs_test`, `struct_host_test`, `struct_fuzz_test` with `Ampule.Test.Intact` |
+| A small part of a large binary that keeps the whole alive | A text is copied at the door on its way in, and on its way out when it keeps more than twice its size alive: in a result, in the arguments of a command and in those of an effect. | `door_test` |
 | A result or an argument that is huge | `value_parts` and `value_bytes`, counted on the way out. | `door_test`, `command_test` |
 | Arguments of the wrong type for a command | The types of the signature are checked before the command is called. | `command_test`, `type_test` |
 
@@ -133,8 +142,9 @@ The tests are files under `test/ampule` and `test/fuzz`.
 | Threat | What stops it | Tests |
 |---|---|---|
 | A snapshot that was changed where it is stored | It is checked in full when it is loaded: its form, every reference, the sizes against the limits, the structs against the dialect, the hash of the program. What is wrong is refused with a reason, and nothing raises. | `snapshot_test`, `storage_fuzz_test`, which changes stored runs at random |
-| A changed snapshot that is still well formed: other values in the variables, more steps | The check cannot know what the host stored. The host keeps snapshots away from script authors, or signs them: `Ampule.dump(run, sign: key)`. The signature is looked at only when `load/3` is given `verify:`. | `snapshot_test` |
-| A stored program that was changed | It is linked and verified again when it is loaded, and its patterns are compiled from their text. A stored program cannot be signed: it belongs where the host keeps its code. | `stored_program_test`, `storage_fuzz_test` |
+| A changed snapshot that is still well formed: other values in the variables or in the hidden fields of a struct, more steps, effects that were never counted | The check cannot know what the host stored. The host keeps snapshots away from script authors, or signs them: `Ampule.dump(run, sign: key)`. The signature is looked at only when `load/3` is given `verify:`. | `snapshot_test` |
+| A snapshot that names limits of its own: a text of a gigabyte, a comparison without end | A snapshot whose signature was not checked has the limits on sizes of the dialect, or of `limits:` where the host gave the run others, and owes no more steps than it has used. | `snapshot_test`, `runner_test` |
+| A stored program that was changed | It is linked and verified again when it is loaded, and its patterns are compiled from their text. The code that it brings for the library must be what this version of Ampule compiles, so only the code of the script is the stranger's, and that is held to the dialect. A stored program cannot be signed: it belongs where the host keeps its code. | `stored_program_test`, `storage_fuzz_test` |
 | Reading a snapshot makes atoms or large terms | It is read with the safe form of `binary_to_term` and counted as it is walked. | `snapshot_test`, `atoms_fuzz_test` |
 
 ### 4.7 Telling
@@ -170,6 +180,26 @@ The tests are files under `test/ampule` and `test/fuzz`.
   in `ak`. And a process of the test that stores a run at every stop held several copies of a
   state of the largest size, and was ended at the 64 MB that the test gave it. Design 12.3 has
   both. The tests were mended, and a second run of that size passed.
+- **Nine agents reviewed the code against this page,** after all of the above. Each had a copy
+  of the repository, one border of section 3 and the task to break a promise of section 2 and
+  to show it with a probe. One of them was given the documentation alone and wrote a fuzzer of
+  its own. They wrote some 250 probes and reported 63 findings, and each finding was measured
+  again before anything was changed.
+  - One broke promise 5 and promise 6. A stored program says where the code of the script ends,
+    and the code behind that was held to no dialect: a changed program read a hidden field,
+    built a struct that the host's check had not seen, and used features that its dialect does
+    not have. The code behind the script must be what Ampule compiles for the library now.
+  - Three could take much from a host: a script of 42 KB that compiled to 65 MB of code, a
+    snapshot that nobody signed and that named its own limits, and a storage of programs that
+    kept every new program from starting for two minutes when 60,000 small ones left it.
+  - Most of the others were work that no step counted, bounded by the size of a script or of a
+    value: in a clause that fails, in a guard, in a set of a regular expression, in a call of
+    the library that is refused, in the first look at a row of a map. Or memory that no part
+    counted: a large whole number, a text cut out of a larger one, a text made with `<>`.
+  - What was changed has a test. What was left is in section 6, items 11 to 18, and the
+    numbers of items 1 to 4 are theirs. Design 12.3 and its choices 153 to 171 have the rest.
+    After the changes, `mix fuzz` and a run of four times its size passed, once a process of
+    one test had been given the memory that its work needs.
 - **The resources of the VM** were gone through one by one (4.4 above, design 9.6).
 - **Every call of the library is measured** with the largest and the most awkward values that the
   limits allow, in a process of 32 MB, against the time that its steps stand for.
@@ -181,19 +211,30 @@ something a reviewer may weigh differently.
 
 1. **A step is not a fixed time.** A step of a script takes about 30 ns on the machine of the
    measurements. A step that a function of the library charges may stand for up to 8 times
-   that in the tests. The slowest that were measured: a look with a long key into a map whose
-   keys do hash the same, 85 to 190 ns for a step; `String.length/1` of a megabyte of bytes that
-   are no characters, 160 ns.
+   that in the tests. The slowest that were measured: `Enum.to_list/1` of a range of 65,536
+   numbers of 1,000 bits, 251 ns for a step; `String.slice/2` of a megabyte of bytes that are
+   no characters, 241 to 247 ns; a look with a long key into a map whose keys do hash the
+   same, 85 to 190 ns. And a step takes longer in a run that holds much, because the VM goes
+   through what a process holds when it collects garbage. With 30 lists of 65,535 numbers
+   alive, some 30 MB, a call of `String.length/1` on a megabyte took some 15 times the time of
+   as many plain steps, where it takes 5 times alone, and the pieces of a search with a
+   regular expression some 20 times. The memory limit of the process bounds what a run can
+   hold, and so this.
 2. **One step can be long.** A run pauses between two steps. One call of the library can do the
-   work of 562,144 steps with the default limits, which is some tens of milliseconds. A search
+   work of 562,144 steps with the default limits, which is some tens of milliseconds. One
+   choice of a clause can do that and a last comparison more, 862,143 steps. A search
    for a regular expression works in pieces of 16,384 steps, and a piece ends between two
    characters of the text, so it runs over by what one character costs with the largest
    pattern. A host that needs shorter steps lowers `compare_parts`.
 3. **A call that is refused can have worked first.** Some calls find out that their work is too
    much only after a walk of up to 65,536 elements, and are not charged for it. The run ends
-   there.
+   there. Where a reviewer found more work than that before a refusal, 23 to 145 ms, the call
+   charges for it now.
 4. **Long keys cost honest scripts something** (design 9.9). A map of fewer than 64 entries is
-   not charged, which leaves rows of up to 63 keys, under a microsecond each.
+   not charged, which leaves rows of up to 63 keys, under a microsecond each: a pattern with 60
+   pinned keys into such a row took 400 ns for a step. Whole numbers of one word cannot hash
+   the same, and can share 60 bits of the hash: such a map takes four times the memory, and a
+   look three times the time.
 5. **A map of the host's own code** with keys from strangers has no protection from Ampule.
 6. **The memory limit of a process kills, and is looked at when the process collects garbage.**
    There is no graceful limit on all that a run holds between two waits.
@@ -201,13 +242,55 @@ something a reviewer may weigh differently.
    call makes.
 8. **Parsing takes memory.** The parser of Elixir needed up to 1,920 bytes for each byte of a
    hostile text. Its process may take 16 MB and 1,536 bytes for each byte, which is 400 MB for
-   a text of the largest size, for a moment. A host that compiles the texts of strangers lowers
-   `source_bytes`, or compiles few of them at a time.
+   a text of the largest size, for a moment. The process that calls `Ampule.compile/3` pays for
+   what was read and for the program: up to 256 MB for a text of one operator a quarter of a
+   million times, and a few times the size of the text for a script that is written to be
+   read. A host that compiles the texts of strangers lowers `source_bytes`, compiles few of
+   them at a time, and does so in a process that may be lost.
 9. **Three functions can change the case of a letter otherwise than Elixir** in text that is not
    valid UTF-8 (the page of `Ampule.Library.String`). It is a difference in a result, and no
    way out.
 10. **The numbers are those of one machine and of OTP 29 with Elixir 1.20.** Another OTP can hash
    otherwise, parse otherwise and cost otherwise. Tests notice the first two.
+11. **`==` tells whether two hidden fields are the same.** Two structs of the host are equal when
+   all their fields are, the hidden ones as well, so a script that holds two of them learns
+   whether what it cannot see differs. It cannot read the field, and cannot make a struct with
+   a value of its choice in it to compare with. Leaving hidden fields out of `==` would call
+   two different tickets the same ticket, which is worse for the scripts of a host.
+12. **Changed code and a changed run can end with `:internal`.** A stored program that was
+   changed, and a snapshot that nobody signed, are checked for their form and not for which
+   variables have a value at which place. One that reads a variable without a value ends its
+   run with the error `:internal`, which no compiled script can bring about and which a host
+   may take for a bug of Ampule. The report is of fixed size, and nothing else was reached
+   that way: of 7,317 copies of a stored program with one byte changed, 778 ended so.
+13. **What a snapshot counts is what it says, unless it is signed.** The steps that a run has
+   used, the effects that it has asked for, its quotas and the number of its request are in
+   the snapshot, and somebody who can write it can write them: six requests under a quota of
+   three were shown, and a hidden field of a struct with another owner in it. A snapshot that
+   says its steps are at the ceiling makes `Ampule.grant/2` raise, and a runner whose host
+   grants steps ends with that. Only the limits on sizes are held to those of the host. A host
+   whose snapshots a script author can write signs them.
+14. **Loading takes memory before a limit is looked at.** A snapshot or a stored program is
+   decoded as a whole and then checked. A snapshot of 3 MB needed more than 64 MB before it was
+   refused. A host bounds the bytes that it hands to `load/3`, or loads in a process with a
+   limit.
+15. **Reading a text can take ten seconds.** The parser of Elixir takes time with the square of
+   the size for some texts, and what bounds it is the time limit of its process: 5 seconds and
+   a millisecond for every 50 bytes. A host that compiles the texts of strangers lowers
+   `source_bytes`: 80,000 bytes of the slowest text took 1.4 seconds.
+16. **A callback of the host that fails takes its request along.** When `handle_effect/2` raises,
+   the runner ends with a reason that holds the request, as any GenServer does with the message
+   it was working on. The request has passed the door, so it is plain data within
+   `value_parts` and `value_bytes`, some megabytes at the most. What a logger makes of it is
+   the host's to bound.
+17. **A run that waits keeps what its texts were cut from.** A text that leaves a script is
+   copied when it keeps much more than itself alive. Inside a run it is not: a waiting run of
+   141 parts held 7 MB. Its snapshot has 1,295 bytes, so parking the run gives the memory back,
+   and the memory limit of the worker counts it.
+18. **Every program that leaves the storage costs the VM a look through all its processes,**
+   0.2 ms of processor time for each megabyte that they hold. The storage takes out one in a
+   second, so that is what all script authors together can cause, and a host with many
+   gigabytes in its processes sets a longer pace or fewer programs.
 
 ## 7. What is not covered
 
@@ -233,12 +316,14 @@ The places where a mistake would matter most, in the order in which they are wor
 2. **`Ampule.Machine`:** the charge of every operation, and the last rescue. Is there a path on
    which an operation of the BEAM is applied to a value of a script before its size is known?
 3. **`Ampule.Library.*` and `Ampule.Library.Tools`:** each function against the three rules. The
-   check of milestone 14 was done by agents of the same kind as the one that wrote the code,
-   which is the weakest point of this page.
+   check of milestone 14 and the review after it were done by agents of the same kind as the
+   one that wrote the code, which is the weakest point of this page. That review found
+   something at every border it was sent to, so there is more to find.
 4. **Design 9.9:** whether the keys that fit into a word really cannot be made to hash the same
    in numbers, on every OTP that is supported, and whether the price is right.
 5. **`Ampule.Snapshot` and `Ampule.Verifier`:** what a changed snapshot or program can be made
-   to do before it is refused.
+   to do before it is refused, and after it is accepted. The gravest finding of the review was
+   here, and item 12 of section 6 is what is left of it.
 6. **`Ampule.Pattern.Parser` and `Ampule.Pattern.Matcher`:** the bound on the work of a search,
    and the one place where the engine of the BEAM is asked about a character.
 7. **`Ampule.Syntax`:** the limits of the process that parses, and what the parser of a later
@@ -248,4 +333,5 @@ The places where a mistake would matter most, in the order in which they are wor
    value.
 
 What would help most is a fuzzer that was not written by the authors: the generators of the
-tests write what their authors thought of.
+tests write what their authors thought of. The reviewer that wrote one, from the documentation
+alone, reported six findings that the fuzz tests of the repository had not brought up.

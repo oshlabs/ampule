@@ -127,12 +127,56 @@ defmodule Ampule.RenderTest do
              "%{k1: 1, k10: 10, k11: 11, k12: ...}"
   end
 
+  test "a long name of a key is cut like a text" do
+    # A name has 255 characters at the most, of four bytes each.
+    for letter <- ["k", "é", "𝓴"], budget <- [10, 70, 200] do
+      name = script_atom(String.duplicate(letter, 255))
+
+      for value <- [[{name, 1}, {name, 2}], %{name => 1}, [{name, [{name, %{name => 1}}]}]] do
+        text = Render.text(value, budget)
+        assert String.valid?(text)
+        assert byte_size(text) <= max(budget, 64) + 20
+        assert String.ends_with?(text, ["...}", "...]"])
+      end
+    end
+
+    # A name that fits is shown whole.
+    name = script_atom(String.duplicate("k", 100))
+    assert Render.text([{name, 1}], 200) == "[" <> String.duplicate("k", 100) <> ": 1]"
+    assert Render.text(%{name => 1}, 200) == "%{" <> String.duplicate("k", 100) <> ": 1}"
+  end
+
   test "a large map shows some of its entries, and is not put in order for that" do
     text = Render.text(Map.new(1..10_000, &{&1, &1}), 30)
 
     assert String.starts_with?(text, "%{")
     assert String.ends_with?(text, "...}")
     assert byte_size(text) < 45
+  end
+
+  # The first look at a large map can be work for every one of its entries
+  # (keys that hash the same are handed out all at once), so it takes room.
+  test "the look into a large map takes room, a character for every four entries" do
+    map = Map.new(1..2_048, &{&1, &1})
+
+    assert Render.text(map, 80) == "%{...}"
+    assert Render.text([1, map, 2], 80) == "[1, %{...}]"
+    assert Render.text(%{a: map, b: 1}, 80) == "%{a: %{...}}"
+    assert Render.measured(map, 80, %{}) == {"%{...}", 80}
+
+    assert {text, 1_000} = Render.measured(map, 1_000, %{})
+    assert byte_size(text) in 400..500
+    assert String.ends_with?(text, "...}")
+
+    # A map of 32 entries at the most is shown whole, for its text alone.
+    small = Map.new(1..32, &{&1, &1})
+    assert {text, used} = Render.measured(small, 1_000, %{})
+    assert used in byte_size(text)..(byte_size(text) + 4)
+
+    # A list of large maps is shown for as long as there is room to look.
+    maps = List.duplicate(Map.new(1..200, &{&1, &1}), 50)
+    assert {text, 1_000} = Render.measured(maps, 1_000, %{})
+    assert byte_size(text) < 1_000
   end
 
   test "a value that is huge to walk through is shown by its start" do

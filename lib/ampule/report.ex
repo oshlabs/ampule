@@ -679,7 +679,9 @@ defmodule Ampule.Report do
        do: "#{name} makes or copies #{most} elements at most in one call, and this would be more"
 
   defp sentence(:not_a_key, [key], _limits, shared),
-    do: "a key of a map is a number, an atom or a text, but this is #{show(key, shared)}"
+    do:
+      "a key of a map is a number, an atom or a text of #{Ampule.Walk.key_bytes()} bytes " <>
+        "at the most, but this is #{show(key, shared)}"
 
   defp sentence(:not_a_map, [value], _limits, shared),
     do: "%{map | key => value} changes a map, but this is #{show(value, shared)}"

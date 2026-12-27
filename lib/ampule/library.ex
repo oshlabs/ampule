@@ -262,6 +262,37 @@ defmodule Ampule.Library do
   def definition(module, name, arity), do: Map.fetch!(@scripts, {module, name, arity})
 
   @doc false
+  # The name that a program has for a function that is written in the language
+  # of scripts, as its reports show it.
+  @spec label(String.t(), String.t(), non_neg_integer) :: String.t()
+  def label(@kernel, name, arity), do: "#{name}/#{arity}"
+  def label(module, name, arity), do: "#{module}.#{name}/#{arity}"
+
+  @labels (for {module, name, arity} = key <- Map.keys(@scripts), into: %{} do
+             if module == @kernel,
+               do: {"#{name}/#{arity}", key},
+               else: {"#{module}.#{name}/#{arity}", key}
+           end)
+
+  @doc false
+  # The function that is written in the language of scripts and has that name
+  # in a program, or nil. A stored program names the functions that it brings
+  # along, and whoever wrote the binary chose those names.
+  @spec written(term) :: {String.t(), String.t(), non_neg_integer} | nil
+  def written(label), do: Map.get(@labels, label)
+
+  @open (for {{module, name, arity}, :native} <- @public, into: %{} do
+           {{module <> "." <> name, arity}, true}
+         end)
+
+  @doc false
+  # Whether the code of a script can name that function, which is written in
+  # Elixir. The others are for the code of the library alone: they count on
+  # what that code hands them.
+  @spec open?(term, non_neg_integer) :: boolean
+  def open?(name, arity), do: is_map_key(@open, {name, arity})
+
+  @doc false
   # What is wrong with a call that no clause of a function of the library takes:
   # the error that names the argument which is not what the function needs. That
   # is a function with the right number of parameters, or what the name of the
@@ -269,17 +300,18 @@ defmodule Ampule.Library do
   # one of the function, such as "Enum.map/2".
   @spec no_clause(String.t(), [term]) :: {:error, :bad_argument, [term]} | nil
   def no_clause(label, arguments) when is_binary(label) and is_list(arguments) do
-    [called, _arity] = String.split(label, "/")
-    count = length(arguments)
+    # The label is one of this library, or the call is none of its calls.
+    case written(label) do
+      {module, name, _arity} ->
+        key = {module, name, length(arguments)}
+        called = shown(module <> "." <> name)
 
-    key =
-      case String.split(called, ".") do
-        [name] -> {@kernel, name, count}
-        [module, name] -> {module, name, count}
-      end
+        no_function(key, called, arguments) ||
+          Tools.wrong(called, Map.get(@parameters, key, []), arguments)
 
-    no_function(key, called, arguments) ||
-      Tools.wrong(called, Map.get(@parameters, key, []), arguments)
+      nil ->
+        nil
+    end
   end
 
   defp no_function(key, called, arguments) do

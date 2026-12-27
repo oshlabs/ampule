@@ -42,7 +42,9 @@ defmodule Ampule.Runner.Worker do
   alias Ampule.Run
 
   @typedoc "What a worker starts with: a run, or a snapshot of one."
-  @type job :: {:run, Run.t()} | {:load, snapshot :: binary, Program.t(), key :: binary | nil}
+  @type job ::
+          {:run, Run.t()}
+          | {:load, snapshot :: binary, Program.t(), key :: binary | nil, limits :: keyword}
 
   @typedoc ~S"""
   How a worker works: the steps of a slice, the key that snapshots are signed
@@ -105,8 +107,8 @@ defmodule Ampule.Runner.Worker do
 
   defp begin(state, {:run, %Run{} = run}), do: go_on(state, run)
 
-  defp begin(state, {:load, snapshot, program, key}) do
-    case Ampule.load(snapshot, program, verify: key) do
+  defp begin(state, {:load, snapshot, program, key, limits}) do
+    case Ampule.load(snapshot, program, verify: key, limits: limits) do
       {:ok, %Run{status: :waiting} = run} ->
         tell(state, {:loaded, run.limits})
         tell(state, {:waiting, run.request, nil, run.steps, Run.node(run)})

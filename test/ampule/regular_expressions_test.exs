@@ -138,7 +138,7 @@ defmodule Ampule.RegularExpressionsTest do
       assert message(~S'"#{~r/a/}"') == "~r/a/ cannot be put into a text with \#{}"
 
       assert message(~S'%{~r/a/ => 1}') ==
-               "a key of a map is a number, an atom or a text, but this is ~r/a/"
+               "a key of a map is a number, an atom or a text of 1024 bytes at the most, but this is ~r/a/"
 
       assert message(~S'~r/a/ < ~r/b/') ==
                "only two numbers or two pieces of text can be ordered, but this is ~r/a/ and ~r/b/"

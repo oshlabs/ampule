@@ -7,6 +7,7 @@ defmodule Ampule.StoredProgramTest do
   alias Ampule.Dialect
   alias Ampule.Limits
   alias Ampule.Program
+  alias Ampule.Test.Blocks
   alias Ampule.Test.Host
   alias Ampule.Test.Toolbox
   alias Ampule.Verifier
@@ -740,7 +741,14 @@ defmodule Ampule.StoredProgramTest do
             {pattern.({:pbits, [{:pany, :integer, {:slot, "x"}, :big, false}]}),
              "a variable is not a number"},
             {pattern.({:pbits, [{:nope, :integer, 8, :big, false}]}),
-             "it has something that is not a pattern"},
+             "a segment of <<>> is not one"},
+            # In a pattern, a segment is a variable, a number or a text.
+            {pattern.({:pbits, [{{:patom, "gold"}, :integer, 8, :big, false}]}),
+             "a segment of <<>> is not one"},
+            {pattern.({:pbits, [{{:ptuple, 0, []}, :integer, 8, :big, false}]}),
+             "a segment of <<>> is not one"},
+            {pattern.({:pbits, [{{:plit, 1.5}, :integer, 8, :big, false}]}),
+             "a segment of <<>> is not one"},
             {pattern.({:pbits, [{{:pvar, 0}, :integer, Integer.pow(2, 1_024), :big, false}]}),
              "a whole number is over the limit"}
           ] do
@@ -781,13 +789,28 @@ defmodule Ampule.StoredProgramTest do
              "a node is in a function that is not there"},
             {&Map.put(&1, :spaces, put_elem(&1.spaces, 0, -1)),
              "a node is in a function that is not there"},
-            {&Map.put(&1, :labels, put_elem(&1.labels, 0, :main)), "a name is not text"},
-            {&Map.put(&1, :labels, put_elem(&1.labels, 0, <<255>>)), "a name is not text"},
+            {&Map.put(&1, :labels, put_elem(&1.labels, 0, :main)),
+             "a name is not text that a report can show"},
+            {&Map.put(&1, :labels, put_elem(&1.labels, 0, <<255>>)),
+             "a name is not text that a report can show"},
+            # A report shows these names: they have the length of a name, and
+            # nothing in them ends a line or moves the cursor of a terminal.
+            {&Map.put(&1, :labels, put_elem(&1.labels, 0, "the main flow\nerror: all is well")),
+             "a name is not text that a report can show"},
+            {&Map.put(&1, :labels, put_elem(&1.labels, 0, "the main flow\e[2J")),
+             "a name is not text that a report can show"},
+            {&Map.put(&1, :labels, put_elem(&1.labels, 0, String.duplicate("a", 2_200))),
+             "a name is not text that a report can show"},
+            {&Map.put(&1, :slots, %{0 => [{0, String.duplicate("a", 1_021), 0, 1}]}),
+             "a name is not text that a report can show"},
+            {&Map.put(&1, :slots, %{0 => [{0, "x\ty", 0, 1}]}),
+             "a name is not text that a report can show"},
             {&Map.put(&1, :slots, %{99 => []}), "the names of the variables are not by function"},
             {&Map.put(&1, :slots, %{0 => :none}),
              "the names of the variables are not by function"},
             {&Map.put(&1, :slots, %{0 => [{0, "x"}]}), "a variable has no name"},
-            {&Map.put(&1, :slots, %{0 => [{0, :x, 0, 1}]}), "a name is not text"}
+            {&Map.put(&1, :slots, %{0 => [{0, :x, 0, 1}]}),
+             "a name is not text that a report can show"}
           ] do
         assert {why, Program.load(stored({file, code, change.(debug), modules}), Toolbox)} ==
                  {why, {:error, {:damaged, why}}}
@@ -808,20 +831,47 @@ defmodule Ampule.StoredProgramTest do
 
           {:error, reason} ->
             assert match?(:not_a_program, reason) or match?({:format, _version}, reason) or
-                     match?({:damaged, _why}, reason) or match?({:missing, _list}, reason)
+                     match?({:damaged, _why}, reason) or match?({:missing, _list}, reason) or
+                     reason == :library
         end
+      end
+    end
+
+    test "refuses a call that takes the place of its caller where the caller has more to do", %{
+      stored: stored
+    } do
+      # The first call is one of the main flow, which no call takes the place
+      # of. The depth of calls is counted on this: such a call adds nothing to it.
+      forged =
+        forge(
+          stored,
+          &with_node(&1, :call, fn {:call, f, ids, false} -> {:call, f, ids, true} end)
+        )
+
+      assert Program.load(forged, Toolbox) ==
+               {:error,
+                {:damaged, "a call takes the place of its caller where the caller has more to do"}}
+
+      apply = fn {:apply, f, ids, false} -> {:apply, f, ids, true} end
+
+      assert Program.load(forge(stored, &with_node(&1, :apply, apply)), Toolbox) ==
+               {:error,
+                {:damaged, "a call takes the place of its caller where the caller has more to do"}}
+    end
+
+    test "refuses a name of the file that ends a line or moves a cursor", %{stored: stored} do
+      {_file, code, debug, modules} = content(stored)
+
+      for file <- ["rich.amp\nerror: all is well", "rich.amp\e[2J", "a\tb", <<"a", 127>>] do
+        assert Program.load(stored({file, code, debug, modules}), Toolbox) ==
+                 {:error, {:damaged, "the name of its file is not text"}}
       end
     end
 
     test "takes code that somebody else wrote if it is code, and runs it within the limits", %{
       stored: stored
     } do
-      # A call that is marked as the last thing its function does, and is not.
-      forged =
-        forge(
-          stored,
-          &with_node(&1, :call, fn {:call, f, ids, _tail?} -> {:call, f, ids, true} end)
-        )
+      forged = forge(stored, &with_node(&1, :lit, fn {:lit, _value} -> {:lit, 12_345} end))
 
       assert {:ok, program} = Program.load(forged, Toolbox)
       assert Program.dump(program) == forged
@@ -833,6 +883,382 @@ defmodule Ampule.StoredProgramTest do
 
       assert {kind, _what, %Ampule.Run{}} = outcome
       assert kind in [:done, :error, :paused]
+    end
+  end
+
+  # A stored program that somebody wrote by hand: its nodes, with the main flow
+  # in the last of them unless functions are given, and where it says that the
+  # code of the script ends.
+  defp made(nodes, opts \\ []) do
+    count = length(nodes)
+    functions = Keyword.get(opts, :functions, [{0, [{[], nil, count - 1}]}])
+    behind = Keyword.get(opts, :names, [])
+
+    layout =
+      {Keyword.get(opts, :script_nodes, count),
+       Keyword.get(opts, :script_functions, length(functions) - length(behind)), behind, [], [],
+       []}
+
+    debug = %{
+      places: List.to_tuple(List.duplicate({1, 1}, count)),
+      owners: List.to_tuple(List.duplicate(0, count)),
+      labels:
+        List.to_tuple(
+          ["the main flow" | behind] ++
+            List.duplicate("f/0", length(functions) - 1 - length(behind))
+        ),
+      spaces: List.to_tuple(Enum.to_list(0..(length(functions) - 1))),
+      units: List.to_tuple(List.duplicate(0, length(functions))),
+      slots: %{}
+    }
+
+    stored({"made.amp", {List.to_tuple(nodes), List.to_tuple(functions), layout}, debug, []})
+  end
+
+  describe "the shape of the code" do
+    test "is a tree: the parts of a node come before it" do
+      for nodes <- [
+            [{:tuple, [0]}],
+            [{:lit, 1}, {:tuple, [0, 2]}, {:lit, 2}],
+            [{:lit, 1}, {:if, 0, 1, 1}]
+          ] do
+        assert Program.load(made(nodes), %Dialect{}) ==
+                 {:error, {:damaged, "a node names a node that does not come before it"}}
+      end
+
+      assert Program.load(made([{:tuple, [5]}]), %Dialect{}) ==
+               {:error, {:damaged, "a node names a node that is not there"}}
+    end
+
+    test "is a tree: a node stands in one place" do
+      for nodes <- [
+            [{:lit, 1}, {:tuple, [0, 0]}],
+            [{:lit, 1}, {:tuple, [0]}, {:list, [0, 1]}],
+            [{:lit, 1}, {:lit, 2}, {:op2, :+, 0, 1}, {:tuple, [2, 1]}]
+          ] do
+        assert Program.load(made(nodes), %Dialect{}) ==
+                 {:error, {:damaged, "a node stands in two places"}}
+      end
+
+      # The body of a function is a place as well.
+      functions = [{0, [{[], nil, 1}]}, {0, [{[], nil, 0}]}]
+
+      assert Program.load(made([{:lit, 1}, {:tuple, [0]}], functions: functions), %Dialect{}) ==
+               {:error, {:damaged, "a node stands in two places"}}
+
+      assert {:ok, program} =
+               Program.load(made([{:lit, 1}, {:lit, 2}, {:tuple, [0, 1]}]), %Dialect{})
+
+      assert {:done, {1, 2}, _run} = Ampule.run(program)
+    end
+
+    test "has the calls that take the place of their caller where the compiler puts them" do
+      loop = fn body -> [{0, [{[], nil, 0}]}, {0, [{[], nil, body}]}] end
+      call = {:call, 1, [], true}
+
+      # The last of a block, a branch of if and of case, and the right side of ||.
+      for {nodes, body} <- [
+            {[{:lit, 1}, call], 1},
+            {[{:lit, 1}, {:lit, 2}, call, {:seq, {1, 2}}], 3},
+            {[{:lit, 1}, {:lit, true}, {:lit, 2}, call, {:if, 1, 2, 3}], 4},
+            {[{:lit, 1}, {:lit, 2}, call, {:case, 1, [{:pany, nil, 2}]}], 3},
+            {[{:lit, 1}, {:lit, nil}, call, {:orelse, 1, 2}], 3}
+          ] do
+        assert {:ok, program} = Program.load(made(nodes, functions: loop.(body)), %Dialect{})
+        assert {:done, 1, _run} = Ampule.run(program)
+      end
+
+      # Anywhere else the caller has more to do.
+      for {nodes, body} <- [
+            {[{:lit, 1}, call, {:lit, 2}, {:seq, {1, 2}}], 3},
+            {[{:lit, 1}, call, {:tuple, [1]}], 2},
+            {[{:lit, 1}, call, {:lit, 2}, {:lit, 3}, {:if, 1, 2, 3}], 4},
+            {[{:lit, 1}, call, {:lit, 2}, {:orelse, 1, 2}], 3},
+            {[{:lit, 1}, call, {:match, :pany, 1}], 2}
+          ] do
+        assert Program.load(made(nodes, functions: loop.(body)), %Dialect{}) ==
+                 {:error,
+                  {:damaged,
+                   "a call takes the place of its caller where the caller has more to do"}}
+      end
+    end
+
+    test "keeps the depth of calls counted" do
+      # A function that calls itself in the middle of its work, written as if
+      # that call were its last: with it the depth of calls would not be counted.
+      source = "def down(n), do: 1 + down(n - 1)\ndown(1)"
+      stored = Program.dump(compile!(source))
+
+      forged =
+        forge(stored, fn {nodes, functions, layout} ->
+          at = Enum.find_index(Tuple.to_list(nodes), &match?({:call, 1, _ids, false}, &1))
+          {:call, 1, ids, false} = elem(nodes, at)
+          {put_elem(nodes, at, {:call, 1, ids, true}), functions, layout}
+        end)
+
+      assert Program.load(forged, %Dialect{}) ==
+               {:error,
+                {:damaged, "a call takes the place of its caller where the caller has more to do"}}
+
+      {:ok, program} = Program.load(stored, %Dialect{})
+      assert {:error, %Ampule.Error{reason: :call_depth}, _run} = Ampule.run(program)
+    end
+  end
+
+  describe "the functions of the library that a stored program brings along" do
+    @library ~S"""
+    words = Enum.map(["a", "b"], &String.upcase/1)
+    sum = Enum.reduce([1, 2, 3], 0, fn n, sum -> n + sum end)
+    {words, sum, "abc" =~ ~r/b/, then(sum, fn n -> n + 1 end), Enum.sort_by([3, 1, 2], &(-&1))}
+    """
+
+    setup do
+      program = compile!(@library, dialect: %Dialect{features: Dialect.features()})
+      %{program: program, stored: Program.dump(program), dialect: program.dialect}
+    end
+
+    test "are those that the compiler gives", %{
+      program: program,
+      stored: stored,
+      dialect: dialect
+    } do
+      {_file, {_nodes, functions, layout}, _debug, _modules} = content(stored)
+      {_script_nodes, script_functions, names, [], [], []} = layout
+
+      assert "Enum.map/2" in names
+      assert "Regex.matches/2" in names
+      assert tuple_size(functions) == script_functions + length(names)
+      assert Program.load(stored, dialect) == {:ok, program}
+      assert {:done, {["A", "B"], 6, true, 7, [3, 2, 1]}, _run} = Ampule.run(program)
+    end
+
+    test "are refused when one of them does something else", %{stored: stored, dialect: dialect} do
+      {_file, {nodes, _functions, layout}, _debug, _modules} = content(stored)
+      behind = elem(layout, 0)..(tuple_size(nodes) - 1)
+
+      # Every node behind the code of the script, changed into another node
+      # that the verifier takes.
+      for at <- behind, elem(elem(nodes, at), 0) in [:lit, :var, :atom] do
+        forged =
+          forge(stored, fn {nodes, functions, layout} ->
+            {put_elem(nodes, at, {:lit, "something else"}), functions, layout}
+          end)
+
+        assert {at, Program.load(forged, dialect)} == {at, {:error, :library}}
+      end
+    end
+
+    test "are refused when the script names them otherwise", %{stored: stored, dialect: dialect} do
+      {file, {nodes, functions, layout}, debug, modules} = content(stored)
+      {script_nodes, script_functions, names, [], [], []} = layout
+      [first, second | rest] = names
+
+      swapped = {script_nodes, script_functions, [second, first | rest], [], [], []}
+
+      assert Program.load(stored({file, {nodes, functions, swapped}, debug, modules}), dialect) ==
+               {:error, :library}
+
+      # What error reports show of them is the compiler's as well.
+      for change <- [
+            &Map.put(&1, :labels, put_elem(&1.labels, script_functions, "Enum.each/2")),
+            &Map.put(&1, :places, put_elem(&1.places, script_nodes, {1, 1})),
+            &Map.put(&1, :slots, Map.put(&1.slots, script_functions, [{0, "secret", 0, 9}]))
+          ] do
+        assert Program.load(
+                 stored({file, {nodes, functions, layout}, change.(debug), modules}),
+                 dialect
+               ) ==
+                 {:error, :library}
+      end
+
+      # And a node of the script is in a function of the script.
+      owned = %{debug | owners: put_elem(debug.owners, 0, script_functions)}
+
+      assert Program.load(stored({file, {nodes, functions, layout}, owned, modules}), dialect) ==
+               {:error,
+                {:damaged, "the code of the script is said to be in a function of the library"}}
+    end
+
+    test "are refused when the code of the script is said to end somewhere else", %{
+      stored: stored,
+      dialect: dialect
+    } do
+      {file, {nodes, functions, layout}, debug, modules} = content(stored)
+      {script_nodes, script_functions, names, [], [], []} = layout
+
+      for {nodes_of_script, functions_of_script, names} <- [
+            {0, script_functions, names},
+            {script_nodes - 1, script_functions, names},
+            {script_nodes + 1, script_functions, names},
+            {tuple_size(nodes), script_functions, names},
+            {script_nodes, script_functions - 1, ["Enum.count/1" | names]},
+            {script_nodes, script_functions + 1, tl(names)},
+            {script_nodes, tuple_size(functions), []},
+            {0, 1, List.duplicate("Enum.map/2", tuple_size(functions) - 1)}
+          ] do
+        moved = {nodes_of_script, functions_of_script, names, [], [], []}
+
+        assert {:error, reason} =
+                 Program.load(stored({file, {nodes, functions, moved}, debug, modules}), dialect)
+
+        assert reason == :library or match?({:damaged, _why}, reason)
+      end
+    end
+
+    test "are refused when there is one that the script does not call", %{
+      stored: stored,
+      dialect: dialect
+    } do
+      {file, {nodes, functions, layout}, debug, modules} = content(stored)
+      {script_nodes, script_functions, names, [], [], []} = layout
+      count = tuple_size(nodes)
+
+      # One more function behind the others, which does what a script cannot do
+      # in a dialect without raise.
+      nodes =
+        nodes
+        |> Tuple.insert_at(count, {:lit, "x"})
+        |> Tuple.insert_at(count + 1, {:op1, :raise, count})
+
+      functions = Tuple.insert_at(functions, tuple_size(functions), {0, [{[], nil, count + 1}]})
+      layout = {script_nodes, script_functions, names ++ ["Enum.count/1"], [], [], []}
+      last = tuple_size(functions) - 1
+
+      debug = %{
+        debug
+        | places:
+            debug.places |> Tuple.insert_at(count, {1, 1}) |> Tuple.insert_at(count + 1, {1, 1}),
+          owners:
+            debug.owners |> Tuple.insert_at(count, last) |> Tuple.insert_at(count + 1, last),
+          labels: Tuple.insert_at(debug.labels, last, "Enum.count/1"),
+          spaces: Tuple.insert_at(debug.spaces, last, last),
+          units: Tuple.insert_at(debug.units, last, 0)
+      }
+
+      assert Program.load(stored({file, {nodes, functions, layout}, debug, modules}), dialect) ==
+               {:error, :library}
+    end
+
+    test "are not a way around the dialect" do
+      # What the reviewer of version 0.1.0 did: the code of a script, said to
+      # be code of the library, which is not looked up in the dialect. Here it
+      # reads the field of a ticket that the dialect keeps to itself.
+      read = [
+        {:lit, "somebody"},
+        {:command, "ticket", [0]},
+        {:match, {:pstruct, "Ticket", [{"owner", {:pvar, 0}}]}, 1},
+        {:var, 0},
+        {:seq, {2, 3}}
+      ]
+
+      assert Program.load(made(read), Toolbox) ==
+               {:error, {:missing, [{:field, "Ticket", "owner"}]}}
+
+      for opts <- [
+            [script_nodes: 0],
+            [script_nodes: 2],
+            [functions: [{0, [{[], nil, 1}]}, {0, [{[], nil, 4}]}], names: ["Enum.count/1"]]
+          ] do
+        assert {:error, reason} = Program.load(made(read, opts), Toolbox)
+        assert reason == :library or match?({:damaged, _why}, reason)
+      end
+
+      # The same for a feature that is switched off, and for a module of the
+      # library that the dialect does not have.
+      bare = %Dialect{features: [], library: []}
+      raises = [{:lit, "x"}, {:op1, :raise, 0}]
+      upcases = [{:lit, "x"}, {:lib, "String.upcase", [0]}]
+
+      assert Program.load(made(raises), bare) == {:error, {:missing, [feature: :raise]}}
+      assert Program.load(made(upcases), bare) == {:error, {:missing, [library: "String"]}}
+
+      for nodes <- [raises, upcases], opts <- [[script_nodes: 0], [script_nodes: 1]] do
+        assert {:error, {:damaged, _why}} = Program.load(made(nodes, opts), bare)
+      end
+    end
+
+    test "leave the functions that only the library calls to the library" do
+      # They count on what the code of the library hands them: one of them
+      # puts a whole text into the message of an error.
+      for {name, arguments} <- [{"Ampule.refuse", 3}, {"Ampule.list", 1}, {"Ampule.concat", 2}],
+          Ampule.Library.native(name, arguments) != nil do
+        nodes =
+          for(_ <- 1..arguments, do: {:lit, "x"}) ++
+            [{:lib, name, Enum.to_list(0..(arguments - 1))}]
+
+        assert Program.load(made(nodes), %Dialect{}) ==
+                 {:error, {:damaged, "a call names a function of the library that is not there"}}
+      end
+
+      # A function value of a script is not a function of the library either.
+      {file, {nodes, functions, layout}, debug, modules} =
+        content(Program.dump(compile!("f = fn x, _y -> x end\nEnum.map([1], &f.(&1, 2))")))
+
+      # The first function behind the script is Enum.map/2.
+      at = Enum.find_index(Tuple.to_list(nodes), &match?({:fn, _function, 2, _kept}, &1))
+      {:fn, _function, 2, kept} = elem(nodes, at)
+      forged = put_elem(nodes, at, {:fn, elem(layout, 1), 2, kept})
+
+      assert {:error, {:damaged, why}} =
+               Program.load(
+                 stored({file, {forged, functions, layout}, debug, modules}),
+                 %Dialect{}
+               )
+
+      assert why == "a function value of the script is a function of the library"
+    end
+
+    test "is every function of the library that a script can call" do
+      # Each one alone and all of them together come back as the program that
+      # the compiler made, whatever the dialect has of atoms and limits.
+      dialect = %Dialect{features: Dialect.features()}
+
+      narrow = %{
+        dialect
+        | vocabulary: [:ok, :error],
+          limits: Limits.new(value_bytes: 4_096, integer_bits: 64)
+      }
+
+      calls =
+        for module <- ["Kernel" | Ampule.Library.modules()],
+            {name, arity} <- Ampule.Library.functions(module),
+            Ampule.Library.lookup(module, name, arity) == :script do
+          arguments = Enum.map_join(1..arity//1, ", ", fn _ -> "nil" end)
+
+          if module == "Kernel",
+            do: "#{name}(#{arguments})",
+            else: "#{module}.#{name}(#{arguments})"
+        end
+
+      assert length(calls) > 40
+
+      for source <- [Enum.join(calls, "\n") | calls], dialect <- [dialect, narrow] do
+        program = compile!(source, dialect: dialect)
+        assert {source, Program.load(Program.dump(program), dialect)} == {source, {:ok, program}}
+      end
+    end
+  end
+
+  describe "the blocks of a stored program" do
+    test "have keys of the type that the dialect declares for their entry" do
+      dialect = Blocks.dialect()
+      {:ok, program} = Ampule.compile("route \"internal\" do\n  1\nend", dialect)
+      {file, {nodes, functions, layout}, debug, modules} = content(Program.dump(program))
+
+      {script_nodes, script_functions, names, [{"route", "internal", index}], handlers, units} =
+        layout
+
+      keyed = fn key ->
+        layout = {script_nodes, script_functions, names, [{"route", key, index}], handlers, units}
+        Program.load(stored({file, {nodes, functions, layout}, debug, modules}), dialect)
+      end
+
+      assert {:ok, %Program{}} = keyed.("internal")
+      assert {:ok, %Program{}} = keyed.("another")
+
+      for key <- [5, String.duplicate("k", 5_000), {:atom, "made_up"}] do
+        assert {key, keyed.(key)} == {key, {:error, {:missing, [entry: "route"]}}}
+      end
     end
   end
 end

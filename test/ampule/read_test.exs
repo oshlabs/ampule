@@ -81,6 +81,47 @@ defmodule Ampule.ReadTest do
     assert Process.info(self(), :message_queue_len) == {:message_queue_len, 0}
   end
 
+  # What a function gives as soon as it gives something that is neither nil
+  # nor false, within two seconds.
+  defp eventually(fun, tries \\ 400) do
+    case fun.() do
+      nothing when nothing in [nil, false] and tries > 0 ->
+        Process.sleep(5)
+        eventually(fun, tries - 1)
+
+      nothing when nothing in [nil, false] ->
+        flunk("nothing in two seconds")
+
+      something ->
+        something
+    end
+  end
+
+  test "ends the reading when the process that asked is gone" do
+    # Names with dots between them: the parser of Elixir takes seconds for
+    # this text, and tens of megabytes.
+    source = String.duplicate("A.", 100_000) <> "A"
+    before = Process.list()
+    asking = spawn(fn -> Syntax.read(source, @limits) end)
+
+    # The watcher is the process that monitors the one that asked, and the
+    # reader is the process that the watcher is linked to.
+    {watcher, reader} =
+      eventually(fn ->
+        Enum.find_value(Process.list() -- before, fn pid ->
+          with {:monitors, monitors} <- Process.info(pid, :monitors),
+               true <- {:process, asking} in monitors,
+               {:links, [reader]} <- Process.info(pid, :links),
+               do: {pid, reader}
+        end)
+      end)
+
+    assert Process.alive?(reader)
+    Process.exit(asking, :kill)
+
+    assert eventually(fn -> not Process.alive?(reader) and not Process.alive?(watcher) end)
+  end
+
   test "leaves nothing behind in the process that asks" do
     {:links, links} = Process.info(self(), :links)
     {:monitors, monitors} = Process.info(self(), :monitors)

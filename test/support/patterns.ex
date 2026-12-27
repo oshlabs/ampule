@@ -25,7 +25,17 @@ defmodule Ampule.Test.Patterns do
   # outside of ASCII (k and s), letters outside of ASCII with two cases, the
   # ends of a line, blanks and marks.
   @letters ["a", "b", "c", "k", "s", "K", "S", "x", "A", "0", "1", "_"]
-  @wide ["é", "É", "ß", <<0x212A::utf8>>, <<0x017F::utf8>>, <<0x0663::utf8>>, <<0xA0::utf8>>]
+  @wide [
+    "é",
+    "É",
+    "ß",
+    # Its second byte is 0x85, which the engine takes for a blank with x.
+    "Å",
+    <<0x212A::utf8>>,
+    <<0x017F::utf8>>,
+    <<0x0663::utf8>>,
+    <<0xA0::utf8>>
+  ]
   @marks [" ", "-", ",", "\n", "\r", "\t"]
 
   @doc "The text of a pattern."
@@ -45,7 +55,12 @@ defmodule Ampule.Test.Patterns do
       {3, map(set(), &{&1, true})},
       {2, map(member_of(~W|^ $ \A \z \Z \b \B|), &{&1, false})},
       {1,
-       map(member_of(~W|\1 \C \y (?=a) (?<=a) (?i) [[:alpha:]] { a++ \x{110000}|), &{&1, false})}
+       map(
+         member_of(
+           ~W|\1 \C \y (?=a) (?<=a) (?i) [[:alpha:]] { a++ \x{110000} [:a:] [.a.] [=a=] [.a] [:a]|
+         ),
+         &{&1, false}
+       )}
     ])
   end
 
@@ -63,6 +78,8 @@ defmodule Ampule.Test.Patterns do
         "[" <> Enum.join(items) <> "]",
         "[^" <> Enum.join(items) <> "]",
         "[]" <> Enum.join(items) <> "]",
+        "[]-" <> Enum.join(items) <> "]",
+        "[^]-" <> Enum.join(items) <> "]",
         "[" <> Enum.join(items) <> "-]"
       ])
     end)

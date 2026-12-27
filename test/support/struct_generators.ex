@@ -222,7 +222,13 @@ defmodule Ampule.Test.StructGenerators do
       changed(account(), :plan, [:platinum]),
       changed(account(), :name, [:somebody]),
       changed(uri(), :user, [:somebody]),
-      changed(note(0), :tags, [[:platinum], [%{platinum: 1}], [{1, [:not_of_the_vocabulary]}]])
+      changed(note(0), :tags, [[:platinum], [%{platinum: 1}], [{1, [:not_of_the_vocabulary]}]]),
+      # In a field that scripts do not see, where the door names nothing of it.
+      changed(call(), :secret, [:platinum, [%{deep: [:platinum]}], {:platinum, 1}]),
+      changed(account(), :password, [:platinum, [:somebody]]),
+      bind(account(), fn account ->
+        map(call(), &%{&1 | secret: %{account | plan: :platinum}})
+      end)
     ])
   end
 

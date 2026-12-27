@@ -58,7 +58,7 @@ defmodule Ampule.Snapshot do
   # Nothing in here raises because of what a snapshot holds.
 
   import Bitwise, only: [bsl: 2, bsr: 2]
-  import Ampule.Walk, only: [is_exposed: 1, is_key: 1, is_plain_map: 1]
+  import Ampule.Walk, only: [is_entry_key: 1, is_exposed: 1, is_key: 1, is_plain_map: 1]
 
   alias Ampule.Command
   alias Ampule.Door
@@ -71,6 +71,7 @@ defmodule Ampule.Snapshot do
   alias Ampule.Run
   alias Ampule.Symbol
   alias Ampule.Type
+  alias Ampule.Walk
 
   @magic "AMPR"
   @format 1
@@ -176,6 +177,7 @@ defmodule Ampule.Snapshot do
   defp held(value, left) when is_plain_map(value) or is_exposed(value),
     do: held_entries(:maps.next(:maps.iterator(value)), left - 1)
 
+  defp held(value, left) when is_integer(value), do: left - Walk.whole_parts(value)
   defp held(_value, left), do: left - 1
 
   defp held_elements(_tuple, index, size, left) when index > size, do: left
@@ -362,7 +364,8 @@ defmodule Ampule.Snapshot do
 
   defp put(_value, left) when left <= 0, do: throw(:over)
   defp put(value, left) when is_binary(value), do: {value, left - 1 - bsr(byte_size(value), 3)}
-  defp put(value, left) when is_number(value), do: {value, left - 1}
+  defp put(value, left) when is_integer(value), do: {value, left - Walk.whole_parts(value)}
+  defp put(value, left) when is_float(value), do: {value, left - 1}
 
   defp put(value, left) when value == nil or value == true or value == false,
     do: {value, left - 1}
@@ -435,20 +438,28 @@ defmodule Ampule.Snapshot do
   a hash, or nil when it has none. With a `key`, a snapshot that is not signed
   with that key is refused before anything of it is decoded.
   """
-  @spec load(binary, Program.t() | (binary -> Program.t() | nil), binary | nil) ::
+  @spec load(binary, Program.t() | (binary -> Program.t() | nil), binary | nil, keyword) ::
           {:ok, Run.t()} | {:error, refusal}
-  def load(<<@magic, @format, signed, hash::binary-size(32), rest::binary>>, program, key)
+  def load(snapshot, program, key, limits \\ [])
+
+  def load(<<@magic, @format, signed, hash::binary-size(32), rest::binary>>, program, key, limits)
       when signed in [0, 1] do
     with {:ok, body} <- body(signed, hash, rest, key),
          {:ok, program} <- program(program, hash) do
-      read(body, program)
+      # A snapshot whose signature was checked is one that the host wrote, and
+      # says itself what the limits of its run are. Any other is held to the
+      # limits that the host names here.
+      most =
+        if signed == 1 and key != nil, do: nil, else: Limits.merge(program.dialect.limits, limits)
+
+      read(body, program, most)
     end
   end
 
-  def load(<<@magic, format, _rest::binary>>, _program, _key) when format != @format,
+  def load(<<@magic, format, _rest::binary>>, _program, _key, _limits) when format != @format,
     do: {:error, {:format, format}}
 
-  def load(_other, _program, _key), do: {:error, :not_a_snapshot}
+  def load(_other, _program, _key, _limits), do: {:error, :not_a_snapshot}
 
   defp body(0, _hash, body, nil), do: {:ok, body}
   defp body(0, _hash, _body, _key), do: {:error, :bad_signature}
@@ -486,8 +497,8 @@ defmodule Ampule.Snapshot do
   # The checks below refuse with a reason. Should one of them fail in a way that
   # nobody thought of, that is a refusal as well: a snapshot never makes load/3
   # raise.
-  defp read(body, %Program{} = program) do
-    checked(body, program)
+  defp read(body, %Program{} = program, most) do
+    checked(body, program, most)
   rescue
     _exception -> {:error, {:damaged, "it is not a state that Ampule wrote"}}
   catch
@@ -499,9 +510,9 @@ defmodule Ampule.Snapshot do
   @spec invalid(String.t(), String.t()) :: no_return
   defp invalid(name, why), do: throw({:invalid_struct, name <> ": " <> why})
 
-  defp checked(body, program) do
+  defp checked(body, program, most) do
     {limits, steps, debt, effects, quotas, context, machine} = shape(decode(body))
-    limits = limits(limits)
+    limits = within(limits(limits), most)
     {nodes, _functions, layout, names} = Program.code(program)
     {_script_nodes, _script_functions, _names, blocks, handlers, _modules} = layout
 
@@ -536,10 +547,15 @@ defmodule Ampule.Snapshot do
     effects = counted(effects, known, "an effect that was asked for")
     {machine, args} = machine(machine, d, limits.value_parts)
 
+    steps = count(steps, "the steps")
+
     kept = %{
       machine: machine,
-      debt: count(debt, "the steps that are owed"),
-      steps: count(steps, "the steps"),
+      # What a run owes it has used, so it owes no more than that. With more,
+      # the calls of the host would pay off steps for ever and the run would
+      # not move.
+      debt: min(count(debt, "the steps that are owed"), steps),
+      steps: steps,
       effects: effects,
       quotas: counted(quotas, known, "a quota"),
       request: request(machine, args, effects, d)
@@ -578,6 +594,21 @@ defmodule Ampule.Snapshot do
   end
 
   defp limits(_other), do: damaged("the limits are not limits")
+
+  # The limits of a run whose snapshot nobody signed: none of those that bound
+  # what a run holds and what one step does is above what the host allows. They
+  # are what keeps the memory of the VM, and whoever wrote the binary chose
+  # them. The steps of its whole life are a counter of the run, like the steps
+  # that it has used: Ampule.grant/2 raises them for one run.
+  @sizes [:source_bytes, :call_depth, :value_bytes, :integer_bits, :compare_parts, :value_parts]
+
+  defp within(limits, nil), do: limits
+
+  defp within(limits, most) do
+    Enum.reduce(@sizes, limits, fn name, limits ->
+      Map.update!(limits, name, &min(&1, Map.fetch!(most, name)))
+    end)
+  end
 
   defp count(count, _what) when is_integer(count) and count >= 0 and count < @most, do: count
   defp count(_other, what), do: damaged("#{what} are not a count")
@@ -919,7 +950,7 @@ defmodule Ampule.Snapshot do
 
   defp get(term, left, d) when is_integer(term) do
     if term < d.whole and term > -d.whole,
-      do: {term, left - 1},
+      do: {term, left - Walk.whole_parts(term)},
       else: damaged("a whole number is over the limit")
   end
 
@@ -1109,7 +1140,10 @@ defmodule Ampule.Snapshot do
 
   defp get_pairs([key, value | rest], left, d, pairs) do
     {key, left} = get(key, left, d)
+
     if not is_key(key), do: damaged("a map has a key that is not a number, an atom or a text")
+    if not is_entry_key(key), do: damaged("a map has a key that is longer than a key can be")
+
     {value, left} = get(value, left, d)
     get_pairs(rest, left, d, [{key, value} | pairs])
   end

@@ -103,8 +103,15 @@ defmodule Ampule.Syntax do
   # Elixir's parser takes memory that is many times the size of the text. Measured
   # with the limit below as the memory of a process, the worst text that parses
   # needed 896 bytes for each of its bytes, and the worst that does not, a row of
-  # one operator such as "-" or "^", 1,920. The time was 394 ms at the most, for
-  # a text of 262,144 bytes.
+  # one operator such as "-" or "^", 1,920.
+  #
+  # The time of most texts is small: 394 ms was the most among the texts that
+  # were tried for memory, at 262,144 bytes. The parser takes time with the
+  # square of the size for names with dots between them, as in A.A.A: 1.4
+  # seconds for 80,000 bytes and 5.3 for 160,000, and a text of the largest
+  # size of that kind runs into the limit below after 10.2 seconds. So the
+  # limit is what bounds the time of reading, and a text can be written that
+  # takes all of it.
   @read_base_bytes 16 * 1024 * 1024
   @read_bytes_for_a_byte 1_536
   @read_base_ms 5_000
@@ -138,10 +145,41 @@ defmodule Ampule.Syntax do
 
   defp apart(source, limits, what, bytes, ms) do
     reply_to = Process.alias()
+    asking = self()
+    _watching = spawn(fn -> watched(asking, reply_to, source, limits, what, bytes, ms) end)
 
-    {pid, monitor} =
+    result =
+      receive do
+        {^reply_to, result} -> result
+      after
+        ms + @read_grace_ms -> unreadable(what)
+      end
+
+    # After this, an answer that is still on its way is dropped by the VM. One
+    # that arrived between the first answer and this line is taken out of the
+    # mailbox: at the time limit the reader and its watcher can both have sent one.
+    _ = Process.unalias(reply_to)
+
+    receive do
+      {^reply_to, _late} -> result
+    after
+      0 -> result
+    end
+  end
+
+  # Starts the process that reads the text, and watches it. The reader answers
+  # the process that asked by itself, so what it read is copied once. The
+  # watcher ends the reader when the reading takes too long, and when the
+  # process that asked is gone: a compile leaves nothing behind that works on,
+  # whatever becomes of its caller. It holds the text by reference and nothing
+  # of what is read.
+  defp watched(asking, reply_to, source, limits, what, bytes, ms) do
+    Process.flag(:trap_exit, true)
+    asked = Process.monitor(asking)
+
+    reader =
       :erlang.spawn_opt(fn -> send(reply_to, {reply_to, parsed(source, limits, what)}) end, [
-        :monitor,
+        :link,
         max_heap_size: %{
           size: div(bytes, :erlang.system_info(:wordsize)),
           kill: true,
@@ -150,32 +188,23 @@ defmodule Ampule.Syntax do
         }
       ])
 
-    result =
-      receive do
-        {^reply_to, result} ->
-          true = Process.demonitor(monitor, [:flush])
-          result
-
-        {:DOWN, ^monitor, :process, ^pid, :killed} ->
-          {:error, {nil, "the #{what} needs more memory to be read than its size allows", nil}}
-
-        {:DOWN, ^monitor, :process, ^pid, _reason} ->
-          unreadable(what)
-      after
-        ms ->
-          stop(pid, monitor)
-          {:error, {nil, "the #{what} takes too long to read", nil}}
-      end
-
-    # After this, an answer that is still on its way is dropped by the VM. One
-    # that arrived between the time limit and this line is taken out of the
-    # mailbox.
-    _ = Process.unalias(reply_to)
-
     receive do
-      {^reply_to, _late} -> result
+      {:EXIT, ^reader, :normal} ->
+        :ok
+
+      {:EXIT, ^reader, :killed} ->
+        memory = "the #{what} needs more memory to be read than its size allows"
+        send(reply_to, {reply_to, {:error, {nil, memory, nil}}})
+
+      {:EXIT, ^reader, _reason} ->
+        send(reply_to, {reply_to, unreadable(what)})
+
+      {:DOWN, ^asked, :process, ^asking, _reason} ->
+        Process.exit(reader, :kill)
     after
-      0 -> result
+      ms ->
+        Process.exit(reader, :kill)
+        send(reply_to, {reply_to, {:error, {nil, "the #{what} takes too long to read", nil}}})
     end
   end
 
@@ -188,18 +217,6 @@ defmodule Ampule.Syntax do
   end
 
   defp unreadable(what), do: {:error, {nil, "the #{what} could not be read", nil}}
-
-  defp stop(pid, monitor) do
-    true = Process.exit(pid, :kill)
-
-    receive do
-      {:DOWN, ^monitor, :process, ^pid, _reason} -> :ok
-    after
-      @read_grace_ms ->
-        true = Process.demonitor(monitor, [:flush])
-        :ok
-    end
-  end
 
   # The place of the first byte that is not text.
   defp first_invalid(source) do
@@ -757,9 +774,9 @@ defmodule Ampule.Syntax do
   defp segment({:"::", meta, [value, written]}, at) do
     at = position(meta, at)
 
-    case modifiers(written, at) do
-      {:ok, modifiers} ->
-        {:segment, first_position([value], at), form(value, at), modifiers}
+    case modifiers(written, at, []) do
+      modifiers when is_list(modifiers) ->
+        {:segment, first_position([value], at), form(value, at), Enum.reverse(modifiers)}
 
       :error ->
         {:invalid, at,
@@ -769,23 +786,27 @@ defmodule Ampule.Syntax do
 
   defp segment(value, at), do: {:segment, first_position([value], at), form(value, at), []}
 
-  defp modifiers({:-, _meta, [left, right]}, at) do
-    with {:ok, left} <- modifiers(left, at),
-         {:ok, right} <- modifiers(right, at),
-         do: {:ok, left ++ right}
+  # The words after ::, the last one first, before those that were found. A
+  # script can write very many of them, and joining lists on the way back would
+  # copy them once for every word.
+  defp modifiers({:-, _meta, [left, right]}, at, found) do
+    case modifiers(left, at, found) do
+      :error -> :error
+      found -> modifiers(right, at, found)
+    end
   end
 
-  defp modifiers({:"$lit", meta, [size]}, at) when is_integer(size),
-    do: {:ok, [{"size", {:literal, position(meta, at), size}}]}
+  defp modifiers({:"$lit", meta, [size]}, at, found) when is_integer(size),
+    do: [{"size", {:literal, position(meta, at), size}} | found]
 
-  defp modifiers({{:"$a", name}, _meta, arguments}, _at)
+  defp modifiers({{:"$a", name}, _meta, arguments}, _at, found)
        when is_binary(name) and (is_nil(arguments) or arguments == []),
-       do: {:ok, [{name, nil}]}
+       do: [{name, nil} | found]
 
-  defp modifiers({{:"$a", name}, _meta, [argument]}, at) when is_binary(name),
-    do: {:ok, [{name, form(argument, at)}]}
+  defp modifiers({{:"$a", name}, _meta, [argument]}, at, found) when is_binary(name),
+    do: [{name, form(argument, at)} | found]
 
-  defp modifiers(_other, _at), do: :error
+  defp modifiers(_other, _at, _found), do: :error
 
   defp text_part?(part) when is_binary(part), do: true
 

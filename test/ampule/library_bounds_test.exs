@@ -142,6 +142,145 @@ defmodule Ampule.LibraryBoundsTest do
     end
   end
 
+  # What the review before version 0.1.0 found in the library.
+  describe "work that is done before a call is refused" do
+    test "is paid for by Enum.frequencies" do
+      # 2,162,688 numbers were walked through and copied twice for no steps.
+      assert {:error, :too_much_work, ["Enum.frequencies", work, 562_144], cost} =
+               Library.Enum.call(:frequencies, [List.duplicate(1, 200_000)], @limits)
+
+      assert {work, cost} == {1_200_000, 25_000}
+
+      # More keys than a map may have are found out when the map is there.
+      assert {:error, :list_too_large, [65_536, "Enum.frequencies"], cost} =
+               Library.Enum.call(:frequencies, [Enum.to_list(1..70_000)], @limits)
+
+      assert cost >= 6 * 70_000
+    end
+
+    test "is paid for by String.pad_leading and String.pad_trailing" do
+      text = String.duplicate("e" <> <<0x301::utf8>>, 1_000)
+
+      for function <- [:pad_leading, :pad_trailing] do
+        assert {:error, :value_too_large, [_size, 1_048_576], cost} =
+                 Library.String.call(function, [text, 1_100_000, "-"], @limits)
+
+        assert cost == 1_500 + 275_000
+      end
+    end
+
+    test "is paid for by Regex.replace, which reads its replacement first" do
+      script = ~S|Regex.replace(~r/1/, "111", String.duplicate("a", 1000000))|
+
+      assert {:error, :value_too_large, steps, _message} = run!(script)
+      # Half a step for every byte of the replacement, and what made it.
+      assert steps >= 500_000 + 62_500
+
+      wrong = ~S|Regex.replace(~r/1/, "111", String.duplicate("a", 900000) <> "\\g{x}")|
+      assert {:error, :bad_argument, steps, _message} = run!(wrong)
+      assert steps >= 450_000 + 56_250
+    end
+
+    # A character can have 256 bytes, so the characters alone do not say what
+    # a padding costs to make: a step made a kilobyte.
+    test "is by the bytes of a padding as well as by its characters" do
+      wide = "a" <> String.duplicate(<<0x301::utf8>>, 127)
+      assert byte_size(wide) == 255
+
+      for function <- [:pad_leading, :pad_trailing] do
+        assert {:ok, text, cost} = Library.String.call(function, ["", 4_112, wide], @limits)
+        assert byte_size(text) == 4_112 * 255
+        assert cost >= div(byte_size(text), 16)
+
+        assert {:ok, _text, cost} = Library.String.call(function, ["ab", 4_002, "-"], @limits)
+        assert cost == 1 + 1_000 + 250
+      end
+    end
+
+    test "is paid for by Enum.join and Enum.sum" do
+      texts = List.duplicate(String.duplicate("a", 100_000), 12)
+
+      assert {:error, :value_too_large, [1_100_000, 1_048_576], cost} =
+               Library.Enum.call(:join, [texts], @limits)
+
+      assert cost == 20
+
+      wide = Limits.new(compare_parts: 1_000, source_bytes: 1_000, integer_bits: 4_096)
+
+      assert Library.Enum.call(:sum, [@short], wide) ==
+               {:error, :too_much_work, ["Enum.sum", 8_750, @step], 875}
+    end
+
+    test "is not done by Float.parse for a number that is too long" do
+      long = String.duplicate("1", 1_000_000)
+
+      assert {:error, :bad_argument, ["Float.parse", _needs, ^long]} =
+               Library.Float.call(:parse, [long], @limits)
+
+      assert {_float, "x"} =
+               value!(Library.Float, :parse, ["0." <> String.duplicate("1", 1_022) <> "x"])
+
+      assert {:error, :bad_argument, _values} =
+               Library.Float.call(:parse, [String.duplicate("1", 1_025)], @limits)
+    end
+  end
+
+  describe "Enum.concat and Enum.flat_map" do
+    # Each map is held to one step when it is listed. 21,845 of them were
+    # listed in one call, at the work of 8,590,445,246 steps.
+    test "look at what listing the maps costs together" do
+      map = Map.new(1..8, &{String.duplicate("k", 157) <> to_string(&1), 1})
+      {:ok, _pairs, one} = Library.Enum.concat([map], "Enum.concat", @limits)
+      assert one > 50
+
+      many = List.duplicate(map, div(4 * @step, one))
+
+      assert {:error, :too_much_work, ["Enum.concat", cost, @step], cost} =
+               Library.Enum.concat(many, "Enum.concat", @small)
+
+      # The call ended at the first map behind what one step may cost.
+      assert cost in (@step + 1)..(@step + one)
+
+      assert {:ok, pairs, _cost} = Library.Enum.concat(Enum.take(many, 3), "Enum.concat", @small)
+      assert length(pairs) == 24
+    end
+
+    test "end a run that gives them more" do
+      script = """
+      map = Map.new(1..500, fn n -> {String.duplicate("k", 1000) <> to_string(n), n} end)
+      length(Enum.flat_map(1..40, fn _ -> map end))
+      """
+
+      assert {:error, :too_much_work, steps, message} = run!(script)
+      assert message =~ "Enum.flat_map is given more than it can work on in one call"
+      # Under two steps of the largest kind for the call, and what made the map.
+      assert steps < 3 * 562_144
+
+      assert {:error, :too_much_work, _steps, message} =
+               run!(
+                 String.replace(
+                   script,
+                   "Enum.flat_map(1..40, fn _ -> map end)",
+                   "Enum.concat(List.duplicate(map, 40))"
+                 )
+               )
+
+      assert message =~ "Enum.concat is given more than it can work on in one call"
+    end
+  end
+
+  describe "String.split/1" do
+    # The BEAM makes a table of the 22 blanks at every call, which takes it
+    # 2.6 µs and was free: 1,333 ns for each step of a loop.
+    test "pays for getting the blanks ready" do
+      assert cost!(Library.String, :split, ["a b"]) >= 128
+      assert cost!(Library.String, :split, [""]) >= 128
+
+      assert value!(Library.String, :split, [" a  b\tc" <> <<0x2028::utf8>> <> "d "]) ==
+               ~w(a b c d)
+    end
+  end
+
   describe "Enum.zip" do
     @column Enum.to_list(1..60_000)
 
@@ -409,7 +548,6 @@ defmodule Ampule.LibraryBoundsTest do
             {Library.Map, :take, [@map, @keys], "Map.take"},
             {Library.Map, :drop, [@map, @keys], "Map.drop"},
             {Library.Map, :merge, [@map, @map], "Map.merge"},
-            {Library.Enum, :frequencies, [@keys ++ @keys], "Enum.frequencies"},
             {Library.Enum, :uniq, [@keys ++ @keys], "Enum.uniq"},
             {Library.Internal, :groups, [pairs], "Enum.group_by"},
             {Library.Keyword, :merge, [names, names], "Keyword.merge"}
@@ -420,6 +558,14 @@ defmodule Ampule.LibraryBoundsTest do
         assert cost > @step
         assert {:ok, _value, ^cost} = module.call(function, arguments, @limits)
       end
+
+      # Enum.frequencies says so from the number of its elements, before it
+      # looks at their keys, and pays for having counted them.
+      assert Library.Enum.call(:frequencies, [@keys ++ @keys], @small) ==
+               {:error, :too_much_work, ["Enum.frequencies", 3_600, @step], 75}
+
+      assert {:ok, _value, cost} = Library.Enum.call(:frequencies, [@keys ++ @keys], @limits)
+      assert cost > 3_600
     end
 
     test "charges Map.merge for the keys of both maps" do
@@ -487,7 +633,8 @@ defmodule Ampule.LibraryBoundsTest do
     end
 
     test "has the atoms of a small map in the order of their names" do
-      # The BEAM has them in the order in which it came to know them.
+      # The BEAM has its own in the order in which it came to know them, and
+      # before the script atoms.
       map = %{
         :b => 1,
         :a => 2,
@@ -501,7 +648,7 @@ defmodule Ampule.LibraryBoundsTest do
       }
 
       assert Render.text(map, 300) ==
-               ~S|%{1 => 2, 2.5 => 1, a: 2, :"a b" => 4, b: 1, nil => 0, aa: 6, zz: 5, "x" => 3}|
+               ~S|%{1 => 2, 2.5 => 1, a: 2, :"a b" => 4, aa: 6, b: 1, nil => 0, zz: 5, "x" => 3}|
     end
 
     test "is looked at no further than it is shown" do

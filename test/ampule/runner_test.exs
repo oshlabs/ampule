@@ -683,6 +683,40 @@ defmodule Ampule.RunnerTest do
                      @wait
     end
 
+    # A snapshot that nobody signed says what it likes about its limits, so it
+    # is held to those of the dialect. A host that gave the run others names
+    # them again.
+    test "that nobody signed has the limits of the dialect, or those that the host names" do
+      source = ~S|x = ask("a")| <> "\n" <> ~S|byte_size(String.duplicate(x, 2_000_000))|
+      wide = [value_bytes: 4_000_000]
+      flow = [effect: fn _request -> :wait end]
+      {runner, monitor, program} = start(source, flow, limits: wide)
+      assert_receive {:effect, ^runner, %Request{id: 1}}, @wait
+      assert {:ok, snapshot} = Runner.park(runner)
+      ended(runner, monitor)
+
+      {second, _monitor, _program} = start(program, flow, snapshot: snapshot)
+      assert_receive {:effect, ^second, %Request{id: 1}}, @wait
+      assert Runner.reply(second, 1, "a") == :ok
+      assert_receive {:outcome, ^second, {:error, %{reason: :value_too_large}}}, @wait
+
+      {third, _monitor, _program} = start(program, flow, snapshot: snapshot, limits: wide)
+      assert_receive {:effect, ^third, %Request{id: 1}}, @wait
+      assert Runner.reply(third, 1, "a") == :ok
+      assert_receive {:outcome, ^third, {:done, 2_000_000}}, @wait
+
+      # With a key, the snapshot says what the limits of its run are.
+      {fourth, guard, _program} = start(program, flow, limits: wide, sign: "a key")
+      assert_receive {:effect, ^fourth, %Request{id: 1}}, @wait
+      assert {:ok, signed} = Runner.park(fourth)
+      ended(fourth, guard)
+
+      {fifth, _monitor, _program} = start(program, flow, snapshot: signed, sign: "a key")
+      assert_receive {:effect, ^fifth, %Request{id: 1}}, @wait
+      assert Runner.reply(fifth, 1, "a") == :ok
+      assert_receive {:outcome, ^fifth, {:done, 2_000_000}}, @wait
+    end
+
     test "is stored at its next wait when it is working, and the host is not asked there" do
       gate = gate()
       source = ~s|hold("#{gate}")\nask("first") <> "!"|
@@ -951,6 +985,53 @@ defmodule Ampule.RunnerTest do
       ended(runner, monitor)
     end
 
+    # The code of the library has no place in the text of a script. One lost run
+    # in twenty stood there when it last reported, and had a report without a
+    # place.
+    test "stands at a place of the script wherever it is, also inside the library" do
+      source =
+        "list = [1, 2, 3]\n\n" <>
+          "Enum.map(list, fn x -> x * 2 end) |> Enum.reduce(0, fn x, sum -> x + sum end)"
+
+      program = Script.compile!(source)
+      {_nodes, _functions, layout, _shared} = Ampule.Program.code(program)
+      seen = stood(Ampule.run(program, steps: 1), program, elem(layout, 0), [])
+
+      assert length(seen) > 20
+      assert Enum.any?(seen, fn {inside?, _line} -> inside? end)
+      assert seen |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> Enum.sort() == [1, 3]
+      assert Enum.all?(seen, fn {inside?, line} -> not inside? or line == 3 end)
+    end
+
+    defp stood({:paused, :slice, run}, program, first, seen) do
+      {machine, _debt} = Ampule.Run.kept(run)
+      node = Ampule.Run.node(run)
+      assert is_integer(node) and node < first
+
+      hint = "the place is where the run stood when it last reported"
+      report = Report.build(program, :error, "lost", hint, {node, %{}, []})
+      seen = [{elem(machine, 1) >= first, report.at.line} | seen]
+      stood(Ampule.continue(run, steps: 1), program, first, seen)
+    end
+
+    defp stood({:done, 12, _run}, _program, _first, seen), do: seen
+
+    test "that is lost inside the library is reported at the call into the library" do
+      source =
+        ~S|def spin(list), do: spin(Enum.map(list, fn x -> x end))| <>
+          "\n" <> ~S|spin(String.split(String.duplicate("a ", 500), " "))|
+
+      for _ <- 1..15 do
+        {runner, monitor, _program} = start(source, [], slice: 7)
+        Process.sleep(5)
+        Process.exit(worker(runner), :sabotage)
+        assert_receive {:outcome, ^runner, {:error, error}}, @wait
+        assert error.reason == :worker_failed
+        assert error.report.at.line in [1, 2]
+        ended(runner, monitor)
+      end
+    end
+
     test "that somebody kills is taken for one that the VM killed" do
       {runner, _monitor, _program} = start(~S|ask("a")|, effect: fn _request -> :wait end)
 
@@ -1122,7 +1203,11 @@ defmodule Ampule.RunnerTest do
             {[], "a runner needs the program of its run, as the option :program"},
             {[program: :none], "the option :program takes a program"},
             {[program: program, memory: 0],
-             "the option :memory takes a whole number of 1 or more, got: 0"},
+             "the option :memory takes a whole number of 1864 or more, got: 0"},
+            {[program: program, memory: 7],
+             "the option :memory takes a whole number of 1864 or more, got: 7"},
+            {[program: program, memory: 1_863],
+             "the option :memory takes a whole number of 1864 or more, got: 1863"},
             {[program: program, slice: 1.5],
              "the option :slice takes a whole number of 1 or more, got: 1.5"},
             {[program: program, max_events: -1],
@@ -1134,8 +1219,9 @@ defmodule Ampule.RunnerTest do
             {[program: program, snapshot: 5], "the option :snapshot takes a binary"},
             {[program: program, snapshot: "x", context: %{}],
              "the option :context cannot be given with :snapshot"},
-            {[program: program, snapshot: "x", limits: []],
-             "the option :limits cannot be given with :snapshot"},
+            {[program: program, snapshot: "x", entry: :main],
+             "the option :entry cannot be given with :snapshot"},
+            {[program: program, snapshot: "x", limits: [steps: 1]], ":steps is not a limit"},
             {[program: program, context: %{who: 1}],
              "this dialect has no context, and the option :context has :who"},
             {[program: program, entry: :main], "so a run takes no option :entry"},

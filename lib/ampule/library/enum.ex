@@ -1,6 +1,6 @@
 defmodule Ampule.Library.Enum do
   import Bitwise, only: [bsr: 2]
-  import Ampule.Walk, only: [is_key: 1, is_long_key: 1, is_plain_map: 1]
+  import Ampule.Walk, only: [is_entry_key: 1, is_key: 1, is_long_key: 1, is_plain_map: 1]
 
   alias Ampule.Library
   alias Ampule.Library.Docs
@@ -583,15 +583,23 @@ defmodule Ampule.Library.Enum do
 
   # The long keys are counted by putting them in order: see Tools.long_keys/2.
   def call(:frequencies, [enumerable], limits) do
-    with {:ok, list, cost} <- Tools.list(enumerable, "Enum.frequencies", limits),
-         {:ok, _count} <- Tools.walked(list, "Enum.frequencies", limits),
+    name = "Enum.frequencies"
+
+    with {:ok, list, cost} <- Tools.list(enumerable, name, limits),
+         {:ok, walked} <- Tools.walked(list, name, limits),
+         # Counting an element costs 6. A list that is too long for one call
+         # is refused before anything is made of it, and pays for the walk
+         # that found that out.
+         early = Tools.work(name, cost + 6 * walked, limits),
+         :ok <- Tools.charged(early, cost + bsr(walked, 3)),
          {:ok, count, extra} <- keys(list, 0, 0),
          {short, long, longs, bytes} = Tools.long_keys(list, :keys),
          cost = cost + 6 * count + extra + Tools.order_cost(longs, bytes),
-         :ok <- Tools.work("Enum.frequencies", cost, limits),
+         :ok <-
+           Tools.charged(Tools.work(name, cost, limits), cost - Tools.order_cost(longs, bytes)),
          sorted = long |> :lists.sort() |> Tools.counted_runs() |> :maps.from_list(),
          counted = :maps.merge(Enum.frequencies(short), sorted),
-         :ok <- Tools.room(map_size(counted), "Enum.frequencies", limits) do
+         :ok <- Tools.charged(Tools.room(map_size(counted), name, limits), cost) do
       {:ok, counted, cost}
     end
   end
@@ -674,7 +682,8 @@ defmodule Ampule.Library.Enum do
          # Adding two whole numbers costs by their size, and they can be as
          # large as the limit says.
          cost = cost + bsr(count * (1 + bsr(limits.integer_bits, 10)), 2),
-         :ok <- Tools.work("Enum.sum", cost, limits),
+         # The walk that counted the numbers is paid for when they are too many.
+         :ok <- Tools.charged(Tools.work("Enum.sum", cost, limits), bsr(count, 3)),
          {:ok, sum} <- total(list),
          {:ok, sum} <- whole(sum, limits) do
       {:ok, sum, cost}
@@ -758,8 +767,13 @@ defmodule Ampule.Library.Enum do
 
   defp lists([], done, total, cost, _name, _limits), do: {:ok, :lists.reverse(done), total, cost}
 
+  # Listing a map costs by its keys, and each of the maps is held to one step
+  # by itself. So what they cost together is looked at before each of them:
+  # 21,845 maps of three long keys were listed in one call, which took 692 ms
+  # and the steps of 8,590 runs.
   defp lists([enumerable | rest], done, total, cost, name, limits) do
-    with {:ok, list, more} <- Tools.list(enumerable, name, limits),
+    with :ok <- worked(cost, name, limits),
+         {:ok, list, more} <- Tools.list(enumerable, name, limits),
          {:ok, count} <- Tools.count(list, name, limits),
          :ok <- Tools.room(total + count, name, limits) do
       lists(rest, [list | done], total + count, cost + more + 1, name, limits)
@@ -794,7 +808,7 @@ defmodule Ampule.Library.Enum do
   # hashing them costs.
   defp keys([], count, cost), do: {:ok, count, cost}
 
-  defp keys([element | rest], count, cost) when is_key(element),
+  defp keys([element | rest], count, cost) when is_entry_key(element),
     do: keys(rest, count + 1, cost + Walk.key_cost(element))
 
   defp keys([element | _rest], _count, _cost), do: {:error, :not_a_key, [element]}
@@ -821,7 +835,8 @@ defmodule Ampule.Library.Enum do
   defp join([element | rest], joiner, pieces, size, left, limits) do
     with {:ok, text, cost} <- piece(element, limits),
          {pieces, size} = joined(pieces, joiner, text, size),
-         :ok <- Tools.fits(size, limits) do
+         # A text that would be too large pays for the pieces that were gathered.
+         :ok <- Tools.charged(Tools.fits(size, limits), Tools.step(limits) - left) do
       join(rest, joiner, pieces, size, left - 2 - cost, limits)
     end
   end
@@ -965,17 +980,18 @@ defmodule Ampule.Library.Enum do
   end
 
   defp columns([enumerable | rest], done, rows, cost, limits) do
-    with :ok <- zip_work(cost, limits),
+    with :ok <- worked(cost, "Enum.zip", limits),
          {:ok, list, more} <- Tools.list(enumerable, "Enum.zip", limits) do
       count = capped(list, rows || Tools.most(limits) + 1)
       columns(rest, [list | done], count, cost + more + 1 + bsr(count, 2), limits)
     end
   end
 
-  # The work that was done up to here is charged.
-  defp zip_work(cost, limits) do
+  # Whether a call that works through several lists can go on to the next. The
+  # work that was done up to here is charged.
+  defp worked(cost, name, limits) do
     step = Tools.step(limits)
-    if cost <= step, do: :ok, else: {:error, :too_much_work, ["Enum.zip", cost, step], cost}
+    if cost <= step, do: :ok, else: {:error, :too_much_work, [name, cost, step], cost}
   end
 
   # The numbers of a range from a place on, that many of them. The others are

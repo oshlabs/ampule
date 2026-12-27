@@ -94,7 +94,8 @@ gone through entry by entry on every look. Ampule cannot see whether the keys of
 that kind, so it charges a look by what it would cost if they were. In a map of 64 entries or
 more, a key that is a text of more than 8 bytes costs a step for every 16 entries of the map,
 and putting a value there costs twice that. Numbers, atoms of the vocabulary and short texts
-cannot be made like that, and cost one step in a map of any size.
+cannot be made like that, and cost one step in a map of any size. A key has 1,024 bytes at the
+most, whatever the size of its map.
 
 For a script this means: fill a large map of names in one go, with `Map.new/1`, `Map.new/2`,
 `Enum.group_by/2` or by writing it out, and not with `Map.put/3` in a loop. Made in one go, a
@@ -249,12 +250,18 @@ every reference inside, the sizes against the limits, the structs against the ru
 dialect, the hash of the code. What is damaged or changed is refused with a reason, and nothing
 in it makes the loading function raise.
 
-The check makes sure that what is loaded is something a script could have come to. It cannot
-know whether it is what your application stored. Whoever can write where snapshots are kept can
-give a run other values in its variables, or more steps. Keep them where script authors cannot
-write, or sign them with `Ampule.dump(run, sign: key)` and load them with
+The check makes sure that what is loaded stays within the dialect and within the limits. It
+cannot know whether it is what your application stored. Whoever can write where snapshots are
+kept can give a run other values in its variables, more steps, or effects that were never
+counted, and can make a run that ends with the error `:internal`. Keep them where script authors
+cannot write, or sign them with `Ampule.dump(run, sign: key)` and load them with
 `Ampule.load(snapshot, program, verify: key)`. The signature is looked at only when `verify:` is
-given.
+given. A snapshot whose signature was not checked gets the limits on sizes of the dialect, or
+those of `limits:`, and not the ones that it names itself.
+
+A stored program cannot be signed. It is held to the dialect like a text, and the code that it
+brings for the library must be what this version of Ampule compiles: after an upgrade of
+Ampule, compile your scripts again.
 
 ## What the promise rests on
 
@@ -301,11 +308,20 @@ which run with every build.
   of them are mended and have tests, and the longest run of the fuzz tests since then found
   nothing in the library.
 
+  After that, nine reviewers went through the code, each with one part of it to attack, and
+  reported 63 findings. Most were of the same kind again: work that no step counted, or memory
+  that no limit saw, each with a bound of its own. Three could take much memory or time from a
+  host. One was of another kind, and it was not in what the text of a script can do: a stored
+  program that somebody had changed could read a hidden field of a struct, and use features
+  that its dialect does not have. What was mended has a test, and what was left is in the
+  threat model. The reviewers were agents of the same kind as the one that wrote most of the
+  code, so this is not the review from outside.
+
   More of that kind may still be there. A runner ends a worker that takes more memory than it
   may have, or that does not report within two seconds, whatever the reason. What a runner
   cannot stop is in the two points above this one.
 
-  None of the mistakes that were found in the library let a script reach something that its
+  None of the mistakes that were found let the text of a script reach something that its
   dialect does not give it. A trial of the interpreter, from before the library was written,
   had mistakes of that kind: a script could forge a value of the interpreter, and a command
   handed a script a process identifier. Sealed values and the door were designed after them.

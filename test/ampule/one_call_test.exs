@@ -90,17 +90,21 @@ defmodule Ampule.OneCallTest do
              "x = build(60000, [0])\ny = build(60000, [0])\n{" <>
              Enum.map_join(1..@times, ", ", fn _ -> "a" end) <>
              "} = {x, " <> Enum.map_join(2..@times, ", ", fn _ -> "y" end) <> "}\n1"},
+          # A key has 1,024 bytes at the most, and a look for it costs 64.
           {"with a long pinned key many times in a pattern of a map",
            @grow <>
-             "t = grow(\"0123456789abcdef\", 16)\nm = %{" <>
+             "t = grow(\"0123456789abcdef\", 6)\nm = %{" <>
              @small <>
              ", t => 0}\ncase m do\n  %{" <>
-             Enum.map_join(1..@times, ", ", fn _ -> "^t => _" end) <> "} -> 1\n  _ -> 0\nend"},
-          {"with a key of a long text in a guard",
+             Enum.map_join(1..9_500, ", ", fn _ -> "^t => _" end) <> "} -> 1\n  _ -> 0\nend"},
+          {"with a key of a long text in the guards of clause after clause",
            @grow <>
-             "def f(m, t) when " <>
-             Enum.map_join(1..@times, " and ", fn _ -> "is_map_key(m, t)" end) <>
-             ", do: 1\ndef f(_, _), do: 2\nt = grow(\"0123456789abcdef\", 16)\nf(%{" <>
+             Enum.map_join(1..10, "\n", fn _ ->
+               "def f(m, t) when " <>
+                 Enum.map_join(1..@times, " and ", fn _ -> "is_map_key(m, t)" end) <>
+                 " and t == 0, do: 1"
+             end) <>
+             "\ndef f(_, _), do: 2\nt = grow(\"0123456789abcdef\", 6)\nf(%{" <>
              @small <> ", t => 0}, t)"},
           {"in the else of a with",
            @build <>
@@ -140,14 +144,14 @@ defmodule Ampule.OneCallTest do
     for {name, source} <- [
           {"as it is made",
            @grow <>
-             "t = grow(\"0123456789abcdef\", 16)\nm = %{" <>
-             Enum.map_join(1..@times, ", ", &"t => #{&1}") <> ", " <> @small <> "}\nmap_size(m)"},
+             "t = grow(\"0123456789abcdef\", 6)\nm = %{" <>
+             Enum.map_join(1..9_500, ", ", &"t => #{&1}") <> ", " <> @small <> "}\nmap_size(m)"},
           {"as it is changed",
            @grow <>
-             "t = grow(\"0123456789abcdef\", 16)\nm = %{" <>
+             "t = grow(\"0123456789abcdef\", 6)\nm = %{" <>
              @small <>
              ", t => 0}\nm = %{m | " <>
-             Enum.map_join(1..@times, ", ", &"t => #{&1}") <> "}\nmap_size(m)"}
+             Enum.map_join(1..9_500, ", ", &"t => #{&1}") <> "}\nmap_size(m)"}
         ] do
       test "ends the run, " <> name do
         source = unquote(source)

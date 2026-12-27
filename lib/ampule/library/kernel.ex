@@ -130,8 +130,10 @@ defmodule Ampule.Library.Kernel do
   end
 
   def show(:inspect, [value], shared, _limits) do
-    text = Render.text(value, @shown, shared)
-    {:ok, text, 1 + bsr(byte_size(text), 1)}
+    # The room that the value took is the text and what looking into its
+    # large maps took.
+    {text, room} = Render.measured(value, @shown, shared)
+    {:ok, text, 1 + bsr(max(room, byte_size(text)), 1)}
   end
 
   def show(function, arguments, _shared, _limits),

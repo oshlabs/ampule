@@ -146,6 +146,17 @@ defmodule Ampule.Pattern.Parser do
       <<c::utf8, rest::binary>> when utf? and c in [0x85, 0x200E, 0x200F, 0x2028, 0x2029] ->
         skipped(rest, st)
 
+      # Without u a pattern is made of bytes, and the engine of the BEAM takes
+      # the byte 0x85 for a blank. It is the second byte of Å, of х and of
+      # other letters, and what is left of such a letter is no text.
+      <<0x85, _::binary>> when not utf? ->
+        fail(
+          rest,
+          st,
+          "with the modifier x and without u, a part of this character counts as a blank",
+          "with the modifier u as well, a pattern is made of characters"
+        )
+
       <<?#, rest::binary>> ->
         rest |> comment(any?) |> skipped(st)
 
@@ -495,11 +506,37 @@ defmodule Ampule.Pattern.Parser do
   # ------------------------------------------------------------ sets
 
   defp set(<<?^, rest::binary>>, at, st), do: set_items(rest, at, st, true)
+
+  # [:alpha:], [.a.] and [=a=] are how a named set is written inside a set.
+  # The engine of the BEAM refuses one that stands by itself.
+  defp set(<<c, rest::binary>> = all, at, st) when c in [?:, ?., ?=] do
+    if named?(rest, c) do
+      fail(
+        at,
+        st,
+        "a named set such as [:alpha:] is not supported",
+        "the characters are written out, as in [A-Za-z]"
+      )
+    end
+
+    set_items(all, at, st, false)
+  end
+
   defp set(rest, at, st), do: set_items(rest, at, st, false)
 
-  # A ] that stands first is a character of the set.
-  defp set_items(<<?], rest::binary>>, at, st, negated?),
-    do: items(rest, at, st, [{?], ?]}], [], negated?)
+  # Whether what stands behind [: goes on to :], as the engine looks for it:
+  # up to the first ] that has no backslash.
+  defp named?(<<?\\, c, rest::binary>>, mark) when c in [?], ?\\], do: named?(rest, mark)
+  defp named?(<<?[, c, _::binary>>, mark) when c == mark, do: false
+  defp named?(<<?], _::binary>>, _mark), do: false
+  defp named?(<<c, ?], _::binary>>, mark) when c == mark, do: true
+  defp named?(<<_, rest::binary>>, mark), do: named?(rest, mark)
+  defp named?(<<>>, _mark), do: false
+
+  # A ] that stands first is a character of the set, and can be the start of
+  # a range, as in []-a].
+  defp set_items(<<?], rest::binary>> = from, at, st, negated?),
+    do: ranged(?], rest, from, at, st, {[], []}, negated?)
 
   defp set_items(rest, at, st, negated?), do: items(rest, at, st, [], [], negated?)
 
@@ -533,14 +570,19 @@ defmodule Ampule.Pattern.Parser do
 
   defp items(rest, at, st, ranges, classes, negated?) do
     {low, behind} = member(rest, st)
+    ranged(low, behind, rest, at, st, {ranges, classes}, negated?)
+  end
 
+  # A character of a set that was read from "from", and the range that it
+  # starts when a - and another character follow.
+  defp ranged(low, behind, from, at, st, {ranges, classes}, negated?) do
     case behind do
       <<?-, next, _::binary>> when next != ?] ->
         <<?-, behind::binary>> = behind
         {high, behind} = member(behind, st)
 
         if high < low,
-          do: fail(rest, st, "the two ends of a range are out of order, as in [z-a]")
+          do: fail(from, st, "the two ends of a range are out of order, as in [z-a]")
 
         items(behind, at, st, [{low, high} | ranges], classes, negated?)
 
@@ -590,6 +632,10 @@ defmodule Ampule.Pattern.Parser do
   end
 
   defp one_of(ranges, classes, negated?, %{flags: %{utf: true, caseless: caseless?}}) do
+    # A letter that is written twice says nothing new, and the engine would
+    # read it again every time it is asked.
+    classes = Enum.uniq(classes)
+
     mask =
       ranges
       |> Enum.reduce(0, fn {low, high}, mask -> bor(mask, bits(low, min(high, 127))) end)
@@ -604,7 +650,8 @@ defmodule Ampule.Pattern.Parser do
       # letter in another case, is for the engine of the BEAM to say.
       classes != [] or (caseless? and (wide != [] or other_forms?(mask))) ->
         {:set, if(negated?, do: bxor(mask, bits(0, 127)), else: mask),
-         {:ask, question(ranges, classes, negated?), caseless?, ask_price(ranges, caseless?)}}
+         {:ask, question(ranges, classes, negated?), caseless?,
+          ask_price(ranges, caseless?) + 24 * max(length(classes) - 1, 0)}}
 
       negated? ->
         {:set, bxor(mask, bits(0, 127)), {:ranges, true, wide, price(wide)}}
@@ -620,8 +667,9 @@ defmodule Ampule.Pattern.Parser do
 
   # What a question to the engine of the BEAM costs the matcher, in
   # instructions: it takes about as long as that many. The engine reads the
-  # question every time it is asked, which takes it 1 to 2 µs, and a little
-  # more for every range. With the modifier i it also looks for the other form
+  # question every time it is asked, which takes it 1 to 2 µs, a little more
+  # for every range, and 0.8 µs more for every letter such as \w after the
+  # first. With the modifier i it also looks for the other form
   # of every letter in each range: up to 15 µs for a range that spans all of
   # Unicode, and less for a shorter one by what it spans.
   defp ask_price(ranges, false), do: 32 + length(ranges)

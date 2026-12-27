@@ -690,6 +690,8 @@ defmodule Ampule.SnapshotTest do
             {value.({:m, [1]}), "a map is not keys with values"},
             {value.({:m, [1, 2, 1, 3]}), "a map has a key twice"},
             {value.({:m, [[1], 2]}), "a map has a key that is not a number, an atom or a text"},
+            {value.({:m, [String.duplicate("k", 1_025), 2]}),
+             "a map has a key that is longer than a key can be"},
             {value.({:f, 0, 0, []}),
              "a function value is of a function that the program does not make"},
             {value.({:f, 99, 1, []}),
@@ -800,29 +802,111 @@ defmodule Ampule.SnapshotTest do
       end
 
       load = &Ampule.load(forge(snapshot, &1), program)
+      allowed = &Ampule.load(forge(snapshot, &1), program, limits: &2)
       over = {:error, {:damaged, "a whole number is over the limit"}}
 
       # The program allows 1024 bits. A snapshot with a smaller limit can hold
-      # as much, and one with a larger limit can hold more.
+      # as much. One with a larger limit can hold more when the host allows
+      # that limit: nobody signed this snapshot.
+      larger = &(&1 |> limit.(4, 2_048) |> x.(Integer.pow(2, 1_024)))
       assert {:ok, %Run{limits: %{integer_bits: 8}}} = load.(&limit.(&1, 4, 8))
       assert {:ok, %Run{}} = load.(&(&1 |> limit.(4, 8) |> x.(256)))
       assert {:ok, %Run{}} = load.(&(&1 |> limit.(4, 8) |> x.(Integer.pow(2, 1_024) - 1)))
       assert load.(&(&1 |> limit.(4, 8) |> x.(Integer.pow(2, 1_024)))) == over
-      assert {:ok, %Run{}} = load.(&(&1 |> limit.(4, 2_048) |> x.(Integer.pow(2, 1_024))))
-      assert load.(&(&1 |> limit.(4, 2_048) |> x.(-Integer.pow(2, 2_048)))) == over
+      assert load.(larger) == over
+      assert {:ok, %Run{limits: %{integer_bits: 2_048}}} = allowed.(larger, integer_bits: 2_048)
+      assert {:ok, %Run{limits: %{integer_bits: 2_048}}} = allowed.(larger, integer_bits: 4_096)
+
+      assert allowed.(&(&1 |> limit.(4, 2_048) |> x.(-Integer.pow(2, 2_048))),
+               integer_bits: 2_048
+             ) ==
+               over
 
       # The same holds for a text.
       long = String.duplicate("x", 1_048_577)
+      longer = &(&1 |> limit.(3, 2_000_000) |> limit.(6, 300_000) |> x.(long))
       assert {:ok, %Run{limits: %{value_bytes: 2}}} = load.(&limit.(&1, 3, 2))
       assert load.(&x.(&1, long)) == {:error, {:damaged, "a text is over the limit"}}
+      assert load.(longer) == {:error, {:damaged, "a text is over the limit"}}
 
-      assert {:ok, %Run{}} =
-               load.(&(&1 |> limit.(3, 2_000_000) |> limit.(6, 300_000) |> x.(long)))
+      assert {:ok, %Run{limits: %{value_bytes: 2_000_000, value_parts: 300_000}}} =
+               allowed.(longer, value_bytes: 2_000_000, value_parts: 300_000)
 
       assert load.(&limit.(&1, 6, 3)) ==
                {:error, {:damaged, "the run holds more parts than its limit"}}
 
       assert {:ok, %Run{}} = load.(&(&1 |> limit.(2, 1) |> x.(1)))
+    end
+
+    test "does not take the limits on sizes above those of the program from a snapshot that nobody signed",
+         %{snapshot: snapshot, program: program} do
+      most = 1_000_000_000_000_000
+      all = fn state -> put_elem(state, 0, {most, most, most, most, 65_536, most, most}) end
+
+      assert {:ok, loaded} = Ampule.load(forge(snapshot, all), program)
+
+      # The steps of its life are a counter of the run, which grant/2 raises.
+      assert loaded.limits == %{program.dialect.limits | run_steps: most}
+
+      # With limits of the host, none is above those.
+      assert {:ok, loaded} =
+               Ampule.load(forge(snapshot, all), program,
+                 limits: [value_parts: 250_000, call_depth: 20_000]
+               )
+
+      assert loaded.limits ==
+               %{
+                 program.dialect.limits
+                 | run_steps: most,
+                   value_parts: 250_000,
+                   call_depth: 20_000
+               }
+
+      assert_raise ArgumentError, fn ->
+        Ampule.load(snapshot, program, limits: [value_parts: 0])
+      end
+
+      assert_raise ArgumentError, fn -> Ampule.load("no snapshot", program, limits: :none) end
+    end
+
+    test "takes the limits of a snapshot whose signature it has checked" do
+      limits = [value_parts: 250_000, integer_bits: 2_048, run_steps: 2_000_000]
+      {:waiting, _request, run} = start(~S|ask("who?")|, limits: limits)
+
+      {:ok, signed} = Ampule.dump(run, sign: "a key of the host")
+      {:ok, plain} = Ampule.dump(run)
+
+      assert {:ok, loaded} = Ampule.load(signed, run.program, verify: "a key of the host")
+      assert loaded == run
+
+      # The same snapshot, read without its key, is one that anybody could have
+      # written.
+      for snapshot <- [signed, plain] do
+        assert {:ok, loaded} = Ampule.load(snapshot, run.program)
+        assert %{value_parts: 100_000, integer_bits: 1_024, run_steps: 2_000_000} = loaded.limits
+        assert {:ok, loaded} = Ampule.load(snapshot, run.program, limits: limits)
+        assert loaded == run
+      end
+    end
+
+    test "does not take more owed steps than the run has used", %{
+      snapshot: snapshot,
+      program: program
+    } do
+      # With steps owed that no run owes, every call of the host would pay some
+      # off and the run would never move.
+      owed = fn state -> put_elem(state, 2, Integer.pow(2, 59)) end
+      assert {:ok, loaded} = Ampule.load(forge(snapshot, owed), program)
+
+      calls =
+        Stream.iterate(Ampule.resume(loaded, "ada", steps: 5), fn
+          {:paused, :slice, run} -> Ampule.continue(run, steps: 5)
+          ended -> ended
+        end)
+        |> Enum.take_while(&match?({:paused, :slice, _run}, &1))
+        |> length()
+
+      assert calls <= div(loaded.steps, 5) + 20
     end
 
     test "takes a run whose limits are smaller than those of its program" do

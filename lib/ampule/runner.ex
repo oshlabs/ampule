@@ -62,20 +62,29 @@ defmodule Ampule.Runner do
   storage that all processes share, and takes it out some time after the last run of
   it has ended. A run that waits therefore costs two small processes, whatever the size
   of its script: some 20 KB when it has just come to its wait, and 9 KB two seconds
-  later.
+  later, and with them what the run holds in its variables and what its request holds.
 
   That storage is `:persistent_term`, for which the VM has a fixed amount of room: 1 GB,
   unless it is started with another (`+MIscs`, in megabytes). So the programs of the
-  runners take a part of it at the most, 256 MB, or what the host says:
+  runners take a part of it at the most: 256 MB and 10,000 programs, or what the host
+  says, and never more than a quarter of that room:
 
-      config :ampule, shared_bytes: 512 * 1024 * 1024
+      config :ampule, shared_bytes: 512 * 1024 * 1024, shared_programs: 50_000
 
-  A program that there is no room for is not stored. Its runs work as the others do, and
-  each of them has a copy of the program in its two processes. That happens to a host
-  that has more programs with a run than fit, or that makes programs faster than they
-  are taken out: a program stays in the storage for a minute or two after its last run,
-  and for a second or two when there is no room. The event
-  `[:ampule, :programs, :full]` tells of it.
+  A program that there is no room for is not stored. Its runs do what the others do,
+  and each of them has a copy of the program in its two processes: the copy of the
+  worker counts towards `:memory`, and every answer to the run takes the time of a
+  copy. That happens to a host that has more programs with a run than fit, or that
+  makes programs faster than they are taken out. A program is on its way out when it
+  has had no run for a minute or two, and the programs on their way out go one at a
+  time, a second apart: taking one out makes the VM look through the memory of every
+  process, which is 0.2 ms of processor time for each megabyte that the processes
+  hold. A host with little memory in its processes can set a shorter time, in
+  milliseconds, with `config :ampule, shared_pace: 100`. The event
+  `[:ampule, :programs, :full]` tells of a program that was not stored.
+
+  Where the VM does not say how full its room is, nothing is stored, and every run has
+  its copy.
 
   ## Effects
 
@@ -147,11 +156,11 @@ defmodule Ampule.Runner do
   | `[:ampule, :runner, :savepoint]` | `:bytes` | |
   | `[:ampule, :runner, :event]` | `:held`, how long the runner kept it | `:event`, and `:taken`: `false` for one that was refused, and for one that the run did not come to |
 
-  The storage of the programs has one event, without that metadata:
+  The storage of the programs has one event, with metadata of its own:
 
-  | Event | Measurements |
-  |---|---|
-  | `[:ampule, :programs, :full]` | `:bytes`, the size of the program that was not stored, and `:stored`, the bytes of the programs that are |
+  | Event | Measurements | Metadata |
+  |---|---|---|
+  | `[:ampule, :programs, :full]` | `:bytes`, the size of the program that was not stored, and `:stored`, the bytes of the programs that are | `:why`: `:programs` for their number, `:bytes` for the limit of the storage, `:area` for the room of the VM, `:no_reading` where the VM does not say how full it is |
 
   ## Examples
 
@@ -213,13 +222,16 @@ defmodule Ampule.Runner do
   - `:program`: the program to run. It is the one option that must be given.
   - `:context`, `:entry`, `:limits`: for a new run, as `Ampule.run/2` takes them.
   - `:snapshot`: a run to take up, as `c:handle_savepoint/2` or `park/2` gave it, in place
-    of the three options before.
+    of `:context` and `:entry`. A snapshot that is signed with the key of the runner has
+    the limits of its run. One that is not is held to the limits of the dialect, and to
+    those of `:limits` when a host gave the run others, as `Ampule.load/3` does.
   - `:sign`: a key, as a binary. The runner signs the snapshots that it makes with it
     (`Ampule.dump/2`).
   - `:verify`: the key that the snapshot of `:snapshot` must be signed with
     (`Ampule.load/3`). Without it, that is the key of `:sign`.
   - `:memory`: the most memory that the worker may take, in bytes. The default is
-    67,108,864, which is what a run with the default limits can need.
+    67,108,864, which is what a run with the default limits can need. The least is the
+    size of the smallest process of the VM, some 2 KB.
   - `:watchdog`: how long the worker may work without a report, in milliseconds, or
     `:infinity`. The default is 2,000.
   - `:slice`: the number of steps after which a worker that is working reports. The
@@ -449,7 +461,7 @@ defmodule Ampule.Runner do
     callbacks!(module)
 
     config = %{
-      memory: whole!(:memory, opts[:memory], 1),
+      memory: whole!(:memory, opts[:memory], least_memory()),
       watchdog: watchdog!(opts[:watchdog]),
       slice: whole!(:slice, opts[:slice], 1),
       max_events: whole!(:max_events, opts[:max_events], 0),
@@ -506,15 +518,18 @@ defmodule Ampule.Runner do
         started(Ampule.start(program, Keyword.take(opts, [:context, :entry, :limits])))
 
       snapshot when is_binary(snapshot) ->
-        fresh = Enum.find([:context, :entry, :limits], &(&1 in given))
+        fresh = Enum.find([:context, :entry], &(&1 in given))
 
         if fresh do
           raise ArgumentError,
-                "a run that is taken up from a snapshot has its context, its place and its " <>
-                  "limits already, so the option #{inspect(fresh)} cannot be given with :snapshot"
+                "a run that is taken up from a snapshot has its context and its place " <>
+                  "already, so the option #{inspect(fresh)} cannot be given with :snapshot"
         end
 
-        {:load, snapshot, key!(:verify, opts[:verify]) || key!(:sign, opts[:sign])}
+        # A mistake in the limits is one of the host, whatever the snapshot holds.
+        _checked = Ampule.Limits.new(opts[:limits])
+        key = key!(:verify, opts[:verify]) || key!(:sign, opts[:sign])
+        {:load, snapshot, key, opts[:limits]}
 
       other ->
         raise ArgumentError,
@@ -532,6 +547,14 @@ defmodule Ampule.Runner do
     raise ArgumentError,
           "the option #{inspect(option)} takes a whole number of #{least} or more, " <>
             "got: #{shown(value)}"
+  end
+
+  # The smallest process of this VM. With less than that the VM starts no
+  # process, and with less than a word it set no limit at all: a script held
+  # 150 MB under a limit of 7 bytes.
+  defp least_memory do
+    {:min_heap_size, words} = :erlang.system_info(:min_heap_size)
+    words * :erlang.system_info(:wordsize)
   end
 
   defp watchdog!(:infinity), do: :infinity

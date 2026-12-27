@@ -10,6 +10,7 @@ defmodule Ampule.DoorTest do
   alias Ampule.Limits
   alias Ampule.Symbol
   alias Ampule.Test.Script
+  alias Ampule.Test.Toolbox
 
   @names Dialect.names(%Dialect{vocabulary: [:ringing, :busy]})
 
@@ -19,6 +20,80 @@ defmodule Ampule.DoorTest do
 
   # x = {x, x}, sixty times: small in memory, and 2^60 parts to walk through.
   defp huge, do: Enum.reduce(1..60, 0, fn _round, x -> {x, x} end)
+
+  # A text that was cut out of a larger one keeps the larger one in memory. A
+  # result of 65 bytes kept a megabyte in the host, and fourteen of them 14 MB.
+  describe "what leaves a script" do
+    defp own?(text), do: :binary.referenced_byte_size(text) == byte_size(text)
+
+    test "has its slices of much larger texts copied, wherever they stand" do
+      large = :binary.copy(String.duplicate("a long text. ", 10_000))
+      slice = binary_part(large, 13, 65)
+      name = binary_part(large, 26, 100)
+
+      value = [slice, {1, slice}, %{slice => [slice], 2 => symbol(name), 3 => 1..2}]
+      refute own?(slice)
+
+      left = Door.leave(value)
+      assert left == value
+
+      assert [first, {1, second}, %{2 => %Symbol{name: third}} = map] = left
+      assert [{key, [fourth]}] = for({key, value} <- map, is_binary(key), do: {key, value})
+      assert Enum.all?([first, second, third, fourth, key], &own?/1)
+    end
+
+    test "keeps a slice that is half of what it is a slice of, or more" do
+      large = :binary.copy(String.duplicate("a", 100_000))
+
+      assert :binary.referenced_byte_size(Door.leave(binary_part(large, 0, 50_000))) == 100_000
+      assert :binary.referenced_byte_size(Door.leave(binary_part(large, 0, 49_999))) == 49_999
+
+      assert Door.leave([1, 2.5, :ok, nil, "text", {}, %{}, []]) == [
+               1,
+               2.5,
+               :ok,
+               nil,
+               "text",
+               {},
+               %{},
+               []
+             ]
+    end
+
+    test "is the result of a run, the arguments of a command and those of an effect" do
+      text = ~S|text = String.duplicate("a long text. ", 30000)| <> "\n"
+      options = [dialect: Toolbox, context: Toolbox.context()]
+
+      result =
+        Script.value!(
+          text <> "{String.slice(text, 13, 65), [String.slice(text, 0, 80)]}",
+          options
+        )
+
+      assert {first, [second]} = result
+      assert {byte_size(first), byte_size(second)} == {65, 80}
+      assert own?(first) and own?(second)
+
+      assert Script.value!(text <> "echo([String.slice(text, 13, 65)])\n1", options) == 1
+      assert_received {:ran, :echo, [[handed]]}
+      assert byte_size(handed) == 65 and own?(handed)
+
+      program =
+        Script.compile!(text <> "fetch({String.slice(text, 13, 65)})",
+          dialect: Toolbox
+        )
+
+      assert {:waiting, request, _run} = Ampule.run(program, Keyword.take(options, [:context]))
+      assert [{asked}] = request.args
+      assert byte_size(asked) == 65 and own?(asked)
+    end
+
+    test "comes in with the name of a script atom copied as well" do
+      large = :binary.copy(String.duplicate("name", 10_000))
+      assert {:ok, %Symbol{name: name}, _parts} = admit(symbol(binary_part(large, 0, 70)))
+      assert own?(name)
+    end
+  end
 
   describe "admit/3 lets in" do
     test "numbers and text as they are" do
@@ -33,8 +108,13 @@ defmodule Ampule.DoorTest do
     test "whole numbers up to the limit" do
       limit = Integer.pow(2, 1024)
 
-      assert admit(limit - 1) == {:ok, limit - 1, 1}
-      assert admit(-limit + 1) == {:ok, -limit + 1, 1}
+      # A number of more than a word counts a part for every 8 bytes.
+      assert admit(limit - 1) == {:ok, limit - 1, 17}
+      assert admit(-limit + 1) == {:ok, -limit + 1, 17}
+      assert admit(Integer.pow(2, 64) - 1) == {:ok, Integer.pow(2, 64) - 1, 1}
+      assert admit(Integer.pow(2, 64)) == {:ok, Integer.pow(2, 64), 2}
+      assert {:ok, _list, 90_001} = admit(List.duplicate(limit - 1, 5_000))
+      assert admit(List.duplicate(limit - 1, 6_000)) == {:error, :too_large}
       assert admit(limit) == {:error, :whole_number_too_large}
       assert admit(-limit) == {:error, :whole_number_too_large}
       assert admit(256, integer_bits: 8) == {:error, :whole_number_too_large}
@@ -174,6 +254,22 @@ defmodule Ampule.DoorTest do
       assert admit(%{%{} => 1}) == {:error, :map_key}
       assert admit(%{self() => 1}) == {:error, :map_key}
       assert admit(%{(1..2) => 1}) == {:error, :map_key}
+    end
+
+    test "a key of a map of more than 1,024 bytes" do
+      assert {:ok, _map, _parts} = admit(%{String.duplicate("k", 1_024) => 1})
+      assert admit(%{String.duplicate("k", 1_025) => 1}) == {:error, :long_map_key}
+      assert admit([{1, %{String.duplicate("k", 100_000) => 1}}]) == {:error, :long_map_key}
+
+      most = Integer.pow(2, 8_192)
+
+      assert {:ok, _map, _parts} =
+               admit(%{(most - 1) => 1, (1 - most) => 2}, integer_bits: 16_384)
+
+      assert admit(%{most => 1}, integer_bits: 16_384) == {:error, :long_map_key}
+      assert admit(%{-most => 1}, integer_bits: 16_384) == {:error, :long_map_key}
+
+      assert Door.words(:long_map_key) == "it holds a map with a key of more than 1024 bytes"
     end
 
     test "a map with one name as an atom and as a script atom" do

@@ -38,6 +38,7 @@ defmodule Ampule.Door do
   #
   # Nothing in here raises, whatever it is given.
 
+  import Ampule.Walk, only: [is_entry_key: 1]
   import Bitwise, only: [bsl: 2, bsr: 2]
 
   alias Ampule.Exposed
@@ -53,6 +54,7 @@ defmodule Ampule.Door do
           | :bitstring
           | :improper_list
           | :map_key
+          | :long_map_key
           | :same_name_twice
           | :invalid_symbol
           | :invalid_range
@@ -64,7 +66,7 @@ defmodule Ampule.Door do
           | :other
           | {:invalid_struct, name :: String.t(), what :: String.t()}
           | {:check_failed, name :: String.t(), Report.host()}
-          | {:unknown_atom, name :: String.t(), atom :: String.t()}
+          | {:unknown_atom, name :: String.t(), atom :: String.t() | nil}
 
   @doc ~S"""
   Lets a value of the host into a script.
@@ -118,6 +120,9 @@ defmodule Ampule.Door do
   def words(:map_key),
     do: "it holds a map with a key that is not a number, an atom or a text"
 
+  def words(:long_map_key),
+    do: "it holds a map with a key of more than #{Walk.key_bytes()} bytes"
+
   def words({:invalid_struct, name, what}) when is_binary(name) and is_binary(what),
     do: "it holds a #{name} #{what}"
 
@@ -126,6 +131,11 @@ defmodule Ampule.Door do
 
   def words({:unknown_atom, name, atom}) when is_binary(name) and is_binary(atom) do
     "it holds a #{name} with the atom #{atom}, which the vocabulary of the dialect does not have"
+  end
+
+  def words({:unknown_atom, name, nil}) when is_binary(name) do
+    "it holds a #{name} with an atom that the vocabulary of the dialect does not have, " <>
+      "in a field that scripts do not see"
   end
 
   @doc ~S"""
@@ -147,7 +157,7 @@ defmodule Ampule.Door do
 
   defp enter(term, left, {_names, limit, _bytes, _inside}) when is_integer(term) do
     if term < limit and term > -limit,
-      do: {term, left - 1},
+      do: {term, left - Walk.whole_parts(term)},
       else: refuse(:whole_number_too_large)
   end
 
@@ -170,6 +180,11 @@ defmodule Ampule.Door do
 
       _unknown when is_binary(inside) ->
         refuse({:unknown_atom, inside, inspect(term, limit: 5, printable_limit: 60)})
+
+      # Nothing of a field that scripts do not see is shown, in a message
+      # either.
+      _unknown when is_tuple(inside) ->
+        refuse({:unknown_atom, elem(inside, 1), nil})
 
       _script_atom ->
         {%Symbol{name: name}, left - 1 - bsr(byte_size(name), 3)}
@@ -260,7 +275,7 @@ defmodule Ampule.Door do
       do: refuse({:invalid_struct, name, other_field(:maps.next(:maps.iterator(term)), keys)})
 
     # What is inside the struct is what the host made, or it is refused.
-    {fields, left} = fields(keys, term, name, left - 3, put_elem(lim, 3, name), [])
+    {fields, left} = fields(keys, term, entry, left - 3, lim, [])
     struct = :maps.from_list([{:__struct__, module} | fields])
 
     case Exposed.check(entry, struct) do
@@ -275,18 +290,32 @@ defmodule Ampule.Door do
     end
   end
 
-  defp fields([], _term, _name, left, _lim, done), do: {done, left}
+  defp fields([], _term, _entry, left, _lim, done), do: {done, left}
 
-  defp fields([key | keys], term, name, left, lim, done) do
+  defp fields([key | keys], term, entry, left, lim, done) do
     case term do
       %{^key => value} ->
-        {value, left} = enter(value, left - 1, lim)
-        fields(keys, term, name, left, lim, [{key, value} | done])
+        {value, left} = enter(value, left - 1, within(lim, key, entry))
+        fields(keys, term, entry, left, lim, [{key, value} | done])
 
       _missing ->
-        refuse({:invalid_struct, name, "without its field #{inspect(key)}"})
+        refuse({:invalid_struct, entry.name, missing(key, within(lim, key, entry))})
     end
   end
+
+  # What is inside a struct is named with the struct in a message. What is
+  # inside a field that scripts do not see is not shown at all, and neither is
+  # the name of the field, however deep inside that field something is.
+  defp within(lim, _key, _entry) when is_tuple(elem(lim, 3)), do: lim
+
+  defp within(lim, key, %{name: name, readable: readable}) do
+    if key in readable,
+      do: put_elem(lim, 3, name),
+      else: put_elem(lim, 3, {:hidden, name})
+  end
+
+  defp missing(key, lim) when is_binary(elem(lim, 3)), do: "without its field #{inspect(key)}"
+  defp missing(_key, _lim), do: "without one of its fields"
 
   # The first key that is no field of the struct.
   defp other_field({key, _value, iterator}, keys) do
@@ -302,7 +331,8 @@ defmodule Ampule.Door do
   defp named(name, left, names) do
     case names do
       %{^name => atom} -> {atom, left - 1}
-      _script_atom -> {%Symbol{name: name}, left - 1 - bsr(byte_size(name), 3)}
+      # The name is a text like any other: a slice is copied.
+      _script_atom -> {%Symbol{name: whole(name)}, left - 1 - bsr(byte_size(name), 3)}
     end
   end
 
@@ -321,9 +351,57 @@ defmodule Ampule.Door do
       do: refuse(:map_key)
 
     {key, left} = enter(key, left, lim)
+    # A map of a script has no key that is longer than this (see
+    # Walk.is_entry_key/1).
+    if not is_entry_key(key), do: refuse(:long_map_key)
     {value, left} = enter(value, left, lim)
     entries(:maps.next(iterator), left, lim, [{key, value} | pairs])
   end
+
+  @doc ~S"""
+  A value that leaves a script, with its texts made its own.
+
+  A text that a script cut out of a larger one is a slice of it, and keeps all
+  of the larger one in memory for as long as somebody holds the slice: a result
+  of 65 bytes kept a megabyte in the host. So a text that is less than half of
+  what it keeps is copied on the way out, and what the host holds of a run is
+  no more than twice what it was handed.
+
+  The value is one that `out/2` has measured, or that was measured as an
+  argument: this goes through all of it.
+  """
+  @spec leave(term) :: term
+  def leave(value), do: if(sliced?(value), do: own(value), else: value)
+
+  defp sliced?(text) when is_binary(text),
+    do: :binary.referenced_byte_size(text) > 2 * byte_size(text)
+
+  defp sliced?([head | tail]), do: sliced?(head) or sliced?(tail)
+
+  defp sliced?(tuple) when is_tuple(tuple),
+    do: sliced_elements?(tuple, 1, tuple_size(tuple))
+
+  # A script atom, a range and a struct of the host are maps as well.
+  defp sliced?(map) when is_map(map), do: sliced_entries?(:maps.next(:maps.iterator(map)))
+  defp sliced?(_other), do: false
+
+  defp sliced_elements?(_tuple, index, size) when index > size, do: false
+
+  defp sliced_elements?(tuple, index, size),
+    do: sliced?(:erlang.element(index, tuple)) or sliced_elements?(tuple, index + 1, size)
+
+  defp sliced_entries?(:none), do: false
+
+  defp sliced_entries?({key, value, iterator}),
+    do: sliced?(key) or sliced?(value) or sliced_entries?(:maps.next(iterator))
+
+  defp own(text) when is_binary(text),
+    do: if(sliced?(text), do: :binary.copy(text), else: text)
+
+  defp own([head | tail]), do: [own(head) | own(tail)]
+  defp own(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> own() |> List.to_tuple()
+  defp own(map) when is_map(map), do: map |> :maps.to_list() |> own() |> :maps.from_list()
+  defp own(other), do: other
 
   # A text that is a slice of a larger binary keeps all of that binary in
   # memory. The script gets a copy of the slice.

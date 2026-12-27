@@ -70,8 +70,11 @@ defmodule Ampule.Compiler do
   # functions follow those of the script in the table, and its nodes follow the
   # nodes of the script. The third part of the code says where the code of the
   # script ends, and has the names of the functions after it. A program
-  # therefore runs with the library it was compiled with, whatever a later
-  # version of Ampule brings along.
+  # therefore runs with the library it was compiled with. A program that is
+  # stored and loaded must bring the code that this version compiles for those
+  # functions (see brought/3 and Ampule.Program.load/3): whoever wrote the
+  # binary chose where the code of the script ends, and what stands behind that
+  # is looked up in no dialect.
   #
   # ## Blocks and handlers
   #
@@ -167,9 +170,13 @@ defmodule Ampule.Compiler do
             # by its name, and for every function the number of the module
             # that it is written in
             modules: %{unit: 0, name: nil, imports: [], tables: %{}, units: %{}},
-            # the blocks and the handlers of the script so far, and the
-            # functions that a run starts at: the main flow and those two
-            starts: %{blocks: [], handlers: [], roots: %{0 => true}},
+            # the blocks and the handlers of the script so far, the blocks
+            # by their name and key as well, and the functions that a run
+            # starts at: the main flow and those two
+            starts: %{blocks: [], handlers: [], keys: %{}, roots: %{0 => true}},
+            # the variables that the function values of the script keep,
+            # all together
+            kept: 0,
             # of the function that is being compiled
             owner: 0,
             space: 0,
@@ -179,7 +186,6 @@ defmodule Ampule.Compiler do
             pending: [],
             # the variables that the pattern being compiled has bound so far
             bound: %{},
-            statement?: false,
             # the slots that were read, as a set: a function value keeps the
             # variables that its body reads and that were bound outside of it
             reads: %{},
@@ -859,19 +865,34 @@ defmodule Ampule.Compiler do
     label = block_label(name, key)
     body = do_block(blocks, at, "a #{name} block")
 
-    if Enum.any?(st.starts.blocks, fn {other, other_key, _index} ->
-         {other, other_key} == {name, key}
-       end),
-       do: fail(at, "the block #{label} is written twice")
+    if is_map_key(st.starts.keys, {name, key}),
+      do: fail(at, "the block #{label} is written twice")
 
     {index, st} = root(st, label, [], body)
-    %{st | starts: %{st.starts | blocks: [{name, key, index} | st.starts.blocks]}}
+    starts = st.starts
+
+    %{
+      st
+      | starts: %{
+          starts
+          | blocks: [{name, key, index} | starts.blocks],
+            keys: Map.put(starts.keys, {name, key}, true)
+        }
+    }
   end
 
   defp block_label(name, nil), do: name
   defp block_label(name, {:atom, key}), do: "#{name} #{written(key)}"
   defp block_label(name, key) when is_integer(key), do: "#{name} #{key}"
   defp block_label(name, key) when is_binary(key), do: "#{name} #{Render.text(key, 40)}"
+
+  defp do_block([{"do", {:clauses, _clauses}}], at, what) do
+    fail(
+      at,
+      "#{what} holds what the script does, and this one holds clauses with ->",
+      "clauses with -> stand inside case, cond, with and fn"
+    )
+  end
 
   defp do_block([{"do", body}], _at, _what), do: body
   defp do_block(_other, at, what), do: fail(at, "#{what} is written with do ... end")
@@ -1081,7 +1102,7 @@ defmodule Ampule.Compiler do
     st = %{st | queue: queue, library: {module, name}}
 
     st =
-      function(st, Map.fetch!(st.wanted, key), library_label(module, name, arity), fn st ->
+      function(st, Map.fetch!(st.wanted, key), Library.label(module, name, arity), fn st ->
         {clauses, st} = Enum.map_reduce(clauses, st, &definition_clause/2)
         {{arity, clauses}, st}
       end)
@@ -1089,8 +1110,50 @@ defmodule Ampule.Compiler do
     compile_library(st)
   end
 
-  defp library_label(@kernel, name, arity), do: "#{name}/#{arity}"
-  defp library_label(module, name, arity), do: "#{module}.#{name}/#{arity}"
+  @doc ~S"""
+  The functions of the library that a program brings along, as they are compiled
+  behind a script whose own code has that many nodes and functions and names
+  these functions of the library, in the order of their numbers.
+
+  A stored program is held to this. What stands behind the code of its script is
+  code of Ampule's own, which is written with every feature and is not looked up
+  in a dialect, so it has to be the code that this function gives.
+  """
+  @spec brought([{String.t(), String.t(), non_neg_integer}], non_neg_integer, pos_integer) :: %{
+          nodes: [tuple],
+          places: [tuple],
+          owners: [non_neg_integer],
+          functions: [tuple],
+          labels: [String.t()],
+          spaces: [non_neg_integer],
+          units: [non_neg_integer],
+          slots: map
+        }
+  def brought(keys, script_nodes, script_functions)
+      when is_list(keys) and is_integer(script_nodes) and is_integer(script_functions) do
+    st =
+      compile_library(%__MODULE__{
+        limits: %Limits{},
+        next: script_nodes,
+        function_count: script_functions + length(keys),
+        wanted: keys |> Enum.with_index(script_functions) |> Map.new(),
+        queue: keys,
+        dialect: %{%__MODULE__{}.dialect | features: Dialect.features()}
+      })
+
+    indexes = script_functions..(st.function_count - 1)//1
+
+    %{
+      nodes: Enum.reverse(st.nodes),
+      places: Enum.reverse(st.places),
+      owners: Enum.reverse(st.owners),
+      functions: for(index <- indexes, do: Map.fetch!(st.functions, index)),
+      labels: for(index <- indexes, do: Map.fetch!(st.labels, index)),
+      spaces: for(index <- indexes, do: Map.fetch!(st.spaces, index)),
+      units: for(index <- indexes, do: Map.fetch!(st.modules.units, index)),
+      slots: st.slots
+    }
+  end
 
   # The number of a function of the library in the table of functions. The
   # first call of one puts it on the list of what is to be compiled.
@@ -1448,6 +1511,14 @@ defmodule Ampule.Compiler do
   #
   # Both are maps, so that a script with very many names compiles in time that
   # grows with its length and not with the square of it.
+  #
+  # A map of the BEAM keeps keys that hash the same in one row, and names can
+  # be found that all do: 15,000 of them in one function took 2.7 seconds to
+  # compile, where others take 24 ms. So these maps, and the one of the names
+  # that a pattern has bound, have a name of more than 8 bytes by its SHA-256
+  # (see key/1): names whose SHA-256 the BEAM takes for the same are not found.
+  # A name of 8 bytes at most goes into the hash of the BEAM as one word, and
+  # two of those never hash the same.
 
   defp open_scope(st), do: %{st | scopes: [{%{}, [], st.visible} | st.scopes]}
 
@@ -1479,18 +1550,32 @@ defmodule Ampule.Compiler do
     %{st | scopes: [{own, entries, before} | rest], visible: visible, pending: []}
   end
 
-  # A statement that used the slot of its name again has nothing to add.
-  defp bind({name, slot}, {own, _entries, _visible} = scope, _from)
-       when :erlang.map_get(name, own) == slot,
-       do: scope
+  defp bind({name, slot}, {own, entries, visible} = scope, from) do
+    key = key(name)
 
-  defp bind({name, slot}, {own, entries, visible}, from),
-    do: {Map.put(own, name, slot), [{name, slot, from} | entries], Map.put(visible, name, slot)}
+    case own do
+      # A statement that used the slot of its name again has nothing to add.
+      %{^key => ^slot} ->
+        scope
 
-  defp lookup(name, st), do: Map.get(st.visible, name)
+      _others ->
+        {Map.put(own, key, slot), [{name, slot, from} | entries], Map.put(visible, key, slot)}
+    end
+  end
 
-  # The names that can be read, in a fixed order, as candidates for a suggestion.
-  defp visible(st), do: st.visible |> Map.keys() |> Enum.sort()
+  defp lookup(name, st), do: Map.get(st.visible, key(name))
+
+  # What the maps of the names of variables have a name by.
+  defp key(name) when byte_size(name) <= 8, do: name
+  defp key(name), do: :crypto.hash(:sha256, name)
+
+  # The names that can be read, in a fixed order, as candidates for a
+  # suggestion: what the scopes that are open have bound.
+  defp visible(st) do
+    :lists.usort(
+      for {_own, entries, _before} <- st.scopes, {name, _slot, _from} <- entries, do: name
+    )
+  end
 
   # Compiles something whose bindings end with it.
   defp scoped(st, body) do
@@ -1522,7 +1607,7 @@ defmodule Ampule.Compiler do
       forms
       |> Enum.with_index()
       |> Enum.map_reduce(st, fn {form, index}, st ->
-        {id, st} = expression(form, tail? and index == last, %{st | statement?: true})
+        {id, st} = expr(form, tail? and index == last, true, st)
         {id, commit(st)}
       end)
 
@@ -1535,10 +1620,11 @@ defmodule Ampule.Compiler do
   # ------------------------------------------------------------ expressions
 
   @spec expression(Syntax.form(), boolean, state) :: {id, state}
-  defp expression(form, tail?, st) do
-    statement? = st.statement?
-    expr(form, tail?, statement?, %{st | statement?: false})
-  end
+  defp expression(form, tail?, st), do: expr(form, tail?, false, st)
+
+  # The third argument says whether the form is a statement of a block. The
+  # state has 31 fields and stays at that: with one more, the VM keeps it as a
+  # map of another kind, which is slower to read and to change.
 
   defp expr({:literal, at, value}, _tail?, _statement?, st),
     do: emit({:lit, literal(value, at, st)}, at, st)
@@ -2001,6 +2087,10 @@ defmodule Ampule.Compiler do
     )
   end
 
+  # Clauses where a value stands.
+  defp expr({:clauses, [{:clause, at, _parameters, _guard, _body} | _rest]}, _tail?, _s?, _st),
+    do: fail(at, "clauses with -> stand inside case, cond, with and fn")
+
   defp expr(form, _tail?, _statement?, _st) when is_tuple(form) and tuple_size(form) >= 2,
     do: not_part(elem(form, 1))
 
@@ -2171,10 +2261,30 @@ defmodule Ampule.Compiler do
     # value around this one has to keep the same, to hand it on.
     kept = st.reads |> Map.keys() |> Enum.filter(&(&1 < first_inside)) |> Enum.sort()
     reads = Enum.reduce(kept, reads, &Map.put(&2, &1, true))
+    total = kept!(st.kept + length(kept), at, st)
 
-    st = %{st | owner: owner, pending: pending, reads: reads}
+    st = %{st | owner: owner, pending: pending, reads: reads, kept: total}
     st = %{st | functions: Map.put(st.functions, index, {arity, clauses})}
     emit({:fn, index, arity, kept}, at, st)
+  end
+
+  # A function value holds the list of the variables that it keeps, and one
+  # that stands inside another makes the outer one keep what it keeps. So a
+  # script of n variables and n function values inside each other would have a
+  # program of n times n entries: 42 KB of text made 65 MB of code. A script
+  # keeps no more variables than it has bytes, which no script comes near that
+  # is written to be read. The code of the library is Ampule's own.
+  defp kept!(total, _at, %{library: library}) when library != nil, do: total
+  defp kept!(total, _at, %{limits: %{source_bytes: most}}) when total <= most, do: total
+
+  defp kept!(_total, at, st) do
+    fail(
+      at,
+      "the function values of this script keep more than #{st.limits.source_bytes} variables " <>
+        "of the code around them, all together",
+      "a function value keeps every variable that it reads, " <>
+        "and those that a function value inside it reads"
+    )
   end
 
   # The clauses of a function value take the same number of arguments.
@@ -2311,15 +2421,22 @@ defmodule Ampule.Compiler do
   defp segment_size({:literal, at, number}, _at, st) when is_integer(number) and number >= 0,
     do: {literal(number, at, st), st}
 
-  defp segment_size({:variable, _at, name}, _segment_at, st) when is_map_key(st.bound, name),
-    do: {{:slot, Map.fetch!(st.bound, name)}, st}
+  defp segment_size({:variable, _at, name}, segment_at, st) do
+    case Map.fetch(st.bound, key(name)) do
+      {:ok, slot} -> {{:slot, slot}, st}
+      :error -> no_size(segment_at)
+    end
+  end
 
   defp segment_size({:pin, at, {:variable, _, name}}, _segment_at, st) do
     {slot, st} = pinned(name, at, st)
     {{:slot, slot}, st}
   end
 
-  defp segment_size(_other, at, _st) do
+  defp segment_size(_other, at, _st), do: no_size(at)
+
+  @spec no_size(Syntax.position() | nil) :: no_return
+  defp no_size(at) do
     fail(
       at,
       "in a pattern, the size of a segment is a number, a variable that the pattern " <>
@@ -2639,12 +2756,14 @@ defmodule Ampule.Compiler do
   defp pat({:variable, _at, "_"}, _reuse?, st), do: {:pany, st}
 
   defp pat({:variable, _at, name}, reuse?, st) do
+    key = key(name)
+
     case st.bound do
-      %{^name => slot} ->
+      %{^key => slot} ->
         {{:psame, slot}, st}
 
       bound ->
-        reused = if reuse?, do: Map.get(elem(hd(st.scopes), 0), name)
+        reused = if reuse?, do: Map.get(elem(hd(st.scopes), 0), key)
         slot = reused || st.next_slot
         next_slot = if reused, do: st.next_slot, else: slot + 1
 
@@ -2652,7 +2771,7 @@ defmodule Ampule.Compiler do
           st
           | next_slot: next_slot,
             pending: [{name, slot} | st.pending],
-            bound: Map.put(bound, name, slot)
+            bound: Map.put(bound, key, slot)
         }
 
         {{:pvar, slot}, st}
@@ -2721,8 +2840,12 @@ defmodule Ampule.Compiler do
   defp pat({:binary, at, :<>, left, right}, _reuse?, st) do
     case left do
       {:literal, _, text} when is_binary(text) ->
-        {rest, st} = rest_of_text(right, at, st)
-        {{:pprefix, literal(text, at, st), rest}, st}
+        # Texts that follow each other are one text: "a" <> "b" <> rest starts
+        # with "ab". A script can write tens of thousands of them, and the
+        # machine would go through all of them at every match.
+        {texts, last} = texts(right, [text])
+        {rest, st} = rest_of_text(last, at, st)
+        {{:pprefix, literal(IO.iodata_to_binary(Enum.reverse(texts)), at, st), rest}, st}
 
       _other ->
         fail(at, "in a pattern, the left side of <> is a text that is written out")
@@ -2808,6 +2931,13 @@ defmodule Ampule.Compiler do
       "give the range a name, and read its parts as name.first, name.last and name.step"
     )
   end
+
+  # The texts that are written out at the start of what stands after <>, the
+  # last one first, and what follows them.
+  defp texts({:binary, _at, :<>, {:literal, _, text}, right}, found) when is_binary(text),
+    do: texts(right, [text | found])
+
+  defp texts(last, found), do: {found, last}
 
   # What can stand after <> in a pattern: the rest of the text.
   defp rest_of_text({kind, _, _} = form, _at, st) when kind in [:variable, :literal, :pin],

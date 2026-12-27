@@ -462,8 +462,15 @@ defmodule Ampule do
   The text is read in a process of its own, which is started for it and has a limit on
   its memory and on its time, both in proportion to the size of the text. Reading a text
   takes many times its size in memory, and a text that needs more than a text of its
-  size can need is refused with a diagnostic. The process that calls this function
-  pays for the program alone.
+  size can need is refused with a diagnostic. Reading can take as long as its limit
+  allows, which is ten seconds for a text of the largest size. Whatever becomes of the
+  process that calls this function, the reading ends with it.
+
+  The process that calls this function pays for what was read and for the program
+  that is made of it. That is a few times the size of the text for a script that is
+  written to be read. A text that is made to be costly, one operator a quarter of a
+  million times, takes that process up to 256 MB. A host that compiles the scripts of
+  strangers does so in a process that may be lost, with a limit on its memory.
 
   ## Options
 
@@ -580,10 +587,8 @@ defmodule Ampule do
     end
   end
 
-  defp diagnostic(nil, message, hint, {file, module}, _source),
-    do: %Diagnostic{message: message, hint: hint, file: file, module: module}
-
-  defp diagnostic({line, column}, message, hint, {file, module}, source) do
+  defp diagnostic({line, column}, message, hint, {file, module}, source)
+       when is_integer(line) and is_integer(column) do
     %Diagnostic{
       message: message,
       hint: hint,
@@ -594,6 +599,11 @@ defmodule Ampule do
       excerpt: Report.excerpt(source, line)
     }
   end
+
+  # A mistake without a place. Whatever else the compiler should ever name as
+  # the place of one is none either: compile/3 does not raise for a script.
+  defp diagnostic(_none, message, hint, {file, module}, _source),
+    do: %Diagnostic{message: message, hint: hint, file: file, module: module}
 
   @doc ~S"""
   Starts a run of a program and runs it.
@@ -715,7 +725,7 @@ defmodule Ampule do
 
   # The context as the host gave it, by name. A name that the dialect does not
   # have, or a missing one, is a mistake in the code of the host.
-  defp given!(dialect, given) when is_map(given) or is_list(given) do
+  defp given!(dialect, given) when (is_map(given) and not is_struct(given)) or is_list(given) do
     given =
       if is_list(given) and not Keyword.keyword?(given),
         do: raise(ArgumentError, "the option :context takes a map or a keyword list"),
@@ -1445,9 +1455,16 @@ defmodule Ampule do
   script can hold, and that the whole is within its limits.
 
   What cannot be checked is whether the snapshot is the one that the host stored.
-  Whoever can change a stored snapshot can change its counters, its limits and its
-  values, within those rules. A host that keeps snapshots where others can write
-  signs them.
+  Whoever can change a stored snapshot can change its values, within those rules, and
+  its counters: the steps and the requests that the run has used and may still use.
+  A host that keeps snapshots where others can write signs them.
+
+  **The limits of the run** come back as they were stored when the signature of the
+  snapshot was checked with `:verify`. Without that, none of the limits on sizes is
+  taken above the limits of the program, or those given here as `:limits`: they are
+  what protects the memory of the VM, and a snapshot that nobody signed could name
+  any. The limit `:run_steps` is a counter of the run, which `grant/2` raises, and
+  comes back as it was stored.
 
   **A struct of the host** is stored by the name of its module and the names of its
   fields, and is loaded as the struct that the host has now. The dialect must still
@@ -1468,6 +1485,9 @@ defmodule Ampule do
 
   - `:verify`: the key that the snapshot was signed with. A snapshot without that
     signature is refused with `:bad_signature`, before anything of it is decoded.
+  - `:limits`: limits that a run of this program can have and that are above those of
+    the program, as for `run/2`. A host that starts runs with `limits:` of their own
+    and does not sign its snapshots names the same limits here.
 
   ## Examples
 
@@ -1494,8 +1514,10 @@ defmodule Ampule do
   def load(snapshot, program, opts \\ [])
       when is_binary(snapshot) and (is_struct(program, Program) or is_function(program, 1)) and
              is_list(opts) do
-    opts = Keyword.validate!(opts, verify: nil)
-    Snapshot.load(snapshot, program, key!(opts[:verify], :verify))
+    opts = Keyword.validate!(opts, verify: nil, limits: [])
+    # A mistake in the limits is one of the host, whatever the binary holds.
+    _checked = Limits.new(opts[:limits])
+    Snapshot.load(snapshot, program, key!(opts[:verify], :verify), opts[:limits])
   end
 
   defp key!(nil, _option), do: nil
@@ -1658,7 +1680,7 @@ defmodule Ampule do
 
     case Door.out(value, run.limits.value_parts) do
       {:ok, parts} ->
-        {:done, value, Run.keep(run, :done, {:done}, steps + parts)}
+        {:done, Door.leave(value), Run.keep(run, :done, {:done}, steps + parts)}
 
       {:error, :sealed} ->
         failed(:result_cannot_leave, [value], last_statement(run), run, steps)
@@ -1710,7 +1732,7 @@ defmodule Ampule do
            {:ok, parts} <- Snapshot.measure(env, k, cap) do
         left = left - bsr(parts, 2)
         kept = {{:wait, id, env, k, depth}, max(-left, 0)}
-        run = Run.wait(run, kept, steps - left, name, arguments, savepoint)
+        run = Run.wait(run, kept, steps - left, name, Door.leave(arguments), savepoint)
         {:waiting, run.request, run}
       else
         {:error, reason, about, cap_left} ->

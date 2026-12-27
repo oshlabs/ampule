@@ -50,7 +50,10 @@ defmodule Ampule.Runner.Server do
   ]
 
   @typedoc "How a run starts: with a run, with the error of one that cannot start, or with a snapshot."
-  @type job :: {:run, Ampule.Run.t()} | {:failed, Error.t()} | {:load, binary, binary | nil}
+  @type job ::
+          {:run, Ampule.Run.t()}
+          | {:failed, Error.t()}
+          | {:load, snapshot :: binary, key :: binary | nil, limits :: keyword}
 
   @typedoc "The settings of a runner, from the options of Ampule.Runner.start_link/3."
   @type config :: %{
@@ -110,8 +113,8 @@ defmodule Ampule.Runner.Server do
   # The snapshot is read in the worker, under its limit on memory, and the one
   # who starts the runner waits for it: a snapshot that is no run of this
   # program is an error of the start.
-  defp begin({:load, snapshot, key}, state) do
-    state = hire(state, {:load, snapshot, state.program, key})
+  defp begin({:load, snapshot, key, limits}, state) do
+    state = hire(state, {:load, snapshot, state.program, key, limits})
     %{token: token, worker: worker} = state
 
     receive do

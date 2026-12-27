@@ -40,6 +40,12 @@ defmodule Ampule.Test.DoorChecker do
   """
   @type structs :: %{module => (term -> term) | nil}
 
+  @typedoc """
+  The fields of each struct that scripts do not see. Of what is wrong inside such a
+  field, the door names nothing: not an atom, and not a struct that is inside it.
+  """
+  @type hidden :: %{module => [atom]}
+
   @doc ~S"""
   What the door must do with a term.
 
@@ -50,7 +56,7 @@ defmodule Ampule.Test.DoorChecker do
   `names` is the vocabulary by name, and `structs` are the structs that the dialect
   exposes. Such a struct goes in when it has the fields of its `defstruct` and no
   others, when the vocabulary has every atom in it, and when the host says that it is
-  valid.
+  valid. `hidden` are the fields of each struct that scripts do not see.
 
   ## Examples
 
@@ -80,11 +86,11 @@ defmodule Ampule.Test.DoorChecker do
       {:refused, [{:invalid_struct, "Date"}]}
 
   """
-  @spec check(term, %{String.t() => atom}, Limits.t(), structs) ::
+  @spec check(term, %{String.t() => atom}, Limits.t(), structs, hidden) ::
           {:ok, value :: term, parts :: pos_integer} | {:refused, [reason, ...]}
-  def check(term, names, %Limits{} = limits, structs \\ %{})
-      when is_map(names) and is_map(structs) do
-    rules = %{limits: limits, names: names, structs: structs, inside: nil}
+  def check(term, names, %Limits{} = limits, structs \\ %{}, hidden \\ %{})
+      when is_map(names) and is_map(structs) and is_map(hidden) do
+    rules = %{limits: limits, names: names, structs: structs, inside: nil, hidden: hidden}
     too_large = if weight(term, rules) > limits.value_parts, do: [:too_large], else: []
 
     case Enum.sort(Enum.uniq(too_large ++ wrong(term, rules))) do
@@ -117,6 +123,11 @@ defmodule Ampule.Test.DoorChecker do
   def parts(value) when is_map(value),
     do: 1 + parts_of_all(Map.keys(value)) + parts_of_all(Map.values(value))
 
+  # A whole number that fills more than a word of the machine counts by its
+  # bytes, as a text does.
+  def parts(number) when is_integer(number) and abs(number) > 0xFFFFFFFFFFFFFFFF,
+    do: 1 + div(byte_size(:binary.encode_unsigned(abs(number))), 8)
+
   def parts(_number_or_atom), do: 1
 
   defp parts_of_all([]), do: 0
@@ -132,10 +143,15 @@ defmodule Ampule.Test.DoorChecker do
 
   # Inside a struct of the dialect every atom is one of the vocabulary: a
   # script could not have put another one there.
+  #
+  # Nothing of a field that scripts do not see is named: not the atom, and not
+  # a struct that is inside the field.
   defp wrong(term, %{inside: inside, names: names}) when is_atom(term) do
-    if inside == nil or is_map_key(names, Atom.to_string(term)),
-      do: [],
-      else: [{:unknown_atom, inside, inspect(term)}]
+    cond do
+      inside == nil or is_map_key(names, Atom.to_string(term)) -> []
+      is_binary(inside) -> [{:unknown_atom, inside, inspect(term)}]
+      true -> [{:unknown_atom, elem(inside, 1), nil}]
+    end
   end
 
   defp wrong(term, rules) when is_binary(term),
@@ -169,7 +185,7 @@ defmodule Ampule.Test.DoorChecker do
     of_entries =
       Enum.flat_map(term, fn {key, value} ->
         of_key = if key?(key), do: wrong(key, rules), else: [:map_key]
-        of_key ++ wrong(value, rules)
+        of_key ++ long(key) ++ wrong(value, rules)
       end)
 
     # An atom and a script atom of one name are two keys for the host, and one
@@ -199,7 +215,19 @@ defmodule Ampule.Test.DoorChecker do
     fields = Map.delete(term, :__struct__)
     expected = Enum.sort(Map.keys(struct(module)) -- [:__struct__])
     shape = if Enum.sort(Map.keys(fields)) == expected, do: [], else: [{:invalid_struct, name}]
-    within = Enum.flat_map(Map.values(fields), &wrong(&1, %{rules | inside: name}))
+    hidden = Map.get(rules.hidden, module, [])
+
+    within =
+      Enum.flat_map(fields, fn {field, value} ->
+        inside =
+          cond do
+            is_tuple(rules.inside) -> rules.inside
+            field in hidden -> {:hidden, name}
+            true -> name
+          end
+
+        wrong(value, %{rules | inside: inside})
+      end)
 
     case shape ++ within do
       [] -> checked(check, value(term, rules.names), name)
@@ -233,6 +261,15 @@ defmodule Ampule.Test.DoorChecker do
 
   defp key?(key),
     do: is_number(key) or is_bitstring(key) or is_atom(key) or match?(%{__struct__: Symbol}, key)
+
+  # A key of a map is a text of 1,024 bytes at the most, and a whole number of
+  # as many bytes.
+  defp long(key) when is_binary(key) and byte_size(key) > 1_024, do: [:long_map_key]
+
+  defp long(key) when is_integer(key),
+    do: if(abs(key) < Integer.pow(2, 8_192), do: [], else: [:long_map_key])
+
+  defp long(_key), do: []
 
   defp symbol?(%{name: name} = symbol) when is_binary(name) do
     Enum.sort(Map.keys(symbol)) == [:__struct__, :name] and String.valid?(name) and
@@ -293,6 +330,7 @@ defmodule Ampule.Test.DoorChecker do
     1 + sum(Map.keys(term), &weight(&1, rules)) + sum(Map.values(term), &weight(&1, rules))
   end
 
+  defp weight(term, _rules) when is_integer(term), do: parts(term)
   defp weight(_term, _rules), do: 1
 
   # ------------------------------------------------------------ the value

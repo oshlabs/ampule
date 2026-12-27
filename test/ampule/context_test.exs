@@ -217,6 +217,9 @@ defmodule Ampule.ContextTest do
            "the context needs a value for :user. The dialect declares :user, :level, :tags, :settings"},
           {:nope, "the option :context takes a map or a keyword list"},
           {[1, 2], "the option :context takes a map or a keyword list"},
+          {quote(do: %Ampule.Symbol{name: "user"}),
+           "the option :context takes a map or a keyword list"},
+          {quote(do: 1..2), "the option :context takes a map or a keyword list"},
           {nil, "the option :context takes a map or a keyword list"}
         ] do
       test "must have the names of the dialect, and no others: #{Macro.to_string(context)}" do

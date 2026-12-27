@@ -1,6 +1,9 @@
 defmodule Ampule.CompileCostTest do
   use ExUnit.Case, async: true
 
+  alias Ampule.Test.Blocks
+  alias Ampule.Test.Colliding
+
   # A script is refused over 262,144 bytes, and what fits below that must compile in
   # time that grows with its length. These scripts are the shapes with which the
   # compiler could be made to work in the square of it. The limit of time is some ten
@@ -11,10 +14,10 @@ defmodule Ampule.CompileCostTest do
 
   @dialect %Ampule.Dialect{features: Ampule.Dialect.features()}
 
-  defp fastest_ms(source) do
+  defp fastest_ms(source, dialect \\ @dialect) do
     1..3
     |> Enum.map(fn _ ->
-      {micros, result} = :timer.tc(fn -> Ampule.compile(source, @dialect) end)
+      {micros, result} = :timer.tc(fn -> Ampule.compile(source, dialect) end)
       {div(micros, 1_000), elem(result, 0)}
     end)
     |> Enum.min()
@@ -27,6 +30,62 @@ defmodule Ampule.CompileCostTest do
     assert byte_size(source) < 262_144
     assert {ms, :ok} = fastest_ms(source)
     assert ms < @limit_ms
+  end
+
+  # Names can be found that all hash the same in a map of the BEAM, which keeps
+  # them in one row and goes through the row for each of them. With the names
+  # of a scope as the keys of a map, 15,000 such parameters took 2.7 seconds to
+  # compile, and 24 ms with other names.
+  describe "8,000 names of variables that hash the same compile as fast as others" do
+    defp other_names(names) do
+      for name <- names do
+        last = if binary_part(name, 15, 1) == "q", do: "r", else: "q"
+        binary_part(name, 0, 15) <> last
+      end
+    end
+
+    defp same_hash_and_others(shape) do
+      names = Colliding.names(8_000)
+      others = other_names(names)
+
+      assert Colliding.in_one_row?(names)
+      refute Colliding.in_one_row?(others)
+      assert byte_size(shape.(names)) < 262_144
+
+      assert {ms, :ok} = fastest_ms(shape.(names))
+      assert {other_ms, :ok} = fastest_ms(shape.(others))
+      assert ms <= 3 * other_ms + 50
+    end
+
+    test "as the parameters of a function" do
+      same_hash_and_others(fn names -> "def f(#{Enum.join(names, ",")}), do: 1\n1" end)
+    end
+
+    test "bound one after the other, and then read" do
+      same_hash_and_others(fn names ->
+        Enum.map_join(names, "\n", &"#{&1}=1") <> "\n" <> Enum.join(Enum.take(names, 4_000), "+")
+      end)
+    end
+
+    test "as the parameters of a function value" do
+      same_hash_and_others(fn names -> "fn " <> Enum.join(names, ",") <> " -> 1 end" end)
+    end
+
+    test "in one pattern, each of them twice" do
+      same_hash_and_others(fn names ->
+        half = Enum.take(names, 4_000)
+        "[#{Enum.join(half, ",")},#{Enum.join(half, ",")}] = [1]"
+      end)
+    end
+
+    test "as the sizes of segments" do
+      same_hash_and_others(fn names ->
+        some = Enum.take(names, 3_000)
+
+        "[#{Enum.join(some, ",")}, <<" <>
+          Enum.map_join(some, ",", &"_::size(#{&1})") <> ">>] = [1]"
+      end)
+    end
   end
 
   test "a name that is not bound, among 25,000 that are" do
@@ -122,6 +181,70 @@ defmodule Ampule.CompileCostTest do
       assert {ms, :ok} = fastest_ms(source)
       assert ms < @limit_ms
     end
+  end
+
+  # What the review before version 0.1.0 found. A guard that reads the context
+  # 17,000 times took 7.8 seconds, 8,000 blocks took one second, and the words
+  # after :: were joined once for each of them.
+  test "a guard that reads the context 17,000 times" do
+    guard = Enum.map_join(1..17_000, " and ", fn _ -> "@level > 1" end)
+    source = "def f(x) when #{guard}, do: x\nf(1)"
+
+    assert byte_size(source) < 262_144
+    assert {ms, :ok} = fastest_ms(source, Ampule.Test.Toolbox)
+    assert ms < @limit_ms
+  end
+
+  test "8,000 blocks" do
+    source = Enum.map_join(1..8_000, "\n", &"route \"k#{&1}\" do\n 1\nend")
+
+    assert byte_size(source) < 262_144
+    assert {ms, :ok} = fastest_ms(source, Blocks.dialect())
+    assert ms < @limit_ms
+  end
+
+  test "a segment of <<>> with 30,000 words after ::" do
+    source = "<<x::" <> Enum.map_join(1..30_000, "-", fn _ -> "integer" end) <> ">> = <<1>>"
+
+    assert byte_size(source) < 262_144
+    assert {ms, :error} = fastest_ms(source)
+    assert ms < @limit_ms
+  end
+
+  # A function value holds the list of the variables that it keeps, and one
+  # around it keeps the same. 1,000 variables read inside 1,000 function values
+  # made a program of 65 MB out of 26 KB of text.
+  test "function values inside each other that keep many variables" do
+    script = fn count ->
+      variables = Enum.map_join(1..count, "\n", &"v#{&1} = 1")
+      reads = Enum.map_join(1..count, " + ", &"v#{&1}")
+
+      variables <>
+        "\n" <> String.duplicate("fn -> ", count) <> reads <> String.duplicate(" end", count)
+    end
+
+    assert {ms, :ok} = fastest_ms(script.(400))
+    assert ms < @limit_ms
+    {:ok, program} = Ampule.compile(script.(400), @dialect)
+    assert byte_size(Ampule.Program.dump(program)) < 1_000_000
+
+    for count <- [600, 1_000, 3_000] do
+      assert {ms, :error} = fastest_ms(script.(count))
+      assert ms < @limit_ms
+
+      assert {:error, [diagnostic]} = Ampule.compile(script.(count), @dialect)
+
+      assert diagnostic.message ==
+               "the function values of this script keep more than 262144 variables " <>
+                 "of the code around them, all together"
+
+      assert diagnostic.line == count + 1
+    end
+
+    # The limit follows the size that a script can have.
+    small = %{@dialect | limits: Ampule.Limits.new(source_bytes: 20_000)}
+    assert {:ok, _program} = Ampule.compile(script.(100), small)
+    assert {:error, [%{line: 201}]} = Ampule.compile(script.(200), small)
   end
 
   # Each &g/255 is a function value with 255 parameters. Were each of them a

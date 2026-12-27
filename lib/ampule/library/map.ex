@@ -1,6 +1,6 @@
 defmodule Ampule.Library.Map do
   import Bitwise, only: [bsr: 2]
-  import Ampule.Walk, only: [is_plain_map: 1, is_key: 1]
+  import Ampule.Walk, only: [is_entry_key: 1, is_plain_map: 1, is_key: 1]
 
   alias Ampule.Library
   alias Ampule.Library.Docs
@@ -121,7 +121,7 @@ defmodule Ampule.Library.Map do
                """
                The functions of the library that work on maps.
 
-               A key of a map is a number, an atom or a text. Where the entries of a map come
+               A key of a map is a number, an atom or a text of 1,024 bytes at the most. Where the entries of a map come
                out as a list, they come in the order of their keys: whole numbers from the
                smallest up, then floats, then atoms by their names, then texts. Putting the
                keys in order is work, so one call lists a map of about 35,000 entries at most,
@@ -203,10 +203,10 @@ defmodule Ampule.Library.Map do
 
   def call(:has_key?, [map, _key], _limits) when is_plain_map(map), do: {:ok, false}
 
-  def call(:put, [map, key, value], _limits) when is_plain_map(map) and is_key(key),
+  def call(:put, [map, key, value], _limits) when is_plain_map(map) and is_entry_key(key),
     do: {:ok, Map.put(map, key, value), Walk.put_cost(key, map)}
 
-  def call(:put_new, [map, key, value], _limits) when is_plain_map(map) and is_key(key),
+  def call(:put_new, [map, key, value], _limits) when is_plain_map(map) and is_entry_key(key),
     do: {:ok, Map.put_new(map, key, value), Walk.put_cost(key, map)}
 
   def call(function, [map, key, _value], _limits)
@@ -277,7 +277,7 @@ defmodule Ampule.Library.Map do
   # Every element is a pair of a key and a value. Gives what the keys cost.
   defp pairs([], cost), do: {:ok, cost}
 
-  defp pairs([{key, _value} | rest], cost) when is_key(key),
+  defp pairs([{key, _value} | rest], cost) when is_entry_key(key),
     do: pairs(rest, cost + Walk.key_cost(key))
 
   defp pairs([{key, _value} | _rest], _cost), do: {:error, :not_a_key, [key]}

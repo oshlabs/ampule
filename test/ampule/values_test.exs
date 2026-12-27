@@ -205,8 +205,62 @@ defmodule Ampule.ValuesTest do
       for key <- ["[1]", "{1, 2}", "%{}", "fn -> 1 end"] do
         error = error!("%{#{key} => 1}")
         assert error.reason == :not_a_key
-        assert error.message =~ "a key of a map is a number, an atom or a text, but this is "
+
+        assert error.message =~
+                 "a key of a map is a number, an atom or a text of 1024 bytes at the most, but this is "
       end
+    end
+
+    # Beside a long key, the BEAM hashes that key again for another one that
+    # comes to its place: 195 µs for a key of a megabyte, for a step.
+    test "has no key of more than 1,024 bytes" do
+      long = ~S|k = String.duplicate("k", 1025)| <> "\n"
+      most = ~S|k = String.duplicate("k", 1024)| <> "\n"
+
+      assert value!(most <> "m = %{k => 1}\n{map_size(m), m[k], Map.get(Map.put(m, k, 2), k)}") ==
+               {1, 1, 2}
+
+      for script <- [
+            "%{k => 1}",
+            "%{1 => 2, k => 1}",
+            "Map.put(%{}, k, 1)",
+            "Map.put_new(%{}, k, 1)",
+            "Map.new([{k, 1}])",
+            "Map.new([1], fn n -> {k, n} end)",
+            "Map.update(%{}, k, 1, fn v -> v end)",
+            "Enum.frequencies([1, k])",
+            "Enum.group_by([1], fn _ -> k end)"
+          ] do
+        error = error!(long <> script)
+        assert {script, error.reason} == {script, :not_a_key}
+
+        assert error.message =~
+                 "a key of a map is a number, an atom or a text of 1024 bytes at the most, but this is \"kkk"
+      end
+
+      # No map has such a key, so a look for it finds nothing.
+      assert value!(
+               long <>
+                 "m = %{1 => 2}\n" <>
+                 "{m[k], Map.get(m, k), Map.fetch(m, k), Map.has_key?(m, k), is_map_key(m, k), Map.delete(m, k)}"
+             ) == {nil, nil, :error, false, false, %{1 => 2}}
+
+      assert error!(long <> "m = %{1 => 2}\n%{m | k => 1}").reason == :no_key
+      assert value!(long <> "case %{1 => 2} do\n  %{^k => _} -> 1\n  _ -> 0\nend") == 0
+
+      # A list holds what it likes, and so does what is no key of a map.
+      assert value!(long <> "length(Enum.uniq([k, k, 1]))") == 2
+      assert value!(long <> "map_size(%{1 => k})") == 1
+    end
+
+    test "has no key that is a whole number of more than 8,192 bits" do
+      big = "def big(n, k), do: (if k == 0, do: n, else: big(n * n, k - 1))\nn = big(2, 13)\n"
+      limits = [integer_bits: 16_384]
+
+      assert value!(big <> "map_size(%{(n - 1) => 1, (1 - n) => 2})", limits: limits) == 2
+      assert error!(big <> "%{n => 1}", limits: limits).reason == :not_a_key
+      assert error!(big <> "Map.put(%{}, 0 - n, 1)", limits: limits).reason == :not_a_key
+      assert value!(big <> "%{1 => 2}[n]", limits: limits) == nil
     end
 
     test "gives the value of a key with map.key" do

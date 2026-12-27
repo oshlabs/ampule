@@ -257,6 +257,118 @@ defmodule Ampule.LongKeysTest do
     end
   end
 
+  # ------------------------------------------------------------ rows
+
+  # The BEAM hands out the keys of a map that hash the same all at once, so the
+  # first look at such a map is work for every one of its keys: 1.6 ms for
+  # 65,536 of them. Two maps that differ in their first entry were compared in
+  # 17 steps, at 12,800 ns for each.
+  @rows ~S"""
+  def same(_a, _b, 0, count), do: count
+  def same(a, b, n, count), do: same(a, b, n - 1, if(a == b, do: count + 1, else: count))
+
+  def among(_a, _list, 0, count), do: count
+  def among(a, list, n, count), do: among(a, list, n - 1, if(a in list, do: count + 1, else: count))
+
+  def pinned(_a, _b, 0, count), do: count
+
+  def pinned(a, b, n, count) do
+    case b do
+      ^a -> pinned(a, b, n - 1, count + 1)
+      _other -> pinned(a, b, n - 1, count)
+    end
+  end
+
+  def shown(_a, 0, bytes), do: bytes
+  def shown(a, n, bytes), do: shown(a, n - 1, bytes + byte_size(inspect(a)))
+
+  one = Map.new(@keys, fn key -> {key, 1} end)
+  two = Map.new(@keys, fn key -> {key, 2} end)
+  """
+
+  @looks [
+    {"==", "same(one, two, TIMES, 0)", 0},
+    {"in", "among(one, [two, two, two], TIMES, 0)", 0},
+    {"a pin", "pinned(one, two, TIMES, 0)", 0},
+    {"inspect", "shown([one, two], TIMES, 0)", :any}
+  ]
+
+  defp looks(work, keys, times) do
+    source = @rows <> String.replace(work, "TIMES", Integer.to_string(times))
+    program = Script.compile!(source, dialect: %Dialect{context: [keys: :any]})
+
+    {micros, {:done, value, run}} =
+      :timer.tc(fn ->
+        Ampule.run(program, context: %{keys: keys}, limits: [run_steps: 100_000_000])
+      end)
+
+    {value, run.steps, micros}
+  end
+
+  describe "the first look at a map whose keys hash the same" do
+    for {name, work, result} <- @looks do
+      test "is paid for by #{name}: a step for every eight entries", %{keys: keys} do
+        {_value, before, _micros} = looks(unquote(work), keys, 0)
+        {value, steps, _micros} = looks(unquote(work), keys, 100)
+
+        assert unquote(result) in [value, :any]
+        assert steps - before >= 100 * div(@count, 8)
+      end
+
+      test "takes #{name} no more time than its steps stand for", %{unit: unit} do
+        keys = Colliding.texts(16_384)
+
+        best =
+          for _round <- 1..3 do
+            {_value, before, idle} = looks(unquote(work), keys, 0)
+            {_value, steps, micros} = looks(unquote(work), keys, 100)
+            div(max(micros - idle, 0) * 1_000, steps - before)
+          end
+
+        assert Enum.min(best) <= 8 * unit + 30
+      end
+    end
+
+    test "costs the same for long keys that hash differently, and nothing for short ones", %{
+      keys: keys
+    } do
+      others = for number <- 1..@count, do: <<number::128>>
+      short = Enum.to_list(1..@count)
+
+      for {_name, work, _result} <- Enum.take(@looks, 3) do
+        {_value, steps, _micros} = looks(work, keys, 100)
+        assert {_value, ^steps, _micros} = looks(work, others, 100)
+
+        {_value, before, _micros} = looks(work, short, 0)
+        {_value, steps, _micros} = looks(work, short, 100)
+        assert steps - before < 100 * 40
+      end
+    end
+
+    test "is a part for every eight entries, once for a comparison", %{keys: keys} do
+      one = Map.new(keys, &{&1, 1})
+      two = Map.new(keys, &{&1, 2})
+      fee = div(@count, 8)
+
+      assert {false, left} = Walk.equal(one, two, 1_000_000, :strict)
+      assert (1_000_000 - left) in fee..(fee + 10)
+
+      # Two maps that are equal are gone through to the end, and pay it once.
+      assert {true, left} =
+               Walk.equal(one, Map.new(Enum.reverse(keys), &{&1, 1}), 1_000_000, :strict)
+
+      assert 1_000_000 - left == 4 * @count + fee + 1
+
+      # A comparison that has no room for it ends there.
+      assert Walk.equal(one, two, fee, :strict) == :over
+
+      # A map of 32 entries at the most has no rows.
+      few = Map.new(Enum.take(keys, 32), &{&1, 1})
+      assert {false, left} = Walk.equal(few, Map.put(few, hd(keys), 2), 1_000, :strict)
+      assert 1_000 - left <= 4 * 32
+    end
+  end
+
   # ------------------------------------------------------------ the library
 
   describe "a function of the library that is given keys that hash the same" do
@@ -380,13 +492,42 @@ defmodule Ampule.LongKeysTest do
         assert in_order === :maps.keys(map) |> Enum.sort(&(cmp(&1, &2) <= 0))
 
         assert {:ok, pairs, _cost} = Library.Map.call(:to_list, [map], Limits.new())
-        assert pairs === :maps.to_list(:maps.iterator(map, :ordered))
+        assert pairs === Enum.map(in_order, &{&1, 1})
+
+        # But for the atoms, that is the order in which the BEAM hands them out.
+        if not Enum.any?(Map.keys(map), &is_atom/1),
+          do: assert(pairs === :maps.to_list(:maps.iterator(map, :ordered)))
       end
     end
 
-    # The order of the keys of a map: every whole number is before every float.
+    test "have an atom in the place of its name, whether the vocabulary has it or not" do
+      dialect = %Dialect{vocabulary: [:ok, :gold, :error]}
+      map = "%{zebra: 1, ok: 2, apple: 3, gold: 4, error: 5, nil: 6, true: 7}"
+
+      assert Script.value!("Map.keys(#{map})", dialect: dialect) ==
+               [%Symbol{name: "apple"}, :error, :gold, nil, :ok, true, %Symbol{name: "zebra"}]
+
+      assert Script.value!("Map.values(#{map})", dialect: dialect) == [3, 5, 4, 6, 2, 7, 1]
+
+      assert Script.value!("inspect(#{map})", dialect: dialect) ==
+               "%{apple: 3, error: 5, gold: 4, nil => 6, ok: 2, true => 7, zebra: 1}"
+
+      # The same in a map of more than 32 entries.
+      more = Enum.map_join(1..40, ", ", &"#{&1} => 0")
+
+      assert "Map.keys(%{#{more}, zebra: 1, ok: 2, apple: 3, gold: 4, error: 5})"
+             |> Script.value!(dialect: dialect)
+             |> Enum.drop(40) ==
+               [%Symbol{name: "apple"}, :error, :gold, :ok, %Symbol{name: "zebra"}]
+    end
+
+    # The order of the keys of a map: every whole number is before every float,
+    # and an atom is in the place of its name, whichever of its two forms it
+    # has.
     defp cmp(a, b) when is_integer(a) and is_float(b), do: -1
     defp cmp(a, b) when is_float(a) and is_integer(b), do: 1
+    defp cmp(%Symbol{name: a}, b) when is_atom(b), do: cmp(a, Atom.to_string(b))
+    defp cmp(a, %Symbol{name: b}) when is_atom(a), do: cmp(Atom.to_string(a), b)
     defp cmp(a, b) when a < b, do: -1
     defp cmp(a, b) when a > b, do: 1
     defp cmp(_a, _b), do: 0

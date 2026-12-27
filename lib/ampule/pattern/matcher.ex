@@ -12,6 +12,12 @@ defmodule Ampule.Pattern.Matcher do
   # character has a limit that the pattern sets, and the work for a text grows
   # with its length and not faster.
   #
+  # What the engine of the BEAM is asked about a character is asked once for
+  # that character: the copies of one set that a count makes all ask the same
+  # question, and each of them would cost what the question costs. So the work
+  # for one character is at most a few steps for each instruction, and one
+  # question for each set that is written in the pattern.
+  #
   # ## Work in pieces
   #
   # find/6 does a bounded amount of work, counted in instructions that it
@@ -55,7 +61,9 @@ defmodule Ampule.Pattern.Matcher do
              is_boolean(retry?) and is_integer(budget) do
     size = byte_size(subject)
     slots = 2 * (pattern.groups + 1)
-    seen = :atomics.new(tuple_size(code), [])
+    # A mark for each instruction, and behind them two places for what the
+    # engine said about the letters next to an edge of a word.
+    seen = :atomics.new(tuple_size(code) + 2, [])
     blank = :erlang.make_tuple(slots, -1)
     m = {code, subject, size, utf?, seen, from, retry?, pattern.skip, pattern.anchored, blank}
     # What every call makes before it looks at the text: a mark for each
@@ -182,7 +190,7 @@ defmodule Ampule.Pattern.Matcher do
     # character, in this round of the search.
     at = {behind, c, next, gen}
 
-    case step(threads, c, at, [], work, m) do
+    case step(threads, c, at, [], work, m, %{}) do
       {:matched, places, threads, work} ->
         search(:lists.reverse(threads), behind, next, places, gen, work, budget, m)
 
@@ -217,50 +225,54 @@ defmodule Ampule.Pattern.Matcher do
   defp counts?(places, m),
     do: not (elem(m, 6) and elem(places, 0) == elem(m, 5) and elem(places, 1) == elem(m, 5))
 
-  # One step: every thread looks at the character c.
-  defp step([], _c, _at, threads, work, _m), do: {threads, work}
+  # One step: every thread looks at the character c. asked is what the engine
+  # has said about c so far, by the question.
+  defp step([], _c, _at, threads, work, _m, _asked), do: {threads, work}
 
-  defp step([{pc, places} | rest], c, at, threads, work, m) do
+  defp step([{pc, places} | rest], c, at, threads, work, m, asked) do
     case elem(elem(m, 0), pc) do
       :match ->
         if counts?(places, m),
           do: {:matched, places, threads, work + 1},
-          else: step(rest, c, at, threads, work + 1, m)
+          else: step(rest, c, at, threads, work + 1, m, asked)
 
       instruction ->
-        work = work + price(instruction, c)
+        {takes?, work, asked} = looked(instruction, c, work, asked)
 
-        if accepts?(instruction, c) do
-          {threads, work} = add(pc + 1, places, at, threads, work, m)
-          step(rest, c, at, threads, work, m)
-        else
-          step(rest, c, at, threads, work, m)
-        end
+        {threads, work} =
+          if takes?, do: add(pc + 1, places, at, threads, work, m), else: {threads, work}
+
+        step(rest, c, at, threads, work, m, asked)
     end
   end
 
-  # Whether an instruction takes a character. A byte, and a character of ASCII,
-  # has a bit in the mask of a set. For any other character the set has its
-  # ranges, or a question for the engine of the BEAM.
+  # Whether an instruction takes a character, and the work of finding that
+  # out: one, what going through the ranges of a set costs, or what a question
+  # to the engine costs. A question that was asked about this character before
+  # costs what finding the answer costs, which grows with its length.
+  defp looked({:set, _mask, {:ask, question, caseless?, price} = wide}, c, work, asked)
+       when c >= 128 do
+    case asked do
+      %{^wide => answer} ->
+        {answer, work + 1 + bsr(byte_size(question), 5), asked}
+
+      _first ->
+        answer = ask(question, caseless?, c)
+        {answer, work + price, Map.put(asked, wide, answer)}
+    end
+  end
+
+  defp looked({:set, _mask, {:ranges, negated?, ranges, price}}, c, work, asked) when c >= 128,
+    do: {within?(c, ranges) != negated?, work + price, asked}
+
+  defp looked(instruction, c, work, asked), do: {accepts?(instruction, c), work + 1, asked}
+
+  # A byte, and a character of ASCII, has a bit in the mask of a set.
   defp accepts?({:char, char}, c), do: char == c
-  defp accepts?({:set, mask, nil}, c), do: band(bsr(mask, c), 1) == 1
-  defp accepts?({:set, mask, _wide}, c) when c < 128, do: band(bsr(mask, c), 1) == 1
-
-  defp accepts?({:set, _mask, {:ranges, negated?, ranges, _price}}, c),
-    do: within?(c, ranges) != negated?
-
-  defp accepts?({:set, _mask, {:ask, question, caseless?, _price}}, c),
-    do: ask(question, caseless?, c)
-
+  defp accepts?({:set, mask, _wide}, c), do: band(bsr(mask, c), 1) == 1
   defp accepts?(:any, c), do: c != ?\n
   defp accepts?(:all, _c), do: true
   defp accepts?(_other, _c), do: false
-
-  # What looking at a character costs: one, what going through the ranges of a
-  # set costs, or what a question to the engine costs.
-  defp price({:set, _mask, {:ask, _question, _caseless?, price}}, c) when c >= 128, do: price
-  defp price({:set, _mask, {:ranges, _negated?, _ranges, price}}, c) when c >= 128, do: price
-  defp price(_instruction, _c), do: 1
 
   defp within?(_c, []), do: false
   defp within?(c, [{low, high} | _rest]) when c >= low and c <= high, do: true
@@ -339,27 +351,58 @@ defmodule Ampule.Pattern.Matcher do
       (pos + 2 == size and next == ?\r and :binary.at(subject, pos + 1) == ?\n)
   end
 
-  defp holds?(:wordb, _pos, prev, next, m), do: word?(prev, elem(m, 3)) != word?(next, elem(m, 3))
-
-  defp holds?(:nwordb, _pos, prev, next, m),
-    do: word?(prev, elem(m, 3)) == word?(next, elem(m, 3))
+  defp holds?(:wordb, _pos, prev, next, m), do: word?(prev, 1, m) != word?(next, 2, m)
+  defp holds?(:nwordb, _pos, prev, next, m), do: word?(prev, 1, m) == word?(next, 2, m)
 
   # What looking at a place costs: one, or what the questions to the engine
   # cost when the edge of a word is next to a character that is not of ASCII.
   defp toll(kind, prev, next, m) when kind in [:wordb, :nwordb] and elem(m, 3),
-    do: 1 + asked(prev) + asked(next)
+    do: 1 + asked(prev, m) + asked(next, m)
 
   defp toll(_kind, _prev, _next, _m), do: 1
 
   # What the question about a letter of a word costs, in instructions: it
-  # takes about as long as that many.
-  defp asked(c) when is_integer(c) and c >= 128, do: 32
-  defp asked(_c), do: 0
+  # takes about as long as that many. The answers for the two letters that
+  # were asked about last are kept, so a pattern with thousands of edges asks
+  # twice at a place and not thousands of times.
+  defp asked(c, m) when is_integer(c) and c >= 128,
+    do: if(is_nil(kept(c, m)), do: 32, else: 0)
 
-  defp word?(c, _utf?) when not is_integer(c), do: false
-  defp word?(c, _utf?) when c < 128, do: band(bsr(@word, c), 1) == 1
-  defp word?(_c, false), do: false
-  defp word?(c, true), do: ask("^\\w$", false, c)
+  defp asked(_c, _m), do: 0
+
+  # Whether a character is a letter of a word. side is 1 for the character in
+  # front of a place and 2 for the one behind it.
+  defp word?(c, _side, _m) when not is_integer(c), do: false
+  defp word?(c, _side, _m) when c < 128, do: band(bsr(@word, c), 1) == 1
+  defp word?(_c, _side, m) when not elem(m, 3), do: false
+
+  defp word?(c, side, m) do
+    case kept(c, m) do
+      nil ->
+        answer = ask("^\\w$", false, c)
+        bit = if answer, do: 1, else: 0
+        :atomics.put(elem(m, 4), tuple_size(elem(m, 0)) + side, bor(bsl(c + 1, 1), bit))
+        answer
+
+      answer ->
+        answer
+    end
+  end
+
+  # What the engine said about a letter, when it is one of the two that were
+  # asked about last.
+  defp kept(c, m) do
+    seen = elem(m, 4)
+    count = tuple_size(elem(m, 0))
+    first = :atomics.get(seen, count + 1)
+    second = :atomics.get(seen, count + 2)
+
+    cond do
+      bsr(first, 1) == c + 1 -> band(first, 1) == 1
+      bsr(second, 1) == c + 1 -> band(second, 1) == 1
+      true -> nil
+    end
+  end
 
   # ------------------------------------------------------------ characters
 

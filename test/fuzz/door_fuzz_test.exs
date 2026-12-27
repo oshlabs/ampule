@@ -112,7 +112,14 @@ defmodule Ampule.DoorFuzzTest do
   defp short(reason), do: reason
 
   defp agreement(term, {shared, names, structs}, limits) do
-    case {Door.admit(term, shared, limits), DoorChecker.check(term, names, limits, structs)} do
+    # The fields of each struct that scripts do not see.
+    hidden =
+      for {module, %{keys: keys, readable: readable}} <- shared, into: %{} do
+        {module, keys -- readable}
+      end
+
+    case {Door.admit(term, shared, limits),
+          DoorChecker.check(term, names, limits, structs, hidden)} do
       {{:ok, value, parts}, {:ok, expected, expected_parts}} ->
         Fuzz.first_broken([
           {"the value is another than the checker's", fn -> value !== expected end},
@@ -186,6 +193,7 @@ defmodule Ampule.DoorFuzzTest do
              :improper_list,
              :invalid_range,
              :invalid_symbol,
+             :long_map_key,
              :map_key,
              :ok,
              :port,

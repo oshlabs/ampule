@@ -133,11 +133,25 @@ defmodule Ampule.Run do
   def kept(%__MODULE__{state: {kept, _context}}), do: kept
 
   @doc false
-  # The node at which a run that can go on stands, for a report that is made
-  # without the run, and nil for a run that has ended.
+  # The node at which the script of a run that can go on stands, for a report
+  # that is made without the run, and nil for a run that has ended.
+  #
+  # A run that is inside a function of the library stands at the call that led
+  # into the library, as in every report: the code of the library has no place
+  # in the text of a script. Without this, one run in twenty that a runner lost
+  # had a report without a place.
   @spec node(t) :: non_neg_integer | nil
-  def node(%__MODULE__{state: {{machine, _debt}, _context}}), do: elem(machine, 1)
+  def node(%__MODULE__{program: program, state: {{machine, _debt}, _context}}) do
+    {_nodes, _functions, layout, _shared} = Program.code(program)
+    standing(elem(machine, 1), elem(machine, tuple_size(machine) - 2), elem(layout, 0))
+  end
+
   def node(%__MODULE__{}), do: nil
+
+  defp standing(id, _k, first) when id < first, do: id
+  defp standing(_id, [{:ret, _env, call} | _k], first) when call < first, do: call
+  defp standing(id, [_frame | k], first), do: standing(id, k, first)
+  defp standing(_id, [], _first), do: nil
 
   @doc false
   # The values of the context, which stay as they are for the whole of a run.

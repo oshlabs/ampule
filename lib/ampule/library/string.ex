@@ -91,11 +91,11 @@ defmodule Ampule.Library.String do
      [
        {~S|String.pad_leading("7", 3, "0")|, ~S|"007"|},
        {~S|String.pad_leading("ampule", 3)|, ~S|"ampule"|}
-     ], "1 for every 2 bytes, and 1 for every 4 characters of the result"},
+     ], "1 for every 2 bytes, and 1 for every 4 characters and every 16 bytes of the padding"},
     {:native, "pad_trailing(text, count, padding \\\\ \" \")",
      "The text with a padding after it, so that it has that many characters.",
      [{~S|String.pad_trailing("a", 3, ".")|, ~S|"a.."|}],
-     "1 for every 2 bytes, and 1 for every 4 characters of the result"},
+     "1 for every 2 bytes, and 1 for every 4 characters and every 16 bytes of the padding"},
     {:native, "duplicate(text, count)", "The text that many times in a row.",
      [{~S|String.duplicate("ab", 3)|, ~S|"ababab"|}], "1 for every 16 bytes of the result"},
     {:native, "reverse(text)", "The characters of a text from the last to the first.",
@@ -150,6 +150,11 @@ defmodule Ampule.Library.String do
   @whitespace [" ", "\t", "\n", "\v", "\f", "\r", <<0x85::utf8>>, <<0x1680::utf8>>] ++
                 for(point <- 0x2000..0x200A, point != 0x2007, do: <<point::utf8>>) ++
                 [<<0x2028::utf8>>, <<0x2029::utf8>>, <<0x205F::utf8>>, <<0x3000::utf8>>]
+
+  # What getting them ready costs: what the same list costs when a script
+  # writes it. The BEAM makes its table for them at every call, which takes it
+  # 2.6 µs.
+  @whitespace_cost 2 * Enum.sum(Enum.map(@whitespace, &byte_size/1)) + length(@whitespace)
 
   # A pattern that is a regular expression is looked for in many steps, by the
   # functions of Regex. Any other pattern is one step of a function that is
@@ -248,7 +253,7 @@ defmodule Ampule.Library.String do
         Tools.priced(name(function), half(text), limits, fn -> apply(String, function, [text]) end)
 
   def call(:split, [text], limits) when is_binary(text),
-    do: split(text, @whitespace, true, :infinity, 0, limits)
+    do: split(text, @whitespace, true, :infinity, @whitespace_cost, limits)
 
   def call(:split, [text, pattern], limits) when is_binary(text),
     do: call(:split, [text, pattern, []], limits)
@@ -709,10 +714,17 @@ defmodule Ampule.Library.String do
     with {:ok, _place} <- walk(text, cost, name(function), limits),
          missing = max(count - String.length(text), 0),
          rounds = div(missing + String.length(padding) - 1, String.length(padding)),
-         :ok <- Tools.fits(byte_size(text) + rounds * byte_size(padding), limits) do
+         made = rounds * byte_size(padding),
+         # The characters of the text were counted by then, which is paid for.
+         :ok <- Tools.charged(Tools.fits(byte_size(text) + made, limits), cost) do
       # The padding is made by itself, so that the text is gone through once.
       filler = String.pad_leading("", missing, padding)
-      {:ok, if(function == :pad_leading, do: filler <> text, else: text <> filler), cost}
+
+      # A character of the padding can be 256 bytes, so what is made is paid
+      # for by its bytes as well: with the characters alone, a step made a
+      # kilobyte.
+      {:ok, if(function == :pad_leading, do: filler <> text, else: text <> filler),
+       cost + bsr(made, 4)}
     end
   end
 end

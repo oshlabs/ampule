@@ -536,6 +536,7 @@ defmodule Ampule.Test.Generators do
       {4, integer(-3..3)},
       {1, member_of([1.0, 2.5])},
       {4, member_of(["", "a", "key", "a key of 20 bytes..."])},
+      {1, member_of([String.duplicate("k", 1_024), String.duplicate("k", 1_025)])},
       {6, member_of(@host_atoms)},
       {6, map(member_of(@host_names), &%Symbol{name: &1})}
     ])

@@ -65,6 +65,16 @@ defmodule Ampule.Library.Tools do
     with :ok <- work(name, cost, limits), do: {:ok, make.(), cost}
   end
 
+  @doc ~S"""
+  A refusal that comes after work was done, with the cost of that work. A run
+  that ends with it has paid for what it made the library do.
+  """
+  @spec charged(:ok | refusal, non_neg_integer) :: :ok | charged_refusal
+  def charged(:ok, cost) when is_integer(cost), do: :ok
+
+  def charged({:error, reason, values}, cost) when is_integer(cost),
+    do: {:error, reason, values, cost}
+
   @doc "Says whether a text of that size can be made."
   @spec fits(non_neg_integer, Limits.t()) :: :ok | refusal
   def fits(size, %Limits{} = limits) when is_integer(size) do
@@ -177,12 +187,39 @@ defmodule Ampule.Library.Tools do
   # and is the order of terms otherwise. So the whole numbers are put in order
   # by themselves: that also keeps 1 and 1.0, which the sort takes for the
   # same, apart.
+  #
+  # The order of terms has the atoms of the BEAM before the script atoms, each
+  # by their names. For a script an atom is its name, whichever of the two it
+  # is, so the two rows are put together into one.
   defp by_key(map) do
     {whole, others} =
       :lists.partition(fn {key, _value} -> is_integer(key) end, :maps.to_list(map))
 
-    :lists.keysort(1, whole) ++ :lists.keysort(1, others)
+    :lists.keysort(1, whole) ++ atoms_together(:lists.keysort(1, others))
   end
+
+  defp atoms_together([{key, _value} = entry | rest]) when is_float(key),
+    do: [entry | atoms_together(rest)]
+
+  defp atoms_together(entries) do
+    {atoms, rest} = :lists.splitwith(fn {key, _value} -> is_atom(key) end, entries)
+    {symbols, texts} = :lists.splitwith(fn {key, _value} -> is_map(key) end, rest)
+
+    by_name(
+      for({atom, _value} = entry <- atoms, do: {Atom.to_string(atom), entry}),
+      symbols,
+      texts
+    )
+  end
+
+  defp by_name([], symbols, texts), do: symbols ++ texts
+  defp by_name(atoms, [], texts), do: for({_name, entry} <- atoms, do: entry) ++ texts
+
+  defp by_name([{name, entry} | atoms], [{%Symbol{name: other}, _value} | _] = symbols, texts)
+       when name <= other,
+       do: [entry | by_name(atoms, symbols, texts)]
+
+  defp by_name(atoms, [symbol | symbols], texts), do: [symbol | by_name(atoms, symbols, texts)]
 
   # Putting n keys in order compares each of them about log2(n) times, and a
   # comparison of two texts looks at the bytes that they share.

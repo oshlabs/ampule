@@ -317,7 +317,12 @@ defmodule Ampule.Library.Regex do
   def internal(:regex_all, [regex, text, name, progress] = arguments, limits)
       when is_binary(name) do
     with {:ok, extra} <- start(regex, text, name, progress) do
-      case Pattern.all(regex, text, progress, @chunk, Tools.most(limits)) do
+      # A match keeps two places for the whole of it and two for each group of
+      # the pattern, until the search is done. So what counts as the elements
+      # that one call makes are the matches times the groups.
+      most = div(Tools.most(limits), regex.groups + 1)
+
+      case Pattern.all(regex, text, progress, @chunk, most) do
         {:done, matches, work} -> {:ok, matches, work + extra}
         {:more, progress, work} -> {:ok, {progress}, work + extra}
         {:over, work} -> {:error, :list_too_large, [Tools.most(limits), name], work + extra}
@@ -433,13 +438,13 @@ defmodule Ampule.Library.Regex do
     reading = bsr(byte_size(replacement), 1)
 
     with :ok <- Tools.work(name, reading, limits),
-         {:ok, parts} <- template(replacement, name, limits),
+         {:ok, parts} <- read(template(replacement, name, limits), reading),
          {:ok, count, cost} <-
-           found(regex, text, matches, name, limits, :regex_replace, arguments),
+           read(found(regex, text, matches, name, limits, :regex_replace, arguments), reading),
          work = cost + count * (length(parts) + 1) + reading,
-         :ok <- Tools.work(name, work, limits),
+         :ok <- Tools.charged(Tools.work(name, work, limits), reading + cost),
          size = byte_size(text) - taken(matches, 0) + filled(matches, parts, 0),
-         :ok <- Tools.fits(size, limits) do
+         :ok <- Tools.charged(Tools.fits(size, limits), work) do
       {:ok, filled_in(text, 0, matches, parts, <<>>), work + bsr(size, 4)}
     end
   end
@@ -635,6 +640,11 @@ defmodule Ampule.Library.Regex do
   end
 
   defp replace_options(_other, _global?), do: :error
+
+  # A call that is refused after the replacement was read has that to pay for:
+  # a replacement of a megabyte was read in 21 ms, for nothing.
+  defp read({:error, reason, values}, reading), do: {:error, reason, values, reading}
+  defp read(other, _reading), do: other
 
   # A replacement as its pieces: a text, and the number of a group for \1,
   # \g{1} and \0. Two backslashes are one, and any other backslash is itself.

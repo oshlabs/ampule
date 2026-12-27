@@ -65,7 +65,7 @@ defmodule Ampule.Command do
       {:ok, left} ->
         spent = cap - left + cost
 
-        case invoke(module, function, arguments) do
+        case invoke(module, function, Door.leave(arguments)) do
           {:ok, term} -> result(term, result, label, names, limits, spent)
           {:failed, host} -> {:error, :command_failed, [label, host], spent}
         end

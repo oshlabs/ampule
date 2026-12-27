@@ -17,6 +17,40 @@ defmodule Ampule.OperatorsTest do
     run.steps - parts
   end
 
+  describe "<>" do
+    # Joined as <<a::binary, b::binary>>, each text was one that can grow: 256
+    # bytes at the least, outside of the heap, and gone through at every
+    # garbage collection. A run that held 80,000 such keys took 196 ns for a
+    # step of an empty loop, and 25 ns without them.
+    test "makes a text of the size of the two, in the heap when it is short" do
+      program =
+        compile!("""
+        def keys(0, acc), do: acc
+        def keys(n, acc), do: keys(n - 1, ["a-long-key-of-a-map-" <> Integer.to_string(n) | acc])
+        keys(5000, [])
+        """)
+
+      task =
+        Task.async(fn ->
+          {:done, list, _run} = Ampule.run(program)
+          :erlang.garbage_collect()
+          {:binary, outside} = Process.info(self(), :binary)
+          {length(list), hd(list), length(outside)}
+        end)
+
+      assert {5_000, "a-long-key-of-a-map-1", outside} = Task.await(task)
+      assert outside < 100
+    end
+
+    test "joins two texts, and nothing else" do
+      assert value!(~S|"ab" <> "cd"|) == "abcd"
+      assert value!(~S|"" <> ""|) == ""
+      assert value!(~S|x = "é"| <> "\n" <> ~S|x <> x <> "!"|) == "éé!"
+      assert error!(~S|"a" <> 1|).reason == :not_text
+      assert error!(~S|:a <> "b"|).reason == :not_text
+    end
+  end
+
   describe "=== and !==" do
     test "tell a whole number from the float of the same size" do
       assert value!("1 === 1") == true

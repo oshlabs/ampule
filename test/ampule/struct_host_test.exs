@@ -420,8 +420,23 @@ defmodule Ampule.StructHostTest do
       assert admit(%Note{tags: [%{platinum: 1}]}) ==
                {:error, {:unknown_atom, "PBX.Note", ":platinum"}}
 
-      assert admit(%Call{id: 1, secret: :"not a text"}) ==
-               {:error, {:unknown_atom, "PBX.Call", ~S|:"not a text"|}}
+      # Scripts do not see the secret of a call, and a message shows nothing
+      # of it either: not what it holds, and not its name.
+      hidden = {:unknown_atom, "PBX.Call", nil}
+
+      assert admit(%Call{id: 1, secret: :"not a text"}) == {:error, hidden}
+      assert admit(%Call{id: 1, secret: [%{deep: [:inside]}]}) == {:error, hidden}
+
+      assert Door.words(hidden) ==
+               "it holds a PBX.Call with an atom that the vocabulary of the dialect does not " <>
+                 "have, in a field that scripts do not see"
+
+      # A struct inside such a field is not named either.
+      assert admit(%Call{id: 1, secret: %Account{name: "x", plan: :platinum, password: "y"}}) ==
+               {:error, hidden}
+
+      assert admit(Map.delete(%Call{id: 1, secret: "s"}, :secret)) ==
+               {:error, {:invalid_struct, "PBX.Call", "without one of its fields"}}
     end
 
     test "lets a script atom that the host hands back stay one inside a struct" do

@@ -316,6 +316,7 @@ defmodule Ampule.StorageFuzzTest do
 
   defp refusal_of_a_program?(:not_a_program), do: true
   defp refusal_of_a_program?({:format, version}), do: is_integer(version)
+  defp refusal_of_a_program?(:library), do: true
   defp refusal_of_a_program?({:damaged, why}), do: words?(why)
   defp refusal_of_a_program?({:missing, [_ | _] = list}), do: Enum.all?(list, &missing?/1)
   defp refusal_of_a_program?(_other), do: false

@@ -123,6 +123,15 @@ defmodule Ampule.WalkTest do
       assert Walk.equal(text, text <> "b", 1_000, :loose) == {false, 999}
     end
 
+    test "comparing two large whole numbers costs a part for every 8 bytes" do
+      large = Integer.pow(2, 1_024) - 1
+
+      assert Walk.equal(large, large, 1_000, :strict) == {true, 1_000 - 17}
+      assert Walk.equal(large, large - 1, 1_000, :loose) == {false, 1_000 - 17}
+      assert Walk.equal(7, 7, 1_000, :strict) == {true, 999}
+      assert Walk.equal(large, 1.0, 1_000, :loose) == {false, 999}
+    end
+
     test "a value that is huge to walk through is given up on at the limit" do
       {micros, result} = :timer.tc(fn -> Walk.equal(huge(0), huge(0), 300_000, :loose) end)
 
@@ -158,6 +167,29 @@ defmodule Ampule.WalkTest do
       assert Walk.size("12345678", 100) == {:ok, 2}
       assert Walk.size(%Symbol{name: "12345678"}, 100) == {:ok, 2}
       assert Walk.size(String.duplicate("a", 800), 100) == :over
+    end
+
+    # Counted as one part each, 98,000 numbers of 1,024 bits were a stored run
+    # of 12.8 MB.
+    test "counts a part for every 8 bytes of a whole number that fills more than a word" do
+      word = Integer.pow(2, 64)
+
+      assert Walk.size(word - 1, 100) == {:ok, 1}
+      assert Walk.size(1 - word, 100) == {:ok, 1}
+      assert Walk.size(word, 100) == {:ok, 2}
+      assert Walk.size(-word, 100) == {:ok, 2}
+      assert Walk.size(Integer.pow(2, 127), 100) == {:ok, 3}
+      assert Walk.size(Integer.pow(2, 1_024) - 1, 100) == {:ok, 17}
+      assert Walk.size(-Integer.pow(2, 1_024) + 1, 100) == {:ok, 17}
+      assert Walk.size(Integer.pow(2, 65_535), 2_000) == {:ok, 1_025}
+      assert Walk.size(List.duplicate(Integer.pow(2, 1_023), 100), 1_000) == :over
+
+      for bits <- Enum.to_list(64..300) ++ Enum.to_list(2_030..2_060) ++ [4_096, 65_535],
+          number <- [Integer.pow(2, bits), -Integer.pow(2, bits), Integer.pow(2, bits + 1) - 1] do
+        bytes = byte_size(:binary.encode_unsigned(abs(number)))
+        assert {bits, Walk.whole_parts(number)} == {bits, 1 + div(bytes, 8)}
+        assert Walk.size(number, 10_000) == {:ok, 1 + div(bytes, 8)}
+      end
     end
 
     test "says that a value has a function value in it" do

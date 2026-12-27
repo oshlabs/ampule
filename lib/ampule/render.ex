@@ -33,9 +33,19 @@ defmodule Ampule.Render do
   """
   @spec text(term, pos_integer, Exposed.shared()) :: String.t()
   def text(value, budget \\ 80, shared \\ %{})
+      when is_integer(budget) and budget > 0 and is_map(shared),
+      do: elem(measured(value, budget, shared), 0)
+
+  @doc ~S"""
+  The same, with the room that the value took: the characters of the text, and
+  what a look into a large map takes (see below). It is `budget` for a text that
+  was cut. A caller that charges for the text charges by this.
+  """
+  @spec measured(term, pos_integer, Exposed.shared()) :: {String.t(), non_neg_integer}
+  def measured(value, budget, shared)
       when is_integer(budget) and budget > 0 and is_map(shared) do
-    {iodata, _left} = render(value, budget, {shared, @deep})
-    IO.iodata_to_binary(iodata)
+    {iodata, left} = render(value, budget, {shared, @deep})
+    {IO.iodata_to_binary(iodata), if(left < 0, do: budget, else: budget - left)}
   end
 
   # The second part of what comes back is the room that is left. -1 says that
@@ -90,15 +100,31 @@ defmodule Ampule.Render do
     sequence("{", elements ++ more, "}", left, &render(&1, &2, {shared, deep - 1}))
   end
 
-  defp render(value, left, {shared, deep}) when is_plain_map(value) and deep > 0 do
-    # A small map is shown in the order of its keys. A large one is not put in
-    # order for that: only its first entries are shown, as the map hands them out.
-    {pairs, more} =
-      if map_size(value) <= 32,
-        do: {value |> :maps.to_list() |> in_order(), []},
-        else: first_entries(:maps.next(:maps.iterator(value)), left, [])
+  # A small map is shown in the order of its keys.
+  defp render(value, left, {shared, deep})
+       when is_plain_map(value) and deep > 0 and map_size(value) <= 32 do
+    pairs = value |> :maps.to_list() |> in_order()
+    sequence("%{", pairs, "}", left, &entry(&1, &2, {shared, deep - 1}))
+  end
 
-    sequence("%{", pairs ++ more, "}", left, &entry(&1, &2, {shared, deep - 1}))
+  # A large one is not put in order for that: only its first entries are
+  # shown, as the map hands them out.
+  #
+  # The BEAM hands out the keys that hash the same all at once, so the first
+  # look into a large map can be work for every one of its entries: 1.6 ms for
+  # 65,536 of them. That work takes room as if it were text, a character for
+  # every four entries, and a map that there is no room to look into is shown
+  # as %{...}. So what showing a value costs is bounded by the room, however
+  # many large maps the value holds.
+  defp render(value, left, {shared, deep}) when is_plain_map(value) and deep > 0 do
+    room = left - div(map_size(value), 4)
+
+    if room < 6 do
+      {"%{...}", -1}
+    else
+      {pairs, more} = first_entries(:maps.next(:maps.iterator(value)), room, [])
+      sequence("%{", pairs ++ more, "}", room, &entry(&1, &2, {shared, deep - 1}))
+    end
   end
 
   # A struct of the host, with the fields that a script can read.
@@ -186,7 +212,7 @@ defmodule Ampule.Render do
           else: after_key([key_text, " => "], value, left - 4, shared)
 
       name ->
-        after_key([name, ": "], value, left - byte_size(name) - 2, shared)
+        named(name, value, left, shared)
     end
   end
 
@@ -200,12 +226,26 @@ defmodule Ampule.Render do
         render(pair, left, shared)
 
       name ->
-        shown = if plain?(name), do: name, else: inspect(name)
-        after_key([shown, ": "], value, left - byte_size(shown) - 2, shared)
+        named(if(plain?(name), do: name, else: inspect(name)), value, left, shared)
     end
   end
 
   defp pair(other, left, shared), do: render(other, left, shared)
+
+  # A short name is shown whole, also where the room has just run out: a name
+  # that is cut says little. A name can be a thousand bytes long, though, and a
+  # long one that there is no room for is cut like a text, with nothing after it.
+  @whole_name 64
+
+  defp named(name, value, left, shared) when byte_size(name) <= @whole_name,
+    do: after_key([name, ": "], value, left - byte_size(name) - 2, shared)
+
+  defp named(name, value, left, shared) do
+    case cut(name, max(left, @whole_name)) do
+      {cut, -1} -> {cut, -1}
+      {name, _left} -> after_key([name, ": "], value, left - byte_size(name) - 2, shared)
+    end
+  end
 
   defp after_key(key_text, _value, left, _shared) when left <= 0, do: {[key_text, "..."], -1}
 
@@ -246,20 +286,30 @@ defmodule Ampule.Render do
   defp named?(_key), do: false
 
   # The entries of a small map come in the order of their keys, but for the
-  # atoms of the BEAM among the keys: those come in the order in which the
-  # BEAM came to know them, which is not the same from one day to the next.
-  # They are put in the order of their names, in the places that atoms have.
-  # Nothing but atoms is compared for that, and comparing two of them costs
-  # little: the BEAM would compare two long texts in full.
+  # atoms among the keys. Those of the BEAM come in the order in which the
+  # BEAM came to know them, which is not the same from one day to the next,
+  # and all of them come before the script atoms. For a script an atom is its
+  # name, so the atoms of both kinds are put in the order of their names, in
+  # the places that atoms have. Nothing but atoms is compared for that, and
+  # comparing two of them costs little: the BEAM would compare two long texts
+  # in full.
   defp in_order(entries) do
-    case for {key, _value} = entry <- entries, is_atom(key), do: entry do
-      [_first, _second | _more] = atoms -> refill(entries, :lists.keysort(1, atoms))
-      _one_or_none -> entries
+    case for {key, _value} = entry <- entries, name = atom_name(key), do: {name, entry} do
+      [_first, _second | _more] = named ->
+        refill(entries, for({_name, entry} <- :lists.keysort(1, named), do: entry))
+
+      _one_or_none ->
+        entries
     end
   end
 
-  defp refill([{key, _value} | rest], [next | sorted]) when is_atom(key),
-    do: [next | refill(rest, sorted)]
+  defp atom_name(key) when is_atom(key), do: Atom.to_string(key)
+  defp atom_name(%Symbol{name: name}) when is_binary(name), do: name
+  defp atom_name(_key), do: nil
+
+  defp refill([{key, _value} | rest], [next | sorted])
+       when is_atom(key) or is_struct(key, Symbol),
+       do: [next | refill(rest, sorted)]
 
   defp refill([entry | rest], sorted), do: [entry | refill(rest, sorted)]
   defp refill([], _sorted), do: []

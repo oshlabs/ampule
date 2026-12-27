@@ -13,6 +13,8 @@ defmodule Ampule.Walk do
   # The parts of a value:
   #
   #   - a number, an atom: 1
+  #   - a whole number that fills more than a word of the machine: 1, and 1 for
+  #     every 8 bytes
   #   - a text, a script atom: 1, and 1 for every 8 bytes
   #   - a list: 1 for every element and 1 for its end, and the parts of the elements
   #   - a tuple: 1, and the parts of its elements
@@ -39,6 +41,33 @@ defmodule Ampule.Walk do
            when is_number(value) or is_binary(value) or is_atom(value) or
                   (is_map(value) and is_map_key(value, :__struct__) and
                      :erlang.map_get(:__struct__, value) == Symbol)
+
+  # The longest key that a map can have: a text of that many bytes, and a whole
+  # number of eight times as many bits. The longest name of an atom has 1,020
+  # bytes.
+  @key_bytes 1_024
+  @key_top Bitwise.bsl(1, 8 * @key_bytes) - 1
+
+  @doc ~S"""
+  Whether a value can be put into a map as its key: a key (see `is_key/1`) of
+  1,024 bytes at the most.
+
+  When the BEAM puts a new key into a large map, and the place for it holds one
+  other key, it hashes that other key again, whatever its size. Beside a text of
+  a megabyte every such key took 195 µs to put, and nothing of that shows in
+  the key that is put. So a map has no such key: a look for one finds nothing,
+  and putting one there is the error `:not_a_key`.
+  """
+  defguard is_entry_key(value)
+           when is_float(value) or is_atom(value) or
+                  (is_integer(value) and value <= @key_top and value >= -@key_top) or
+                  (is_binary(value) and byte_size(value) <= @key_bytes) or
+                  (is_map(value) and is_map_key(value, :__struct__) and
+                     :erlang.map_get(:__struct__, value) == Symbol)
+
+  @doc "The bytes that a key of a map has at the most."
+  @spec key_bytes() :: pos_integer
+  def key_bytes, do: @key_bytes
 
   @doc ~S"""
   Whether a value is a map of a script, and not one of the sealed values that are
@@ -72,6 +101,27 @@ defmodule Ampule.Walk do
 
   # The largest whole number of one word of the machine.
   @word 0xFFFFFFFFFFFFFFFF
+
+  @doc ~S"""
+  The parts of a whole number: 1, and 1 for every 8 bytes of one that fills more
+  than a word of the machine.
+
+  A number of 1,024 bits has 128 bytes. Counted as one part, 98,000 of them
+  were a stored run of 12.8 MB, and with the largest numbers that a dialect
+  can allow it would have been 64 times that.
+  """
+  @spec whole_parts(integer) :: pos_integer
+  def whole_parts(number) when is_integer(number) and number <= @word and number >= -@word,
+    do: 1
+
+  def whole_parts(number) when is_integer(number) do
+    # The BEAM knows the size of a number written out without counting: its
+    # bytes and 4 more, or 7 more for one of over 255 bytes.
+    case :erlang.external_size(number) do
+      size when size <= 259 -> 1 + bsr(size - 4, 3)
+      size -> 1 + bsr(size - 7, 3)
+    end
+  end
 
   @doc ~S"""
   Whether a key is one that a map can be made slow with.
@@ -177,6 +227,10 @@ defmodule Ampule.Walk do
   @spec equal(term, term, integer, mode) :: {boolean, integer} | :over
   def equal(_a, _b, left, _mode) when left <= 0, do: :over
 
+  def equal(a, b, left, _mode)
+      when is_integer(a) and is_integer(b) and (a > @word or a < -@word),
+      do: {a == b, left - whole_parts(a)}
+
   def equal(a, b, left, :loose) when is_number(a) and is_number(b), do: {a == b, left - 1}
   def equal(a, b, left, :strict) when is_number(a) and is_number(b), do: {a === b, left - 1}
 
@@ -204,7 +258,7 @@ defmodule Ampule.Walk do
   # equal variables.
   def equal(%Function{} = a, %Function{} = b, left, mode) do
     if a.index == b.index and map_size(a.env) == map_size(b.env),
-      do: equal_entries(first_entry(a.env), first_entry(b.env), left - 1, mode),
+      do: equal_entries(first_entry(a.env), first_entry(b.env), left - 1, mode, 0),
       else: {false, left - 1}
   end
 
@@ -229,7 +283,7 @@ defmodule Ampule.Walk do
   def equal(a, b, left, mode)
       when (is_plain_map(a) and is_plain_map(b)) or (is_exposed(a) and is_exposed(b)) do
     if map_size(a) == map_size(b),
-      do: equal_entries(first_entry(a), first_entry(b), left - 1, mode),
+      do: equal_entries(first_entry(a), first_entry(b), left - 1, mode, row_fee(a)),
       else: {false, left - 1}
   end
 
@@ -264,15 +318,29 @@ defmodule Ampule.Walk do
   # its own == goes by that. So no key is looked up in the other map, which a
   # map with keys that hash the same would make slow (see is_long_key/1). A key
   # is compared as it is: 1 and 1.0 are two keys, as in Elixir.
+  #
+  # The BEAM hands out the keys of a large map that hash the same all at once:
+  # the look that comes to such a row is work for every key of it, which took
+  # 1.6 ms for a row of 65,536 where it takes under a microsecond otherwise.
+  # Only long keys can be made to hash the same (see is_long_key/1). So a walk
+  # through two large maps pays for the rows when it comes to the first long
+  # key: fee is a part for every eight entries, and is paid once.
   defp first_entry(map), do: :maps.next(:maps.iterator(map))
 
-  defp equal_entries(:none, :none, left, _mode), do: {true, left}
-  defp equal_entries(_next, _other, left, _mode) when left <= 0, do: :over
+  defp row_fee(map) when map_size(map) > 32, do: bsr(map_size(map), 3)
+  defp row_fee(_map), do: 0
 
-  defp equal_entries({key, value, iterator}, {other_key, other_value, other_iterator}, left, mode) do
+  defp equal_entries(:none, :none, left, _mode, _fee), do: {true, left}
+  defp equal_entries(_next, _other, left, _mode, _fee) when left <= 0, do: :over
+
+  defp equal_entries({key, _, _} = next, {other_key, _, _} = other, left, mode, fee)
+       when fee > 0 and (is_long_key(key) or is_long_key(other_key)),
+       do: equal_entries(next, other, left - fee, mode, 0)
+
+  defp equal_entries({key, value, iterator}, {other_key, other_value, other}, left, mode, fee) do
     with {true, left} <- equal(key, other_key, left, :strict),
          {true, left} <- equal(value, other_value, left, mode) do
-      equal_entries(:maps.next(iterator), :maps.next(other_iterator), left, mode)
+      equal_entries(:maps.next(iterator), :maps.next(other), left, mode, fee)
     end
   end
 
@@ -317,6 +385,10 @@ defmodule Ampule.Walk do
     do: measure_entries(:maps.next(:maps.iterator(value)), left - 1)
 
   defp measure(value, _left) when is_map(value), do: :sealed
+
+  defp measure(value, left) when is_integer(value) and (value > @word or value < -@word),
+    do: left - whole_parts(value)
+
   defp measure(_value, left), do: left - 1
 
   defp measure_elements(_tuple, index, size, left) when index > size, do: left

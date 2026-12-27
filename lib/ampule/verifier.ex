@@ -15,6 +15,15 @@ defmodule Ampule.Verifier do
   # does in steps that are counted, on values that are checked, like the code of
   # any script.
   #
+  # Three things the machine counts on are looked at as well, because whoever
+  # wrote the binary chose them. The parts of a node come before it, and every
+  # node stands in one place, so the code is the tree that the compiler makes
+  # and no node is a part of itself. A call that takes the place of its caller
+  # is the last thing its function does, so the depth of calls is counted. And
+  # the code of the script names nothing of the code behind it but the
+  # functions that it calls there: that code is Ampule's own, and
+  # Ampule.Program holds it to what the compiler makes.
+  #
   # The code is the form in which the compiler gives it, with every atom as
   # its name. Nothing in here raises.
 
@@ -38,6 +47,11 @@ defmodule Ampule.Verifier do
   @operators2 [:<>, :++, :--, :access] ++ @tests2
   @logic [:and, :or, :andalso, :orelse]
   @most bsl(1, 60)
+
+  # A name has 255 characters at the most, of 4 bytes each. The name of a
+  # function in a report has the name of its module in front, and a few words.
+  @name 1020
+  @label 2 * 1020 + 64
 
   @doc ~S"""
   Reads the term that a stored program holds, without making an atom.
@@ -82,76 +96,85 @@ defmodule Ampule.Verifier do
     # The key of a block can be an atom.
     in_keys = for {_name, {:atom, key}, _index} <- blocks, do: key
 
+    # What is found is put in front of one list and the list is turned around
+    # at the end: a guard or a pattern can have very many parts, and joining
+    # lists on the way back would copy them once for every part.
     in_nodes =
       nodes
       |> Tuple.to_list()
-      |> Enum.flat_map(fn
-        {:atom, name} ->
-          [name]
+      |> Enum.reduce([], fn
+        {:atom, name}, found ->
+          [name | found]
 
-        {:field, _node, name} ->
-          [name]
+        {:field, _node, name}, found ->
+          [name | found]
 
-        {:match, pattern, _node} ->
-          pattern_atoms(pattern)
+        {:match, pattern, _node}, found ->
+          pattern_atoms(pattern, found)
 
-        {:case, _subject, clauses} ->
-          Enum.flat_map(clauses, &clause_atoms/1)
+        {:case, _subject, clauses}, found ->
+          Enum.reduce(clauses, found, &clause_atoms/2)
 
-        {:with, steps, _body, nil} ->
-          Enum.flat_map(Tuple.to_list(steps), &clause_atoms/1)
+        {:with, steps, _body, clauses}, found ->
+          Enum.reduce(Tuple.to_list(steps) ++ (clauses || []), found, &clause_atoms/2)
 
-        {:with, steps, _body, clauses} ->
-          Enum.flat_map(Tuple.to_list(steps) ++ clauses, &clause_atoms/1)
-
-        _other ->
-          []
+        _other, found ->
+          found
       end)
 
-    in_functions =
-      for {_arity, clauses} <- Tuple.to_list(functions),
-          clause <- clauses,
-          name <- clause_atoms(clause),
-          do: name
+    in_code =
+      for {_arity, clauses} <- Tuple.to_list(functions), clause <- clauses, reduce: in_nodes do
+        found -> clause_atoms(clause, found)
+      end
 
-    Enum.uniq(in_nodes ++ in_functions ++ in_keys)
+    Enum.uniq(Enum.reverse(in_code) ++ in_keys)
   end
 
-  defp clause_atoms({patterns, guard, _body}) when is_list(patterns),
-    do: Enum.flat_map(patterns, &pattern_atoms/1) ++ guard_atoms(guard)
+  defp clause_atoms({patterns, guard, _body}, found) when is_list(patterns),
+    do: guard_atoms(guard, Enum.reduce(patterns, found, &pattern_atoms/2))
 
-  defp clause_atoms({pattern, guard, _body}), do: pattern_atoms(pattern) ++ guard_atoms(guard)
+  defp clause_atoms({pattern, guard, _body}, found),
+    do: guard_atoms(guard, pattern_atoms(pattern, found))
 
-  defp guard_atoms({:atom, name}), do: [name]
+  defp guard_atoms({:atom, name}, found), do: [name | found]
 
-  defp guard_atoms({kind, parts}) when kind in [:tuple, :list, :range],
-    do: Enum.flat_map(parts, &guard_atoms/1)
+  defp guard_atoms({kind, parts}, found) when kind in [:tuple, :list, :range],
+    do: Enum.reduce(parts, found, &guard_atoms/2)
 
-  defp guard_atoms({:op1, _operator, operand}), do: guard_atoms(operand)
-  defp guard_atoms({:field, operand, name}), do: [name | guard_atoms(operand)]
+  defp guard_atoms({:op1, _operator, operand}, found), do: guard_atoms(operand, found)
+  defp guard_atoms({:field, operand, name}, found), do: guard_atoms(operand, [name | found])
 
-  defp guard_atoms({kind, left, right}) when kind in [:and, :or, :when],
-    do: guard_atoms(left) ++ guard_atoms(right)
+  defp guard_atoms({kind, left, right}, found) when kind in [:and, :or, :when],
+    do: guard_atoms(right, guard_atoms(left, found))
 
-  defp guard_atoms({:op2, _operator, left, right}), do: guard_atoms(left) ++ guard_atoms(right)
-  defp guard_atoms(_other), do: []
+  defp guard_atoms({:op2, _operator, left, right}, found),
+    do: guard_atoms(right, guard_atoms(left, found))
 
-  defp pattern_atoms({:patom, name}), do: [name]
-  defp pattern_atoms({:ptuple, _size, patterns}), do: Enum.flat_map(patterns, &pattern_atoms/1)
+  defp guard_atoms(_other, found), do: found
 
-  defp pattern_atoms({:plist, patterns, tail}),
-    do: Enum.flat_map(patterns, &pattern_atoms/1) ++ if(tail, do: pattern_atoms(tail), else: [])
+  defp pattern_atoms({:patom, name}, found), do: [name | found]
 
-  defp pattern_atoms({:pmap, pairs}) do
-    Enum.flat_map(pairs, fn
-      {{:atom, name}, pattern} -> [name | pattern_atoms(pattern)]
-      {_key, pattern} -> pattern_atoms(pattern)
+  defp pattern_atoms({:ptuple, _size, patterns}, found),
+    do: Enum.reduce(patterns, found, &pattern_atoms/2)
+
+  defp pattern_atoms({:plist, patterns, tail}, found) do
+    found = Enum.reduce(patterns, found, &pattern_atoms/2)
+    if tail, do: pattern_atoms(tail, found), else: found
+  end
+
+  defp pattern_atoms({:pmap, pairs}, found) do
+    Enum.reduce(pairs, found, fn
+      {{:atom, name}, pattern}, found -> pattern_atoms(pattern, [name | found])
+      {_key, pattern}, found -> pattern_atoms(pattern, found)
     end)
   end
 
-  defp pattern_atoms({:pprefix, _text, pattern}), do: pattern_atoms(pattern)
-  defp pattern_atoms({:pboth, one, other}), do: pattern_atoms(one) ++ pattern_atoms(other)
-  defp pattern_atoms(_other), do: []
+  defp pattern_atoms({:pprefix, _text, pattern}, found), do: pattern_atoms(pattern, found)
+
+  defp pattern_atoms({:pboth, one, other}, found),
+    do: pattern_atoms(other, pattern_atoms(one, found))
+
+  defp pattern_atoms(_other, found), do: found
 
   @spec wrong(String.t()) :: no_return
   defp wrong(why), do: throw({:wrong, why})
@@ -161,15 +184,8 @@ defmodule Ampule.Verifier do
   defp code!({nodes, functions, library}, limits)
        when is_tuple(nodes) and is_tuple(functions) and tuple_size(functions) > 0 do
     library!(library, tuple_size(nodes), tuple_size(functions))
-
-    arities =
-      functions
-      |> Tuple.to_list()
-      |> Enum.map(fn
-        {arity, clauses} when is_integer(arity) and arity >= 0 and is_list(clauses) -> arity
-        _other -> wrong("the table of functions has something that is not a function")
-      end)
-      |> List.to_tuple()
+    arities = arities!(functions)
+    {script_nodes, script_functions, _names, _blocks, _handlers, modules} = library
 
     v = %{
       nodes: tuple_size(nodes),
@@ -177,29 +193,137 @@ defmodule Ampule.Verifier do
       whole: bsl(1, limits.integer_bits),
       bytes: limits.value_bytes,
       starts: %{0 => true},
-      modules: elem(library, 5)
+      modules: modules,
+      # where the code of the script ends
+      script_nodes: script_nodes,
+      script_functions: script_functions,
+      # the nodes that what is being looked at can name: those before it
+      below: tuple_size(nodes),
+      # whether it is code of the script
+      script?: true
     }
 
+    :ok = functions!(functions, v)
+    v = %{v | starts: starts!(library, functions, v)}
+    modules!(v.modules, script_functions, v.starts)
+
+    for {node, id} <- Enum.with_index(Tuple.to_list(nodes)) do
+      node!(node, %{v | below: id, script?: id < script_nodes})
+    end
+
+    regexes!(Tuple.to_list(nodes))
+    shape!(nodes, functions, v)
+    v
+  end
+
+  defp code!(_other, _limits), do: wrong("it is not code")
+
+  defp arities!(functions) do
+    functions
+    |> Tuple.to_list()
+    |> Enum.map(fn
+      {arity, clauses} when is_integer(arity) and arity >= 0 and is_list(clauses) -> arity
+      _other -> wrong("the table of functions has something that is not a function")
+    end)
+    |> List.to_tuple()
+  end
+
+  defp functions!(functions, v) do
     # The main flow is one clause without parameters.
     case elem(functions, 0) do
       {0, [{[], nil, _body}]} -> :ok
       _other -> wrong("the first function is not a main flow")
     end
 
-    for {arity, clauses} <- Tuple.to_list(functions) do
-      if clauses == [], do: wrong("a function has no clause")
-      Enum.each(clauses, &clause!(&1, arity, v))
-    end
-
-    v = %{v | starts: starts!(library, functions, v)}
-    modules!(v.modules, elem(library, 1), v.starts)
-
-    nodes |> Tuple.to_list() |> Enum.each(&node!(&1, v))
-    regexes!(Tuple.to_list(nodes))
-    v
+    functions
+    |> Tuple.to_list()
+    |> Enum.with_index()
+    |> Enum.each(fn {{arity, clauses}, index} ->
+      below = if index < v.script_functions, do: v.script_nodes, else: v.nodes
+      clauses!(clauses, arity, %{v | below: below})
+    end)
   end
 
-  defp code!(_other, _limits), do: wrong("it is not code")
+  # A function of the script is made of nodes of the script.
+  defp clauses!([], _arity, _v), do: wrong("a function has no clause")
+
+  defp clauses!(clauses, arity, %{below: below} = v) do
+    outside? =
+      &match?({_, _, body} when is_integer(body) and body >= below and body < v.nodes, &1)
+
+    if Enum.any?(clauses, outside?),
+      do: wrong("a function of the script is not made of the code of the script")
+
+    Enum.each(clauses, &clause!(&1, arity, v))
+  end
+
+  # Every node stands in one place: it is a part of one node or the body of one
+  # clause. And a call that takes the place of its caller is the last thing
+  # that its function does. A run starts at the main flow, a block or a handler,
+  # and the compiler lets no call take their place.
+  defp shape!(nodes, functions, v) do
+    bodies =
+      for {{_arity, clauses}, index} <- Enum.with_index(Tuple.to_list(functions)),
+          {_patterns, _guard, body} <- clauses,
+          do: {index, body}
+
+    named = Enum.flat_map(Tuple.to_list(nodes), &parts/1) ++ Enum.map(bodies, &elem(&1, 1))
+    if length(Enum.uniq(named)) != length(named), do: wrong("a node stands in two places")
+
+    last =
+      lasts(for({index, body} <- bodies, not is_map_key(v.starts, index), do: body), nodes, %{})
+
+    for {{kind, _called, _arguments, true}, id} <- Enum.with_index(Tuple.to_list(nodes)),
+        kind in [:call, :apply],
+        not is_map_key(last, id) do
+      wrong("a call takes the place of its caller where the caller has more to do")
+    end
+
+    :ok
+  end
+
+  # The nodes that a node names. The code has passed node!/2.
+  defp parts({kind, ids}) when kind in [:tuple, :list, :interp, :cons, :map, :update, :range],
+    do: ids
+
+  defp parts({:seq, ids}), do: Tuple.to_list(ids)
+  defp parts({:field, id, _name}), do: [id]
+  defp parts({:op1, _operator, id}), do: [id]
+  defp parts({:match, _pattern, id}), do: [id]
+  defp parts({kind, ids, _fields}) when kind in [:struct, :restruct, :bits], do: ids
+  defp parts({kind, _name, ids}) when kind in [:command, :effect, :lib], do: ids
+  defp parts({:if, condition, then, otherwise}), do: [condition, then, otherwise]
+  defp parts({:case, subject, clauses}), do: [subject | bodies(clauses)]
+
+  defp parts({:with, steps, body, clauses}),
+    do: [body | bodies(Tuple.to_list(steps) ++ (clauses || []))]
+
+  defp parts({:op2, _operator, left, right}), do: [left, right]
+  defp parts({logic, left, right}) when logic in @logic, do: [left, right]
+  defp parts({:call, _function, ids, _tail?}), do: ids
+  defp parts({:apply, id, ids, _tail?}), do: [id | ids]
+  defp parts(_leaf), do: []
+
+  defp bodies(clauses), do: for({_pattern, _guard, body} <- clauses, do: body)
+
+  # The nodes whose value is the value of their function, from the bodies of
+  # its clauses on: the last of a block, the branches of if, case and with, and
+  # the right side of and, or, && and ||.
+  defp lasts([], _nodes, seen), do: seen
+
+  defp lasts([id | rest], nodes, seen) do
+    next =
+      case elem(nodes, id) do
+        {:seq, ids} -> [elem(ids, tuple_size(ids) - 1)]
+        {:if, _condition, then, otherwise} -> [then, otherwise]
+        {:case, _subject, clauses} -> bodies(clauses)
+        {:with, _steps, body, clauses} -> [body | bodies(clauses || [])]
+        {logic, _left, right} when logic in @logic -> [right]
+        _other -> []
+      end
+
+    lasts(next ++ rest, nodes, Map.put(seen, id, true))
+  end
 
   # The patterns of ~r: each is one that the matcher of Ampule can work with,
   # and together they are within what one program can have. The count stops at
@@ -343,7 +467,13 @@ defmodule Ampule.Verifier do
 
   defp clause!(_other, _arity, _v), do: wrong("a function has something that is not a clause")
 
-  defp id!(id, v) when is_integer(id) and id >= 0 and id < v.nodes, do: :ok
+  # A node names nodes that come before it, as the compiler numbers them: a
+  # node is never a part of itself.
+  defp id!(id, v) when is_integer(id) and id >= 0 and id < v.below, do: :ok
+
+  defp id!(id, v) when is_integer(id) and id >= 0 and id < v.nodes,
+    do: wrong("a node names a node that does not come before it")
+
   defp id!(_other, _v), do: wrong("a node names a node that is not there")
 
   defp ids!(ids, v) when is_list(ids), do: Enum.each(ids, &id!(&1, v))
@@ -514,11 +644,17 @@ defmodule Ampule.Verifier do
     ids!(ids, v)
   end
 
+  # The code of a script names the functions that a script can call. The
+  # others are for the code of the library, which hands them what they count on.
   defp node!({:lib, name, ids}, v) do
     ids!(ids, v)
 
-    if not (is_binary(name) and Library.native(name, length(ids)) != nil),
-      do: wrong("a call names a function of the library that is not there")
+    known? =
+      if v.script?,
+        do: Library.open?(name, length(ids)),
+        else: is_binary(name) and Library.native(name, length(ids)) != nil
+
+    if not known?, do: wrong("a call names a function of the library that is not there")
   end
 
   defp node!({:context, name}, _v), do: name!(name)
@@ -528,6 +664,10 @@ defmodule Ampule.Verifier do
     function!(function, arity, v)
     Enum.each(kept, &slot!/1)
     if kept != Enum.uniq(kept), do: wrong("a function value keeps a variable twice")
+
+    # A script calls a function of the library, and makes a value of its own.
+    if v.script? and function >= v.script_functions,
+      do: wrong("a function value of the script is a function of the library")
   end
 
   defp node!(_other, _v), do: wrong("it has something that is not a node")
@@ -669,7 +809,7 @@ defmodule Ampule.Verifier do
       {pattern, type, size, endian, signed?}
       when type in [:integer, :binary, :utf8] and endian in [:big, :little] and
              is_boolean(signed?) ->
-        pattern!(pattern, v)
+        segment_pattern!(pattern, v)
         segment_size!(size, v)
 
       _other ->
@@ -678,6 +818,17 @@ defmodule Ampule.Verifier do
   end
 
   defp pattern!(_other, _v), do: wrong("it has something that is not a pattern")
+
+  # What a segment holds in a pattern: a variable, a pinned variable, or a
+  # number or a text that is written out.
+  defp segment_pattern!(:pany, _v), do: :ok
+
+  defp segment_pattern!({kind, slot}, _v) when kind in [:pvar, :psame, :ppin], do: slot!(slot)
+
+  defp segment_pattern!({:plit, value}, v) when is_integer(value) or is_binary(value),
+    do: literal!(value, v)
+
+  defp segment_pattern!(_other, _v), do: wrong("a segment of <<>> is not one")
 
   defp segment_size!(nil, _v), do: :ok
   defp segment_size!({:slot, slot}, _v), do: slot!(slot)
@@ -702,7 +853,21 @@ defmodule Ampule.Verifier do
 
       Enum.each(Tuple.to_list(places), &place!/1)
       Enum.each(Tuple.to_list(owners) ++ Tuple.to_list(spaces), &function!(&1, functions))
-      Enum.each(Tuple.to_list(labels), &text!/1)
+
+      # A node of the script is in a function of the script, and a function
+      # of the script sees the variables of one.
+      mixed? =
+        owners
+        |> Tuple.to_list()
+        |> Enum.take(v.script_nodes)
+        |> Enum.any?(&(&1 >= v.script_functions)) or
+          spaces
+          |> Tuple.to_list()
+          |> Enum.take(v.script_functions)
+          |> Enum.any?(&(&1 >= v.script_functions))
+
+      if mixed?, do: wrong("the code of the script is said to be in a function of the library")
+      Enum.each(Tuple.to_list(labels), &shown!(&1, @label))
       Enum.each(slots, &named!(&1, functions))
       units!(units, v)
     else
@@ -749,12 +914,22 @@ defmodule Ampule.Verifier do
 
   defp variable!({slot, name, from, to}) when is_integer(from) and is_integer(to) do
     slot!(slot)
-    text!(name)
+    shown!(name, @name)
   end
 
   defp variable!(_other), do: wrong("a variable has no name")
 
-  defp text!(text) do
-    if is_binary(text) and String.valid?(text), do: :ok, else: wrong("a name is not text")
+  # A name that reports show: text of the length that the compiler gives a
+  # name at the most, without a character that ends a line or moves a cursor.
+  defp shown!(text, most) do
+    if is_binary(text) and byte_size(text) <= most and String.valid?(text) and plain?(text),
+      do: :ok,
+      else: wrong("a name is not text that a report can show")
+  end
+
+  defp plain?(text) do
+    for <<byte <- text>>, reduce: true do
+      plain? -> plain? and byte >= 32 and byte != 127
+    end
   end
 end

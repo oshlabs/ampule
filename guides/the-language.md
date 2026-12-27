@@ -467,7 +467,8 @@ script defines.
 - **Order is for numbers and for text.** `<` and `>` compare a number with a number or a text with
   a text. Anything else is an error, where Elixir puts any two values in order. The same holds
   for `Enum.sort/1`, `min` and `max`.
-- **The keys of a map** are numbers, atoms or text.
+- **The keys of a map** are numbers, atoms or text, and a text that is a key has 1,024 bytes at
+  the most.
 - **A struct is not a map.** A script reads the fields that its application shows it, and the
   functions for maps do not take a struct.
 - **A list always ends in a list.** `[1 | 2]` is an error.

@@ -73,7 +73,7 @@ defmodule Ampule.Machine do
   # leaves this module would carry values of the script with it.
 
   import Bitwise, only: [bsl: 2, bsr: 2]
-  import Ampule.Walk, only: [is_exposed: 1, is_key: 1, is_plain_map: 1]
+  import Ampule.Walk, only: [is_entry_key: 1, is_exposed: 1, is_key: 1, is_plain_map: 1]
 
   alias Ampule.Command
   alias Ampule.Exposed
@@ -453,10 +453,11 @@ defmodule Ampule.Machine do
   defp cont(value, env, [{:op1, id} | k], gas, depth, m) do
     {:op1, operator, _operand} = node_at(m, id)
 
-    case op1(operator, value) do
+    case unary(operator, value, m) do
       {:ok, result} -> cont(result, env, k, gas, depth, m)
       {:ok, result, cost} -> cont(result, env, k, gas - cost, depth, m)
       {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
+      {:error, reason, values, cost} -> {:error, reason, values, {id, env, k}, gas - cost}
     end
   end
 
@@ -702,25 +703,30 @@ defmodule Ampule.Machine do
   defp tail?({:call, _function, _args, tail?}), do: tail?
   defp tail?({:apply, _function, _args, tail?}), do: tail?
 
-  defp select_clause({_arity, clauses}, args, env, gas, m),
-    do: select_clause(clauses, args, env, gas, m)
+  # A clause that is not the one costs a step, and one more for every four
+  # parameters: it may have bound all of them before it failed, and a function
+  # can have 255 parameters and thousands of clauses. With one step for a
+  # clause of 256 variables, a call of a function of 250 such clauses took
+  # 6,300 ns for each of its steps. Binding one of 256 variables takes 70 ns.
+  defp select_clause({arity, clauses}, args, env, gas, m),
+    do: select_clause(clauses, args, env, gas, m, 1 + bsr(arity, 2))
 
-  defp select_clause([], _args, _env, gas, _m), do: {:nomatch, gas}
+  defp select_clause([], _args, _env, gas, _m, _failed), do: {:nomatch, gas}
 
-  defp select_clause([{patterns, nil, body} | rest], args, env, gas, m) do
+  defp select_clause([{patterns, nil, body} | rest], args, env, gas, m, failed) do
     case match_all(patterns, args, env, gas, m) do
       {:ok, env, gas} -> {:ok, body, env, gas}
-      {:nomatch, gas} -> select_clause(rest, args, env, gas - 1, m)
+      {:nomatch, gas} -> select_clause(rest, args, env, gas - failed, m, failed)
       error -> error
     end
   end
 
-  defp select_clause([{patterns, guard, body} | rest], args, env, gas, m) do
+  defp select_clause([{patterns, guard, body} | rest], args, env, gas, m, failed) do
     with {:ok, bound, gas} <- match_all(patterns, args, env, gas, m),
          {:ok, bound, gas} <- guarded(guard, bound, gas, m) do
       {:ok, body, bound, gas}
     else
-      {:nomatch, gas} -> select_clause(rest, args, env, gas - 1, m)
+      {:nomatch, gas} -> select_clause(rest, args, env, gas - failed, m, failed)
       error -> error
     end
   end
@@ -816,9 +822,13 @@ defmodule Ampule.Machine do
 
   # "text" <> rest. The rest is a part of the text that is matched, and is not
   # copied.
+  #
+  # The compiler makes one text of texts that follow each other, so a pattern
+  # has one of these in a row. Code that somebody else wrote can have many, and
+  # each one after the first costs a step.
   defp match({:pprefix, prefix, rest}, value, env, gas, m) when is_binary(value) do
     size = byte_size(prefix)
-    gas = gas - bsr(size, 6)
+    gas = gas - bsr(size, 6) - if(match?({:pprefix, _text, _rest}, rest), do: 1, else: 0)
 
     if byte_size(value) >= size and binary_part(value, 0, size) == prefix,
       do: match(rest, binary_part(value, size, byte_size(value) - size), env, gas, m),
@@ -1025,7 +1035,13 @@ defmodule Ampule.Machine do
   # test gives {:ok, value, steps left}, {:fail, steps left} for a guard that
   # cannot be worked out, or an error. Each part with work in it costs a step.
 
-  @limits [:comparison_too_large, :number_too_large, :list_too_large, :value_too_large]
+  @limits [
+    :comparison_too_large,
+    :number_too_large,
+    :list_too_large,
+    :value_too_large,
+    :too_much_work
+  ]
 
   defp guarded(guard, env, gas, m) do
     case test(guard, env, gas, m) do
@@ -1054,7 +1070,7 @@ defmodule Ampule.Machine do
 
   defp test({:op1, operator, operand}, env, gas, m) do
     case test(operand, env, gas - 1, m) do
-      {:ok, value, gas} when gas > 0 -> tested(op1(operator, value), gas)
+      {:ok, value, gas} when gas > 0 -> tested(unary(operator, value, m), gas)
       {:ok, _value, gas} -> over(gas, m)
       stop -> stop
     end
@@ -1110,9 +1126,12 @@ defmodule Ampule.Machine do
     end
   end
 
-  # A tuple, a list or a range that is written out in the guard.
+  # A tuple, a list or a range that is written out in the guard. It costs a
+  # step, and one more for every four of its parts: a variable and a value
+  # that is written out cost nothing by themselves, and a script can write a
+  # hundred thousand of them into one guard.
   defp test({kind, parts}, env, gas, m) when kind in [:tuple, :list, :range] do
-    case tests(parts, env, gas - 1, m, []) do
+    case tests(parts, env, gas - 1 - bsr(length(parts), 2), m, []) do
       {:ok, values, gas} -> tested(build({kind, parts}, values, m), gas)
       stop -> stop
     end
@@ -1321,7 +1340,7 @@ defmodule Ampule.Machine do
   defp entries([], pairs, cost, _m), do: {:ok, :maps.from_list(pairs), cost}
   defp entries(_values, _pairs, cost, m) when cost > choice(m), do: long_keys(m)
 
-  defp entries([value, key | rest], pairs, cost, m) when is_key(key),
+  defp entries([value, key | rest], pairs, cost, m) when is_entry_key(key),
     do: entries(rest, [{key, value} | pairs], cost + Walk.key_cost(key), m)
 
   defp entries([_value, key | _rest], _pairs, _cost, _m), do: {:error, :not_a_key, [key]}
@@ -1345,6 +1364,21 @@ defmodule Ampule.Machine do
   defp key_cost(key, map), do: Walk.key_cost(key, map_size(map))
 
   # ------------------------------------------------------------ operators
+
+  # The list is walked to its end, so its length is charged: a step for every
+  # eight elements. A run can make a list of any length as long as it has the
+  # steps and the memory, and this walk is one piece of work, so it ends where
+  # one step may walk no further, as the walks of the library do.
+  defp unary(:length, value, m) when is_list(value) do
+    step = choice(m)
+
+    case Walk.count(value, 8 * step) do
+      {:ok, count} -> {:ok, count, bsr(count, 3)}
+      :over -> {:error, :too_much_work, ["length", step + 1, step], step}
+    end
+  end
+
+  defp unary(operator, value, _m), do: op1(operator, value)
 
   defp op1(:-, value) when is_number(value), do: {:ok, -value}
   defp op1(:+, value) when is_number(value), do: {:ok, value}
@@ -1377,12 +1411,6 @@ defmodule Ampule.Machine do
 
   defp op1(:abs, value) when is_number(value), do: {:ok, abs(value)}
   defp op1(:abs, value), do: {:error, :bad_argument, [:abs, "a number", value]}
-
-  # The list is walked to its end, so its length is charged.
-  defp op1(:length, value) when is_list(value) do
-    count = length(value)
-    {:ok, count, bsr(count, 3)}
-  end
 
   defp op1(:length, value), do: {:error, :bad_argument, [:length, "a list", value]}
   defp op1(:hd, [head | _tail]), do: {:ok, head}
@@ -1427,9 +1455,14 @@ defmodule Ampule.Machine do
     if is_binary(a) and is_binary(b) do
       size = byte_size(a) + byte_size(b)
 
+      # The two are copied into a text of their size. Joined as <<a::binary,
+      # b::binary>>, the BEAM makes a text that can grow, of 256 bytes at the
+      # least and outside of the heap, and goes through every one of those at
+      # each garbage collection: a run that held 80,000 short keys made that
+      # way took 196 ns for a step of an empty loop, and 25 ns without them.
       if size > value_bytes(m),
         do: {:error, :value_too_large, [size, value_bytes(m)]},
-        else: {:ok, a <> b, bsr(size, 4)}
+        else: {:ok, :erlang.iolist_to_binary([a, b]), bsr(size, 4)}
     else
       {:error, :not_text, [a, b]}
     end
@@ -1479,9 +1512,9 @@ defmodule Ampule.Machine do
   defp op2(:access, map, _key, _m) when is_plain_map(map), do: {:ok, nil}
   defp op2(:access, nil, _key, _m), do: {:ok, nil}
 
-  defp op2(:access, list, key, _m) when is_list(list) do
+  defp op2(:access, list, key, m) when is_list(list) do
     if is_atom(key) or is_struct(key, Symbol),
-      do: option(list, key, 0),
+      do: option(list, key, 0, choice(m)),
       else: {:error, :bad_argument, [:"[]", "an atom as the key into a list", key]}
   end
 
@@ -1568,13 +1601,19 @@ defmodule Ampule.Machine do
     end
   end
 
-  # The value of the first entry with that name in a list of options.
-  defp option([], _key, count), do: {:ok, nil, bsr(count, 2)}
+  # The value of the first entry with that name in a list of options. The walk
+  # costs a step for every four entries, and ends where one step may walk no
+  # further.
+  defp option([], _key, count, _step), do: {:ok, nil, bsr(count, 2)}
 
-  defp option([{name, value} | _rest], key, count) when name === key,
+  defp option([{name, value} | _rest], key, count, _step) when name === key,
     do: {:ok, value, bsr(count, 2)}
 
-  defp option([_other | rest], key, count), do: option(rest, key, count + 1)
+  defp option([_other | rest], key, count, step) when count < 4 * step,
+    do: option(rest, key, count + 1, step)
+
+  defp option(_list, _key, _count, step),
+    do: {:error, :too_much_work, ["[]", step + 1, step], step}
 
   # map.name, the parts of a range, and the fields of a struct that its dialect
   # lets a script read.

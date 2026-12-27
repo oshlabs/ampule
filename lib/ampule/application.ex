@@ -5,8 +5,15 @@ defmodule Ampule.Application do
 
   use Application
 
+  alias Ampule.Runner.Programs
+
+  # The table of the storage belongs to the process that runs this function,
+  # which is there for as long as the application is. So what is stored, and
+  # who uses it, is known still when the process of the storage was started
+  # anew.
   @impl true
   def start(_type, _args) do
-    Supervisor.start_link([Ampule.Runner.Programs], strategy: :one_for_one, name: __MODULE__)
+    :ok = Programs.table()
+    Supervisor.start_link([Programs], strategy: :one_for_one, name: __MODULE__)
   end
 end

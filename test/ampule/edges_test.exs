@@ -259,6 +259,31 @@ defmodule Ampule.EdgesTest do
       too_large!(source, 500)
     end
 
+    test "in whole numbers of many bits cannot be stored" do
+      source = fn base ->
+        """
+        def big(n, k), do: (if k == 0, do: n, else: big(n * n, k - 1))
+        list = [big(#{base}, 9), big(#{base}, 9), big(#{base}, 9), big(#{base}, 9)]
+        loop = fn loop, k -> loop.(loop, k + length(list)) end
+        loop.(loop, 0)
+        """
+      end
+
+      # 3 to the power of 512 has 102 bytes, which are 13 parts: 12 more than
+      # a 1 has, four times.
+      too_large!(source.(3), 500)
+
+      held = fn base ->
+        assert {:paused, :slice, run} =
+                 Ampule.run(compile!(source.(base), []), steps: 500, limits: [value_parts: 80])
+
+        Ampule.dump(run)
+      end
+
+      assert {:ok, _snapshot} = held.(1)
+      assert {:error, %Error{reason: :state_too_large}} = held.(3)
+    end
+
     test "in a text cannot be stored" do
       source = """
       text = String.duplicate("a long text ", 100)

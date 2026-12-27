@@ -52,12 +52,16 @@ defmodule Ampule.ModulesFuzzTest do
                 max_runs: Fuzz.runs(40) do
         dialect = dialect(unquote(kind))
 
-        # Storing has a guarded process of its own, as in the test of the
-        # interpreter: the limit on memory is for what the runs hold.
-        for rules <- [&rules/4, &rules_of_storing/4] do
+        # Storing has a guarded process of its own with twice the room, as in
+        # the test of the interpreter: the limit on memory is for what the runs
+        # hold. A state of nearly the largest size, function values that keep
+        # each other, was written, read and compared at stop after stop. That
+        # made a heap of 23 MB, a collection holds the old heap and the new one,
+        # and the process ended at 64 MB at the seventh stop.
+        for {rules, megabytes} <- [{&rules/4, 64}, {&rules_of_storing/4, 128}] do
           outcome =
             Fuzz.guarded(fn -> rules.(texts, dialect, [pick: pick, limits: limits], slices) end,
-              max_heap_bytes: 64 * 1024 * 1024,
+              max_heap_bytes: megabytes * 1024 * 1024,
               timeout: 20_000
             )
 

@@ -7,7 +7,7 @@ defmodule Ampule.Library.Internal do
   # A stored program can name them all the same, so each of them checks what it
   # is given, like any function of the library.
 
-  import Ampule.Walk, only: [is_key: 1]
+  import Ampule.Walk, only: [is_entry_key: 1]
 
   alias Ampule.Library
   alias Ampule.Library.Tools
@@ -148,7 +148,7 @@ defmodule Ampule.Library.Internal do
 
   defp group_keys([], cost), do: {:ok, cost}
 
-  defp group_keys([{key, _value} | rest], cost) when is_key(key),
+  defp group_keys([{key, _value} | rest], cost) when is_entry_key(key),
     do: group_keys(rest, cost + Walk.key_cost(key))
 
   defp group_keys([{key, _value} | _rest], _cost), do: {:error, :not_a_key, [key]}

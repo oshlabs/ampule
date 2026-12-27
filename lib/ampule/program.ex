@@ -81,8 +81,11 @@ defmodule Ampule.Program do
   alias Ampule.Compiler
   alias Ampule.Diagnostic
   alias Ampule.Dialect
+  alias Ampule.Library
   alias Ampule.Limits
   alias Ampule.Modules
+  alias Ampule.Symbol
+  alias Ampule.Type
   alias Ampule.Verifier
 
   # The version of the form of the code, which is part of what the hash covers,
@@ -138,8 +141,8 @@ defmodule Ampule.Program do
   the language, a module of the library, a command or an effect with the number of
   arguments of a call, a name of the context, a struct, a field of a struct that a
   script can read, the leave to build a struct, an event, an entry whose blocks
-  are written with a key or without one as the program has them, or, in a dialect
-  whose scripts cannot make up atoms, an atom.
+  are written without a key or with keys of its type as the program has them, or,
+  in a dialect whose scripts cannot make up atoms, an atom.
   """
   @type missing ::
           {:feature, Dialect.feature()}
@@ -162,12 +165,16 @@ defmodule Ampule.Program do
     Ampule does not read.
   - `{:damaged, why}`: what is inside is not a program. The text says what is wrong,
     for the host developer.
+  - `:library`: the functions of the library that the program brings along are not
+    the ones that this version of Ampule compiles. Another version of Ampule wrote
+    the binary, or somebody changed it. The script has to be compiled again.
   - `{:missing, list}`: the program uses things that the dialect does not have.
   """
   @type load_error ::
           :not_a_program
           | {:format, non_neg_integer}
           | {:damaged, String.t()}
+          | :library
           | {:missing, [missing, ...]}
 
   @typedoc ~S"""
@@ -268,9 +275,11 @@ defmodule Ampule.Program do
     in_modules = modules |> Enum.map(&elem(&1, 1)) |> Enum.sum()
     starts = 1 + length(blocks) + length(handlers)
     defined = length(functions) - starts - length(made) - in_modules
-    in_guards = for {_patterns, guard, _body} <- clauses, name <- read_by(guard), do: name
 
-    called = library_calls(nodes, script_functions, names)
+    in_guards =
+      Enum.reduce(clauses, [], fn {_patterns, guard, _body}, found -> read_by(guard, found) end)
+
+    called = library_calls(nodes, script_functions, List.to_tuple(names))
 
     %{
       features:
@@ -327,7 +336,10 @@ defmodule Ampule.Program do
 
     tested = for {:op1, {:is_struct, name}, _operand} <- nodes, do: {name, [], false}
 
-    (built ++ tested ++ Enum.flat_map(patterns, &matched/1) ++ Enum.flat_map(guards, &guarded/1))
+    in_patterns = Enum.reduce(patterns, [], &matched/2)
+    in_guards = Enum.reduce(guards, [], &guarded/2)
+
+    (built ++ tested ++ in_patterns ++ in_guards)
     |> Enum.group_by(&elem(&1, 0))
     |> Enum.map(fn {name, uses} ->
       fields = uses |> Enum.flat_map(&elem(&1, 1)) |> Enum.uniq() |> Enum.sort()
@@ -336,39 +348,44 @@ defmodule Ampule.Program do
     |> Enum.sort()
   end
 
-  # The structs that a pattern names.
-  defp matched({:pstruct, name, pairs}) do
-    [
-      {name, Enum.map(pairs, &elem(&1, 0)), false}
-      | Enum.flat_map(pairs, fn {_field, pattern} -> matched(pattern) end)
-    ]
+  # The structs that a pattern names, before those that were found. What is
+  # found is put in front of one list, here and in what follows: a script can
+  # write a pattern or a guard of very many parts, and joining lists on the way
+  # back would copy them once for every part.
+  defp matched({:pstruct, name, pairs}, found) do
+    found = [{name, Enum.map(pairs, &elem(&1, 0)), false} | found]
+    Enum.reduce(pairs, found, fn {_field, pattern}, found -> matched(pattern, found) end)
   end
 
-  defp matched({:ptuple, _size, patterns}), do: Enum.flat_map(patterns, &matched/1)
-  defp matched({:plist, patterns, nil}), do: Enum.flat_map(patterns, &matched/1)
-  defp matched({:plist, patterns, tail}), do: Enum.flat_map([tail | patterns], &matched/1)
+  defp matched({:ptuple, _size, patterns}, found), do: Enum.reduce(patterns, found, &matched/2)
+  defp matched({:plist, patterns, nil}, found), do: Enum.reduce(patterns, found, &matched/2)
 
-  defp matched({:pmap, pairs}),
-    do: Enum.flat_map(pairs, fn {_key, pattern} -> matched(pattern) end)
+  defp matched({:plist, patterns, tail}, found),
+    do: Enum.reduce([tail | patterns], found, &matched/2)
 
-  defp matched({:pprefix, _text, rest}), do: matched(rest)
-  defp matched({:pboth, one, other}), do: matched(one) ++ matched(other)
-  defp matched(_other), do: []
+  defp matched({:pmap, pairs}, found),
+    do: Enum.reduce(pairs, found, fn {_key, pattern}, found -> matched(pattern, found) end)
 
-  # The structs that a guard names.
-  defp guarded({:op1, {:is_struct, name}, operand}), do: [{name, [], false} | guarded(operand)]
-  defp guarded({:op1, _operator, operand}), do: guarded(operand)
-  defp guarded({:field, operand, _name}), do: guarded(operand)
+  defp matched({:pprefix, _text, rest}, found), do: matched(rest, found)
+  defp matched({:pboth, one, other}, found), do: matched(other, matched(one, found))
+  defp matched(_other, found), do: found
 
-  defp guarded({kind, parts}) when kind in [:tuple, :list, :range] and is_list(parts),
-    do: Enum.flat_map(parts, &guarded/1)
+  # The structs that a guard names, before those that were found.
+  defp guarded({:op1, {:is_struct, name}, operand}, found),
+    do: guarded(operand, [{name, [], false} | found])
 
-  defp guarded({:op2, _operator, left, right}), do: guarded(left) ++ guarded(right)
+  defp guarded({:op1, _operator, operand}, found), do: guarded(operand, found)
+  defp guarded({:field, operand, _name}, found), do: guarded(operand, found)
 
-  defp guarded({kind, left, right}) when kind in [:and, :or, :when],
-    do: guarded(left) ++ guarded(right)
+  defp guarded({kind, parts}, found) when kind in [:tuple, :list, :range] and is_list(parts),
+    do: Enum.reduce(parts, found, &guarded/2)
 
-  defp guarded(_other), do: []
+  defp guarded({:op2, _operator, left, right}, found), do: guarded(right, guarded(left, found))
+
+  defp guarded({kind, left, right}, found) when kind in [:and, :or, :when],
+    do: guarded(right, guarded(left, found))
+
+  defp guarded(_other, found), do: found
 
   # The functions of the library that the code of the script calls, by the
   # names that the code has for them.
@@ -378,7 +395,7 @@ defmodule Ampule.Program do
         [name]
 
       {:call, function, _arguments, _tail?} when function >= script_functions ->
-        [Enum.at(names, function - script_functions, "")]
+        [elem(names, function - script_functions)]
 
       _other ->
         []
@@ -423,20 +440,20 @@ defmodule Ampule.Program do
   defp bits?({:pboth, one, other}), do: bits?(one) or bits?(other)
   defp bits?(_other), do: false
 
-  # The names of the context that a guard reads.
-  defp read_by({:context, name}), do: [name]
+  # The names of the context that a guard reads, before those that were found.
+  defp read_by({:context, name}, found), do: [name | found]
 
-  defp read_by({kind, parts}) when kind in [:tuple, :list, :range] and is_list(parts),
-    do: Enum.flat_map(parts, &read_by/1)
+  defp read_by({kind, parts}, found) when kind in [:tuple, :list, :range] and is_list(parts),
+    do: Enum.reduce(parts, found, &read_by/2)
 
-  defp read_by({:op1, _operator, operand}), do: read_by(operand)
-  defp read_by({:field, operand, _name}), do: read_by(operand)
-  defp read_by({:op2, _operator, left, right}), do: read_by(left) ++ read_by(right)
+  defp read_by({:op1, _operator, operand}, found), do: read_by(operand, found)
+  defp read_by({:field, operand, _name}, found), do: read_by(operand, found)
+  defp read_by({:op2, _operator, left, right}, found), do: read_by(right, read_by(left, found))
 
-  defp read_by({kind, left, right}) when kind in [:and, :or, :when],
-    do: read_by(left) ++ read_by(right)
+  defp read_by({kind, left, right}, found) when kind in [:and, :or, :when],
+    do: read_by(right, read_by(left, found))
 
-  defp read_by(_other), do: []
+  defp read_by(_other, found), do: found
 
   defp called(nodes, kind) do
     Enum.sort(for {^kind, name, arguments} <- nodes, uniq: true, do: {name, length(arguments)})
@@ -534,6 +551,7 @@ defmodule Ampule.Program do
     with {:ok, {file, code, debug, modules}} <- decode(body),
          :ok <- verified(code, debug, hash, dialect.limits),
          {:ok, modules} <- versions(modules, code),
+         :ok <- own(code, debug),
          :ok <- complete(code, dialect) do
       {:ok, new(dialect, file, code, debug, modules)}
     end
@@ -559,8 +577,14 @@ defmodule Ampule.Program do
     end
   end
 
-  defp file?(file),
-    do: is_nil(file) or (is_binary(file) and byte_size(file) <= 4096 and String.valid?(file))
+  # The name of the file stands in every report, so it is text without a
+  # character that ends a line or moves a cursor.
+  defp file?(nil), do: true
+
+  defp file?(file) when is_binary(file) and byte_size(file) <= 4096,
+    do: String.valid?(file) and for(<<byte <- file>>, byte < 32 or byte == 127, do: byte) == []
+
+  defp file?(_other), do: false
 
   # The modules that the program was built from, one for every module that its
   # code has functions of. The code has passed the verifier.
@@ -593,6 +617,67 @@ defmodule Ampule.Program do
     end
   end
 
+  # The function behind the operator =~, which a script calls without naming it.
+  @matching {"Regex", "matches", 2}
+
+  # What stands behind the code of the script is the code that this version of
+  # Ampule compiles for the functions of the library that the script calls.
+  #
+  # That code is written with every feature of the language, reads nothing of a
+  # dialect and calls functions that count on what it hands them, so nothing of
+  # it is looked up in the dialect. Whoever wrote the binary chose where the
+  # code of the script ends, and with it what is not looked up. So the rest has
+  # to be the code of Ampule, and the compiler is asked for it: the functions
+  # that the script calls come first, in the order of their numbers, and
+  # behind them those that they call. The code has passed the verifier, so the
+  # code of the script names nothing else of what stands behind it.
+  defp own({nodes, functions, layout}, debug) do
+    {script_nodes, script_functions, names, _blocks, _handlers, _modules} = layout
+    {script, behind} = nodes |> Tuple.to_list() |> Enum.split(script_nodes)
+
+    called =
+      for {:call, function, _arguments, _tail?} <- script,
+          function >= script_functions,
+          uniq: true,
+          do: function
+
+    count = length(called)
+    keys = names |> Enum.take(count) |> Enum.map(&Library.written/1)
+
+    with true <-
+           Enum.sort(called) == Enum.to_list(script_functions..(script_functions + count - 1)//1),
+         true <- Enum.all?(keys, &called?/1),
+         brought = Compiler.brought(keys, script_nodes, script_functions),
+         true <- brought.nodes == behind,
+         true <- brought.functions == functions |> Tuple.to_list() |> Enum.drop(script_functions),
+         true <- brought.labels == names,
+         true <- reported?(brought, debug, script_nodes, script_functions) do
+      :ok
+    else
+      false -> {:error, :library}
+    end
+  end
+
+  # A function of the library that the code of a script can call.
+  defp called?({module, name, arity} = key),
+    do: key == @matching or Library.lookup(module, name, arity) == :script
+
+  defp called?(nil), do: false
+
+  # What error reports need of the code behind the script is what the compiler
+  # gives for it as well.
+  defp reported?(brought, debug, script_nodes, script_functions) do
+    behind = fn name, from -> debug |> Map.fetch!(name) |> Tuple.to_list() |> Enum.drop(from) end
+
+    brought.places == behind.(:places, script_nodes) and
+      brought.owners == behind.(:owners, script_nodes) and
+      brought.labels == behind.(:labels, script_functions) and
+      brought.spaces == behind.(:spaces, script_functions) and
+      brought.units == behind.(:units, script_functions) and
+      brought.slots ==
+        Map.filter(debug.slots, fn {space, _names} -> space >= script_functions end)
+  end
+
   # What the code uses must be in the dialect as it is now.
   defp complete(code, dialect) do
     needs = needs(code)
@@ -619,7 +704,7 @@ defmodule Ampule.Program do
         ) ++
         for(name <- needs.context, not is_map_key(context, name), do: {:context, name}) ++
         without(needs.structs, dialect) ++
-        starts(needs, dialect) ++
+        starts(needs, elem(elem(code, 2), 3), dialect) ++
         undeclared(code, dialect)
 
     if missing == [], do: :ok, else: {:error, {:missing, missing}}
@@ -647,15 +732,35 @@ defmodule Ampule.Program do
 
   # The events that the code has a handler for and the entries that it has a
   # block of, which the dialect does not have. An entry is the same entry when
-  # its blocks have a key in both, or in neither.
-  defp starts(needs, dialect) do
+  # its blocks have no key in both, or a key of the type that the dialect
+  # declares for it.
+  defp starts(needs, blocks, dialect) do
     events = Dialect.events(dialect)
     entries = Dialect.entries(dialect)
+    names = Dialect.names(dialect)
+
+    strangers =
+      for {name, key, _index} <- blocks,
+          not block?(Map.fetch(entries, name), key, names),
+          uniq: true,
+          do: {:entry, name}
 
     for(event <- needs.events, not is_map_key(events, event), do: {:event, event}) ++
-      for {name, keyed?} <- needs.entries,
-          not match?(%{^name => type} when is_nil(type) != keyed?, entries),
-          do: {:entry, name}
+      Enum.sort(strangers)
+  end
+
+  defp block?({:ok, nil}, key, _names), do: key == nil
+  defp block?({:ok, _type}, nil, _names), do: false
+  defp block?({:ok, type}, {:atom, name}, names), do: Type.check(type, atom(name, names))
+  defp block?({:ok, type}, key, _names), do: Type.check(type, key)
+  defp block?(:error, _key, _names), do: false
+
+  # An atom of the code as a value: an atom of the vocabulary, or a script atom.
+  defp atom(name, names) do
+    case names do
+      %{^name => known} -> known
+      _script_atom -> %Symbol{name: name}
+    end
   end
 
   # The atoms of the code that a dialect with declared atoms does not have.

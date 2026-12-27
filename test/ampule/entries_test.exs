@@ -352,6 +352,13 @@ defmodule Ampule.EntriesTest do
           {"route \"a\"", "a route block is written with do ... end", nil},
           {"route \"a\" do\n  1\nelse\n  2\nend", "a route block is written with do ... end",
            nil},
+          # compile/3 raised for these before version 0.1.0.
+          {"main do\n  x -> 1\nend",
+           "a main block holds what the script does, and this one holds clauses with ->",
+           "clauses with -> stand inside case, cond, with and fn"},
+          {"route \"a\" do\n  1 -> 1\n  _ -> 2\nend",
+           "a route block holds what the script does, and this one holds clauses with ->",
+           "clauses with -> stand inside case, cond, with and fn"},
           {"route name do\n  1\nend",
            "the key of a route block is written out: a text, a whole number or an atom", nil},
           {"route \"a#{"\#{@level}"}\" do\n  1\nend",

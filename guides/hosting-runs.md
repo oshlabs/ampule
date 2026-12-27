@@ -256,6 +256,10 @@ rule to build on:
 - **A snapshot is checked when it is loaded,** all of it, and refused with a reason when it is
   damaged, when it belongs to another program, or when the dialect no longer has what the run
   uses. Nothing in a snapshot makes `Ampule.load/3` raise.
+- **A snapshot that was not signed gets the limits of the dialect.** A run keeps its limits in
+  its snapshot, and so could anybody who wrote one. Without `verify:`, the limits on the sizes
+  of values are those of the dialect at the most. A run that you started with larger ones is
+  loaded with the same `limits:`, which `Ampule.load/3` and a runner both take, or is signed.
 
 ## Events
 
@@ -532,6 +536,13 @@ again or gets another comment, and changes with every change of its meaning. A s
 the program of its run by that hash, so a host that keeps its programs under their hashes can
 load any run, whatever script was edited in the meantime: a run always goes on with the program
 that it was started with.
+
+A stored program belongs to the version of Ampule that made it. It brings the code of the
+functions of the library that its script calls, and `Ampule.Program.load/3` refuses it with
+`:library` when that is not the code which this version of Ampule compiles for them. Nothing is
+promised here before version 1.0: keep the texts of your scripts, and let the runs that wait
+come to their end before you upgrade Ampule, because a script that is compiled again can have
+another hash.
 
 ```elixir
 programs = %{program.hash => program}

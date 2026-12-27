@@ -350,6 +350,10 @@ defmodule Ampule.EventsTest do
           {"on do\n  1\nend", "a handler is written as on :event, value do ... end", nil},
           {"on :hangup", "a handler is written with do ... end", nil},
           {"on :hangup do\n  1\nelse\n  2\nend", "a handler is written with do ... end", nil},
+          # compile/3 raised for this before version 0.1.0.
+          {"on :hangup do\n  x -> 1\nend",
+           "a handler holds what the script does, and this one holds clauses with ->",
+           "clauses with -> stand inside case, cond, with and fn"},
           {"def f() do\n  on :hangup do\n    1\n  end\nend",
            "a handler stands at the top level of a script, beside its functions", nil},
           {"x = on :hangup do\n  1\nend",

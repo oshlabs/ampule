@@ -313,6 +313,19 @@ defmodule Ampule.PatternTest do
       assert problem("(*UTF)a") == {0, "this kind of group is not supported"}
       assert problem("[[:alpha:]]") == {1, "a named set such as [:alpha:] is not supported"}
 
+      # One that stands by itself is refused by the engine, and was taken for
+      # a set of its characters before version 0.1.0.
+      for source <- ["[:alpha:]", "[.a.]", "[=a=]", "x[.\\].]"] do
+        assert {place, "a named set such as [:alpha:] is not supported"} = problem(source)
+        assert place == byte_size(source) - byte_size(String.trim_leading(source, "x"))
+        assert {:error, _reason} = Regex.compile(source)
+      end
+
+      # What does not go on to :] is a set.
+      for {source, text} <- [{"[:a]", ":"}, {"[.a]", "a"}, {"[.]x.]", ".x.]"}, {"[a.b.]", "."}] do
+        assert found(source, text) == Regex.run(Regex.compile!(source), text)
+      end
+
       for letter <- ~w(y p P K R h G N X Q E c 0 z9) -- ["z9"] do
         assert problem("a\\" <> letter) ==
                  {1, "\\#{letter} is not supported in a pattern of a script"}
@@ -356,6 +369,24 @@ defmodule Ampule.PatternTest do
       assert {0, "the name of a group is made of letters" <> _} = problem("(?<1a>b)")
     end
 
+    # With x the engine takes the byte 0x85 for a blank, also where it is the
+    # second byte of a letter: ~r/Å/x then matches the first byte of Å alone.
+    test "a letter with the byte 0x85 in a pattern with x and without u" do
+      for source <- ["Å", "aх", "\\Å"] do
+        assert {place, message} = problem(source, "x")
+
+        assert message ==
+                 "with the modifier x and without u, a part of this character counts as a blank"
+
+        assert :binary.at(source, place) == 0x85
+      end
+
+      assert found("Å", "xu", "Å") == ["Å"]
+      assert found("Å", "", "Å") == ["Å"]
+      assert found("[Å]", "x", "Å") == [<<0xC3>>]
+      assert found("a é", "x", "aé") == ["aé"]
+    end
+
     test "modifiers that Elixir has and a script does not, or one of them twice" do
       for letter <- ~w(f U q r g) do
         assert problem("a", letter) == {nil, "the modifier #{letter} is not supported"}
@@ -364,6 +395,26 @@ defmodule Ampule.PatternTest do
       assert problem("a", "ii") == {nil, "the modifier i is written twice"}
       assert problem("a", "mxm") == {nil, "the modifier m is written twice"}
       assert %Pattern{modifiers: "xmsiu"} = pattern("a", "xmsiu")
+    end
+  end
+
+  describe "a set that starts with ]" do
+    # []-a] was read as ], - and a before version 0.1.0.
+    test "can start a range with it" do
+      for {source, texts} <- [
+            {"[]-a]", ["]", "^", "_", "a", "-", "b", "\\"]},
+            {"[^]-a]", ["]", "_", "a", "-", "b"]},
+            {"[]-]", ["]", "-", "a"]},
+            {"[]a-c]", ["]", "b", "-"]},
+            {"[]]", ["]", "a"]}
+          ],
+          text <- texts do
+        assert {source, text, found(source, text)} ==
+                 {source, text, Regex.run(Regex.compile!(source), text)}
+      end
+
+      assert problem("[]-0]") == {1, "the two ends of a range are out of order, as in [z-a]"}
+      assert {:error, _reason} = Regex.compile("[]-0]")
     end
   end
 
@@ -702,6 +753,104 @@ defmodule Ampule.PatternTest do
       # A character of ASCII is not asked about.
       assert {:nomatch, same} = Pattern.first(asks, String.duplicate("e", 1_000), nil, 10_000_000)
       assert same == cheap
+    end
+
+    # The review before version 0.1.0: [\s\s...] with 125 letters was asked at
+    # the price of one, and took the engine 145 µs each time.
+    test "a letter such as \\w in a set is asked about once, and each one after the first costs" do
+      price = fn source, modifiers ->
+        {:set, _mask, {:ask, question, _caseless?, price}} =
+          Enum.find(Tuple.to_list(pattern(source, modifiers).code), &match?({:set, _, _}, &1))
+
+        {question, price}
+      end
+
+      assert price.("[\\s]", "u") == {"^[\\s]$", 32}
+      assert price.("[" <> String.duplicate("\\s", 125) <> "]", "u") == {"^[\\s]$", 32}
+      assert price.("[\\w\\s\\w\\d\\s]", "u") == {"^[\\w\\d\\s]$", 32 + 48}
+      assert price.("[^\\w\\W\\d\\D\\s\\S]", "u") == {"^[^\\w\\W\\d\\D\\s\\S]$", 32 + 120}
+
+      # What the set takes is what the engine says of the same set.
+      for source <- ["[\\w\\s\\w\\d\\s]", "[^\\W\\W\\d]", "[\\S\\S\\d\\d]"],
+          text <- ["é", "٣", " ", <<0x2028::utf8>>, "x"] do
+        ours = Pattern.run(pattern(source, "u"), text)
+        theirs = Regex.run(Regex.compile!(source, "u"), text, return: :index)
+        assert {source, text, ours != {:ok, nil}} == {source, text, theirs != nil}
+      end
+    end
+
+    # One piece of a search ends between two characters, so what one character
+    # costs is how late a run can be that is asked to pause. The copies of a set
+    # that a count makes each asked the engine: 29,295,609 steps and a second for
+    # one character.
+    test "the copies of one set ask the engine once for a character" do
+      set = "[" <> String.duplicate("¡-ῼ", 39) <> "]"
+      one = pattern(set, "iu")
+      many = pattern("(?:(?:" <> set <> "?){624}){4}", "iu")
+      assert tuple_size(many.code) > 4_990
+
+      once = one_character(one, "é")
+      assert once > 11_000
+      all = one_character(many, "é")
+      # The question once, and what finding its answer costs for every copy.
+      assert all > once
+      assert all < once + 2_496 * 30 + 20_000
+    end
+
+    # The work of the first character of a text: what a search starts with, and
+    # one call that goes on from there, which gets through one character.
+    defp one_character(pattern, text) do
+      {:more, state, start} = Pattern.first(pattern, text, nil, 1)
+      result = Pattern.first(pattern, text, state, 1)
+      start + elem(result, tuple_size(result) - 1)
+    end
+
+    test "sets that are written apart ask each for themselves" do
+      sets = Enum.map_join(0..9, fn n -> "[" <> <<0x100 + n::utf8>> <> "-ῼ]?" end)
+      compiled = pattern(sets, "iu")
+
+      {:set, _mask, {:ask, _question, true, price}} =
+        Enum.find(Tuple.to_list(compiled.code), &match?({:set, _, _}, &1))
+
+      assert one_character(compiled, "é") > 10 * price
+    end
+
+    test "the edge of a word asks the engine about a letter once for a place" do
+      one = pattern("\\b", "u")
+      many = pattern("(?:\\b|x){1000}y", "u")
+      text = "éé é"
+
+      assert {:match, _places, once} = Pattern.first(one, text, nil, 1_000_000)
+      assert {:nomatch, all} = Pattern.first(many, text, nil, 1_000_000)
+      # Under three questions for each of the four places, where there were
+      # two for every one of the 1,000 edges.
+      assert once >= 32
+      assert all < 5 * 3 * 32 + 5 * 3 * 4_100
+    end
+
+    test "one character costs under 200,000 steps, whatever the pattern" do
+      letters = fn count -> Enum.map_join(1..count, &<<0x100 + &1::utf8>>) end
+
+      worst = [
+        # The longest question, in the most copies.
+        {"(?:(?:[" <> letters.(110) <> "]?){624}){4}", "iu", "ı"},
+        # The most ranges to go through, in the most copies.
+        {"(?:(?:[" <> letters.(110) <> "]?){624}){4}", "u", "ı"},
+        # The most places to note.
+        {"(?:(?:()?){550}a?){3}", "u", "é"},
+        # The most edges of words.
+        {"(?:(?:(?:\\b|é)é?){200}){4}", "u", "é"},
+        # The most questions that are not the same.
+        {Enum.map_join(1..36, &("[\\w" <> <<0x100 + &1::utf8>> <> "]?")), "u", "é"}
+      ]
+
+      for {source, modifiers, text} <- worst do
+        compiled = pattern(source, modifiers)
+
+        assert tuple_size(compiled.code) > 50
+        work = one_character(compiled, text)
+        assert {source, work > 1_000 and work < 200_000} == {source, true}
+      end
     end
   end
 end

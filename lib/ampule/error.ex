@@ -19,7 +19,7 @@ defmodule Ampule.Error do
   | `:not_ordered` | used `<`, `<=`, `>` or `>=` on something other than two numbers or two texts, or had the library put such values in order, as with `Enum.sort/1` or `max/2` |
   | `:not_boolean` | gave `and`, `or` or `not` something other than `true` or `false` |
   | `:not_lists`, `:improper_list` | used `++` or `--` on two values that are not both lists, or gave a list a tail that is no list |
-  | `:not_a_map`, `:not_a_key` | changed a key of something that is no map, or used a key that cannot be one |
+  | `:not_a_map`, `:not_a_key` | changed a key of something that is no map, or used a key that cannot be one: a key is a number, an atom, or a text of 1,024 bytes at the most |
   | `:no_key`, `:no_field` | asked for a key that the map does not have, for a key of something that is no map, or for a field that a struct does not have or that its dialect keeps to itself |
   | `:invalid_struct` | built or changed a struct into one that the host says is not valid. The message has the reason that the host gives. |
   | `:cannot_build` | built or changed a struct that its dialect lets a script only read or hold |
@@ -34,7 +34,7 @@ defmodule Ampule.Error do
   | `:not_a_function`, `:wrong_arity` | called something that is not a function, or with the wrong number of arguments |
   | `:call_depth` | nested calls deeper than the limit `:call_depth` |
   | `:value_too_large`, `:list_too_large` | asked for a text over the limit `:value_bytes`, or for more elements than one operation makes or copies: with `++`, or in one call of a function of the library |
-  | `:too_much_work` | gave a function of the library more than it can work on in one call, which is what one step may cost |
+  | `:too_much_work` | gave a function of the library more than it can work on in one call, which is what one step may cost, or asked `length/1` or `list[key]` to walk a list that is longer than that |
   | `:comparison_too_large` | compared values of more parts than the limit `:compare_parts` in one comparison, or did more of such work than one step may: in the patterns and guards that one choice of a clause tried, or with the keys of one map that is written out |
   | `:result_too_large`, `:result_cannot_leave` | ended with a value of more parts than the limit `:value_parts`, or with a function in it |
   | `:bad_argument` | called a command or an effect with an argument that is not of the type of its parameter, or gave a function of the library, or a function or an operator of the language, such as `length` or `in`, a value it cannot work on |

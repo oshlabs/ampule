@@ -73,9 +73,10 @@ defmodule Ampule.Library.Float do
 
   def call(function, arguments, _limits), do: Library.refuse("Float", function, arguments)
 
-  # The bytes at the start of a text that can belong to a number.
+  # The bytes at the start of a text that can belong to a number, counted as
+  # far as it matters: one more than the longest number has.
   defp number_bytes(<<byte, rest::binary>>, count)
-       when byte in ?0..?9 or byte in [?., ?e, ?E, ?+, ?-],
+       when count <= @digits and (byte in ?0..?9 or byte in [?., ?e, ?E, ?+, ?-]),
        do: number_bytes(rest, count + 1)
 
   defp number_bytes(_rest, count), do: count
