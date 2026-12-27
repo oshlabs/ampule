@@ -11,6 +11,9 @@ defmodule Ampule.Test.Colliding do
   The tests use these to show that a script which makes such a map pays for
   what the map does (design 9.9).
 
+  A key can be a pair with such a text in it as well. Those are other texts:
+  `function_names/1` and `seconds/2` give them, for the maps of the compiler.
+
   The texts are made for the hash of OTP 29 on a machine of 64 bits. Whether
   they still hash the same in the VM that runs the tests is what `in_one_row?/1`
   says, without a look into the VM: a map hands out the keys of one row next to
@@ -41,6 +44,11 @@ defmodule Ampule.Test.Colliding do
 
   # What the hash mixes in first for a text, by which it knows the kind of a value.
   @kind 12
+
+  # What it mixes in first for a tuple, and before a part of a tuple that is
+  # not the first of its parts.
+  @tuple 6
+  @part 2
 
   # The numbers that undo the last mixing of the hash: the inverses of
   # 0xFF51AFD7ED558CCD and 0xC4CEB9FE1A85EC53.
@@ -107,6 +115,77 @@ defmodule Ampule.Test.Colliding do
   @spec names(pos_integer) :: [String.t(), ...]
   def names(count) when is_integer(count) and count in 1..8_000, do: Enum.take(@names, count)
 
+  @functions_file Path.join(__DIR__, "colliding_function_names.txt")
+  @external_resource @functions_file
+  @functions @functions_file |> File.read!() |> String.split("\n", trim: true)
+
+  @doc ~S"""
+  As many names of functions as asked for, 8,000 at the most, all different: a
+  small letter and 15 letters and digits each. A function is known by its name
+  and the number of its arguments, and for these names the pairs `{name, 0}`
+  all have one hash. The names by themselves do not.
+
+  They were found by a search like the one for `names/1`, and are in
+  `test/support/colliding_function_names.txt`.
+
+  ## Examples
+
+      iex> names = Ampule.Test.Colliding.function_names(100)
+      iex> {length(Enum.uniq(names)), Enum.all?(names, &(&1 =~ ~r/^[a-z][a-zA-Z0-9_]{15}$/))}
+      {100, true}
+      iex> Ampule.Test.Colliding.in_one_row?(for name <- names, do: {name, 0})
+      true
+      iex> Ampule.Test.Colliding.in_one_row?(names)
+      false
+
+  """
+  @spec function_names(pos_integer) :: [String.t(), ...]
+  def function_names(count) when is_integer(count) and count in 1..8_000,
+    do: Enum.take(@functions, count)
+
+  @doc ~S"""
+  As many texts of 16 bytes as asked for, all different, for which the pairs
+  `{first, text}` all have one hash. The first of the pair is a text of 1 to 8
+  bytes.
+
+  The hash of a pair mixes in the second of the pair before the first. So the
+  state that it must have before the first is found backwards from its end,
+  and the two words of the text take it there.
+
+  ## Examples
+
+      iex> texts = Ampule.Test.Colliding.seconds(100, "route")
+      iex> {length(Enum.uniq(texts)), byte_size(hd(texts))}
+      {100, 16}
+      iex> Ampule.Test.Colliding.in_one_row?(for text <- texts, do: {"route", text})
+      true
+      iex> Ampule.Test.Colliding.in_one_row?(texts)
+      false
+
+  """
+  @spec seconds(pos_integer, binary) :: [binary, ...]
+  def seconds(count, first)
+      when is_integer(count) and count > 0 and is_binary(first) and byte_size(first) in 1..8 do
+    # A tuple of two, the mark of its second part, and of the text that this
+    # part is its kind and its bits.
+    state = {0, 0} |> alpha(@tuple) |> beta(2) |> alpha(@part) |> alpha(@kind) |> beta(128)
+    # The hash counts those five, the two words of the text, and the kind and
+    # the bits of the first of the pair. It does not count the bytes of a text
+    # that fill no two words, which it mixes in without the rest of a step.
+    ticks = 9
+    bytes = mixed_alpha(:binary.decode_unsigned(first, :little))
+
+    for number <- 1..count do
+      {alpha, beta} = before_the_end(band(number * @spread, @mask), ticks)
+
+      {wanted_alpha, wanted_beta} =
+        {bxor(alpha, bytes), beta} |> before_beta(bit_size(first)) |> before_alpha(@kind)
+
+      {word_1, word_2} = last_words(state, wanted_alpha, wanted_beta)
+      <<word_1::little-64, word_2::little-64>>
+    end
+  end
+
   @doc ~S"""
   Whether a map keeps all of these keys in one row: it hands them out in their
   order, one after the other. More than 32 keys are needed for that, since a
@@ -132,16 +211,18 @@ defmodule Ampule.Test.Colliding do
   defp blocks(state, <<>>), do: state
 
   defp alpha({alpha, beta}, word) do
-    mixed = times(rotl(times(word, @c1), 31), @c2)
-    alpha = rotl(bxor(alpha, mixed), 27)
+    alpha = rotl(bxor(alpha, mixed_alpha(word)), 27)
     {band(times(band(alpha + beta, @mask), 5) + @after_alpha, @mask), beta}
   end
 
   defp beta({alpha, beta}, word) do
-    mixed = times(rotl(times(word, @c2), 33), @c1)
-    beta = rotl(bxor(beta, mixed), 31)
+    beta = rotl(bxor(beta, mixed_beta(word)), 31)
     {alpha, band(times(band(beta + alpha, @mask), 5) + @after_beta, @mask)}
   end
+
+  # A word as the hash mixes it into its first half, and into its second.
+  defp mixed_alpha(word), do: times(rotl(times(word, @c1), 31), @c2)
+  defp mixed_beta(word), do: times(rotl(times(word, @c2), 33), @c1)
 
   # ------------------------------------------------------------ the hash, backwards
 
@@ -157,6 +238,18 @@ defmodule Ampule.Test.Colliding do
     beta = band(summed_beta - summed_alpha, @mask)
     alpha = band(summed_alpha - beta, @mask)
     {bxor(alpha, ticks), bxor(beta, ticks)}
+  end
+
+  # The state that the hash had before it mixed a word into its first half, and
+  # into its second.
+  defp before_alpha({alpha, beta}, word) do
+    turned = band(times(alpha - @after_alpha, inverse(5)) - beta, @mask)
+    {bxor(rotr(turned, 27), mixed_alpha(word)), beta}
+  end
+
+  defp before_beta({alpha, beta}, word) do
+    turned = band(times(beta - @after_beta, inverse(5)) - alpha, @mask)
+    {alpha, bxor(rotr(turned, 31), mixed_beta(word))}
   end
 
   # The two words of a text that take the hash from a state to the wanted one.

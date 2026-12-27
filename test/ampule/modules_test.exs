@@ -341,6 +341,23 @@ defmodule Ampule.ModulesTest do
       assert message("Numbers.twice()") ==
                "Numbers.twice/0 is not defined or is private, did you mean Numbers.twice/1?"
     end
+
+    # The compiler keeps a name of more than 8 bytes by more than the name.
+    test "is suggested with a long name as well" do
+      assert message(~s|import Numbers\nwithout_contry("1")|) ==
+               "undefined function without_contry/1, did you mean without_country/1?"
+
+      assert message("import Numbers\nwithout_country()") ==
+               "undefined function without_country/0, did you mean without_country/1?"
+
+      assert message(~s|Numbers.without_contry("1")|) ==
+               "Numbers.without_contry/1 is not defined or is private, " <>
+                 "did you mean Numbers.without_country/1?"
+
+      assert message("Numbers.without_country()") ==
+               "Numbers.without_country/0 is not defined or is private, " <>
+                 "did you mean Numbers.without_country/1?"
+    end
   end
 
   describe "import" do

@@ -39,6 +39,17 @@ defmodule Ampule.CompileErrorsTest do
     {"self()", "undefined function self/0", nil, {1, 1}},
     {"div(1)", "undefined function div/1", "did you mean div/2?", {1, 1}},
     {"_ + 1", "_ stands for anything in a pattern, and has no value to read", nil, {1, 1}},
+    # a function with a name of more than 8 bytes, which the compiler keeps by
+    # more than its name
+    {"def double_the_number(x), do: x\ndouble_the_number", "undefined variable double_the_number",
+     "double_the_number/1 is a function, and is called as double_the_number(...)", {2, 1}},
+    {"def ring_the_bell(a, b), do: a + b\nring_the_bel(1, 2)",
+     "undefined function ring_the_bel/2", "did you mean ring_the_bell/2?", {2, 1}},
+    {"def ring_the_bell(a), do: a\ndef ring_the_bell(a, b, c), do: a + b + c\nring_the_bell(1, 2)",
+     "undefined function ring_the_bell/2", "did you mean ring_the_bell/1?", {3, 1}},
+    {"def ring_the_bell(x), do: x\ndef g(), do: 1\ndef ring_the_bell(y), do: y",
+     "the clauses of ring_the_bell/1 do not stand together",
+     "a function with several clauses is written as one def after the other", {3, 1}},
     # the variables of a function
     {"x = 1\ndef f(), do: x\nf()", "undefined variable x", nil, {2, 14}},
     {"def f(n), do: m\nf(1)", "undefined variable m", nil, {1, 15}},

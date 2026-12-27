@@ -1,6 +1,8 @@
 defmodule Ampule.CompileCostTest do
   use ExUnit.Case, async: true
 
+  import Bitwise, only: [bxor: 2]
+
   alias Ampule.Test.Blocks
   alias Ampule.Test.Colliding
 
@@ -14,10 +16,10 @@ defmodule Ampule.CompileCostTest do
 
   @dialect %Ampule.Dialect{features: Ampule.Dialect.features()}
 
-  defp fastest_ms(source, dialect \\ @dialect) do
+  defp fastest_ms(source, dialect \\ @dialect, opts \\ []) do
     1..3
     |> Enum.map(fn _ ->
-      {micros, result} = :timer.tc(fn -> Ampule.compile(source, dialect) end)
+      {micros, result} = :timer.tc(fn -> Ampule.compile(source, dialect, opts) end)
       {div(micros, 1_000), elem(result, 0)}
     end)
     |> Enum.min()
@@ -84,6 +86,64 @@ defmodule Ampule.CompileCostTest do
 
         "[#{Enum.join(some, ",")}, <<" <>
           Enum.map_join(some, ",", &"_::size(#{&1})") <> ">>] = [1]"
+      end)
+    end
+  end
+
+  # A function is known by its name and the number of its arguments, and names
+  # can be found for which those pairs all hash the same. With the pairs as the
+  # keys of the maps of the compiler, 9,709 such functions took 1.5 seconds to
+  # compile, and 0.1 seconds with other names.
+  describe "names of functions that hash the same compile as fast as others" do
+    defp same_pairs_and_others(count, shape) do
+      names = Colliding.function_names(count)
+      others = other_names(names)
+
+      assert Colliding.in_one_row?(for name <- names, do: {name, 0})
+      refute Colliding.in_one_row?(for name <- others, do: {name, 0})
+      assert length(Enum.uniq(others)) == count
+
+      assert {ms, :ok} = shape.(names)
+      assert {other_ms, :ok} = shape.(others)
+      assert ms <= 2 * other_ms + 50
+    end
+
+    defp defined(names), do: Enum.map_join(names, "\n", &"def #{&1},do: 1")
+
+    test "8,000 functions" do
+      same_pairs_and_others(8_000, fn names ->
+        assert byte_size(defined(names)) < 262_144
+        fastest_ms(defined(names))
+      end)
+    end
+
+    test "5,000 functions, and a call of each" do
+      same_pairs_and_others(5_000, fn names ->
+        source = defined(names) <> "\n" <> Enum.map_join(names, "\n", &"#{&1}()")
+
+        assert byte_size(source) < 262_144
+        fastest_ms(source)
+      end)
+    end
+
+    # The functions that & makes are in a map of their own. A host can let a
+    # script be longer than 262,144 bytes, and this one has 376,000: with the
+    # pairs as the keys of that map alone, it took 0.55 seconds to compile, and
+    # 0.14 seconds with other names.
+    test "8,000 functions, each of them taken with &" do
+      same_pairs_and_others(8_000, fn names ->
+        source = defined(names) <> "\n" <> Enum.map_join(names, "\n", &"&#{&1}/0")
+        fastest_ms(source, @dialect, limits: [source_bytes: 1_000_000])
+      end)
+    end
+
+    test "5,000 functions of a module, and a call of each from the script" do
+      same_pairs_and_others(5_000, fn names ->
+        module = "defmodule M do\n" <> defined(names) <> "\nend"
+        source = Enum.map_join(names, "\n", &"M.#{&1}()")
+
+        assert byte_size(module) + byte_size(source) < 262_144
+        fastest_ms(source, @dialect, loader: fn "M" -> {:ok, module} end)
       end)
     end
   end
@@ -201,6 +261,32 @@ defmodule Ampule.CompileCostTest do
     assert byte_size(source) < 262_144
     assert {ms, :ok} = fastest_ms(source, Blocks.dialect())
     assert ms < @limit_ms
+  end
+
+  # A script writes the key of a block, with any bytes in it, and a block is
+  # known by its name and its key. Keys can be made for which those pairs all
+  # hash the same. A host can let a script be longer than 262,144 bytes, and
+  # 8,000 blocks with such keys are 660,000: with the pairs as the keys of a
+  # map they took a second to compile, and 0.1 seconds with other keys.
+  test "8,000 blocks with keys that hash the same compile as fast as others" do
+    keys = Colliding.seconds(8_000, "route")
+    others = for <<start::binary-size(15), last>> <- keys, do: <<start::binary, bxor(last, 1)>>
+
+    assert Colliding.in_one_row?(for key <- keys, do: {"route", key})
+    refute Colliding.in_one_row?(for key <- others, do: {"route", key})
+
+    written = fn keys ->
+      Enum.map_join(keys, "\n", fn key ->
+        "route \"" <>
+          for(<<byte <- key>>, into: "", do: "\\x" <> Base.encode16(<<byte>>)) <> "\" do\n 1\nend"
+      end)
+    end
+
+    limits = [source_bytes: 1_000_000]
+
+    assert {ms, :ok} = fastest_ms(written.(keys), Blocks.dialect(), limits: limits)
+    assert {other_ms, :ok} = fastest_ms(written.(others), Blocks.dialect(), limits: limits)
+    assert ms <= 3 * other_ms + 50
   end
 
   test "a segment of <<>> with 30,000 words after ::" do

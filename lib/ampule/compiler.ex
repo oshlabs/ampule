@@ -711,7 +711,7 @@ defmodule Ampule.Compiler do
       first = st.function_count
       modules = %{st.modules | unit: number, name: name}
       st = Enum.reduce(groups, %{st | table: %{}, modules: modules}, &declare/2)
-      public = for {key, :def, _at, _clauses} <- groups, into: %{}, do: {key, st.table[key]}
+      public = Map.take(st.table, for({key, :def, _at, _clauses} <- groups, do: entry(key)))
 
       unit = %{
         name: name,
@@ -816,9 +816,10 @@ defmodule Ampule.Compiler do
   # module defines with def can be called from outside of it.
   defp module_call(module, name, args, at, tail?, st) do
     arity = length(args)
+    key = entry({name, arity})
 
     case st.modules.tables do
-      %{^module => %{{^name, ^arity} => index}} ->
+      %{^module => %{^key => index}} ->
         {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
         {{:call, index, ids, tail? and not root?(st)}, st}
 
@@ -826,7 +827,7 @@ defmodule Ampule.Compiler do
         fail(
           at,
           "#{module}.#{cut(name)}/#{arity} is not defined or is private",
-          module_hint(module, name, arity, Map.keys(public))
+          module_hint(module, name, arity, listed(public))
         )
     end
   end
@@ -904,7 +905,12 @@ defmodule Ampule.Compiler do
     label = block_label(name, key)
     body = do_block(blocks, at, "a #{name} block")
 
-    if is_map_key(st.starts.keys, {name, key}),
+    # A script writes the keys of its blocks, and can write them so that a map
+    # cannot tell them apart by their hash. So the map has a block by the
+    # SHA-256 of its name and key, which no script chooses.
+    known = :crypto.hash(:sha256, :erlang.term_to_binary({name, key}))
+
+    if is_map_key(st.starts.keys, known),
       do: fail(at, "the block #{label} is written twice")
 
     {index, st} = root(st, label, [], body)
@@ -915,7 +921,7 @@ defmodule Ampule.Compiler do
       | starts: %{
           starts
           | blocks: [{name, key, index} | starts.blocks],
-            keys: Map.put(starts.keys, {name, key}, true)
+            keys: Map.put(starts.keys, known, true)
         }
     }
   end
@@ -1301,7 +1307,7 @@ defmodule Ampule.Compiler do
 
   # Compiles a function of the script, with all of its clauses.
   defp definition({{name, arity} = key, _kind, _at, clauses}, st) do
-    function(st, Map.fetch!(st.table, key), function_label(name, arity, st), fn st ->
+    function(st, Map.fetch!(st.table, entry(key)), function_label(name, arity, st), fn st ->
       {clauses, st} = Enum.map_reduce(clauses, st, &definition_clause/2)
       {{arity, clauses}, st}
     end)
@@ -1318,6 +1324,7 @@ defmodule Ampule.Compiler do
       Enum.reduce(definitions, {[], %{}}, fn definition, {groups, seen} ->
         {:def, at, kind, name, parameters, _guard, _body} = definition
         key = {name, length(parameters)}
+        entry = entry(key)
 
         case groups do
           [{^key, ^kind, first, clauses} | rest] ->
@@ -1326,7 +1333,7 @@ defmodule Ampule.Compiler do
           [{^key, _other, _first, _clauses} | _rest] ->
             fail(at, "#{cut(name)}/#{length(parameters)} is defined with def and with defp")
 
-          _other when is_map_key(seen, key) ->
+          _other when is_map_key(seen, entry) ->
             fail(
               at,
               "the clauses of #{cut(name)}/#{length(parameters)} do not stand together",
@@ -1334,7 +1341,7 @@ defmodule Ampule.Compiler do
             )
 
           _other ->
-            {[{key, kind, at, [definition]} | groups], Map.put(seen, key, true)}
+            {[{key, kind, at, [definition]} | groups], Map.put(seen, entry, true)}
         end
       end)
 
@@ -1373,11 +1380,19 @@ defmodule Ampule.Compiler do
       true ->
         %{
           st
-          | table: Map.put(st.table, key, st.function_count),
+          | table: Map.put(st.table, entry(key), st.function_count),
             function_count: st.function_count + 1
         }
     end
   end
+
+  # What the maps of functions have a function by. A script chooses the names
+  # of its functions, and can choose them so that a map cannot tell the keys
+  # {name, 0} apart by their hash: it keeps such keys in one row, and goes
+  # through the row for each of them. So a key has the name as `key/1` makes
+  # it as well, which is the SHA-256 of a long name, and its hash is not for
+  # the script to choose.
+  defp entry({name, arity}), do: {name, arity, key(name)}
 
   # Compiles one function with slots of its own: the main flow, or a def. What
   # compiles its clauses gives the number of its parameters and the clauses.
@@ -2234,7 +2249,9 @@ defmodule Ampule.Compiler do
   # module which it imports defines with def. It has to be one of them, and
   # one only.
   defp function!({name, arity} = key, at, st) do
-    case {Map.get(st.table, key), imported_from(key, st)} do
+    entry = entry(key)
+
+    case {Map.get(st.table, entry), imported_from(entry, st)} do
       {nil, []} ->
         fail(at, "undefined function #{cut(name)}/#{arity}", call_hint(name, arity, st))
 
@@ -2262,7 +2279,9 @@ defmodule Ampule.Compiler do
 
   # The function value for &name/2. The first one of a name makes the function,
   # and every later one is a value of that function.
-  defp captured({_name, arity} = key, label, at, st, body) do
+  defp captured({_name, arity} = named, label, at, st, body) do
+    key = entry(named)
+
     case st.captures do
       %{^key => index} ->
         emit({:fn, index, arity, []}, at, st)
@@ -2550,8 +2569,8 @@ defmodule Ampule.Compiler do
 
   defp call_hint(name, arity, st) do
     known =
-      Map.keys(st.table) ++
-        for(module <- st.modules.imports, key <- Map.keys(st.modules.tables[module]), do: key) ++
+      listed(st.table) ++
+        for(module <- st.modules.imports, key <- listed(st.modules.tables[module]), do: key) ++
         Map.keys(@operator_calls) ++
         Library.functions(@kernel) ++
         Enum.sort(Map.keys(st.commands)) ++ Enum.sort(Map.keys(st.effects))
@@ -2574,6 +2593,11 @@ defmodule Ampule.Compiler do
         nil
     end
   end
+
+  # The functions of a table, each as its name and the number of its
+  # arguments, in a fixed order.
+  defp listed(table),
+    do: Enum.sort(for({name, arity, _key} <- Map.keys(table), do: {name, arity}))
 
   # The number of arguments that this name can be called with and that is
   # closest to the number of the call.
@@ -2685,9 +2709,9 @@ defmodule Ampule.Compiler do
 
   # For a name that is read as a variable and is not one.
   defp variable_hint(name, st) do
-    named = fn table -> Enum.find(Enum.sort(Map.keys(table)), &(elem(&1, 0) == name)) end
+    named = fn known -> Enum.find(known, &(elem(&1, 0) == name)) end
 
-    case {named.(st.table), named.(st.commands)} do
+    case {named.(listed(st.table)), named.(Enum.sort(Map.keys(st.commands)))} do
       {{_name, arity}, _command} -> callable_hint(name, arity, "function")
       {nil, {_name, arity}} -> callable_hint(name, arity, "command")
       {nil, nil} when is_map_key(st.dialect.context, name) -> "the context has @#{cut(name)}"
