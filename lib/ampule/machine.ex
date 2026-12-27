@@ -1580,6 +1580,10 @@ defmodule Ampule.Machine do
 
   defp in_range?(_value, _first, _last, _step), do: false
 
+  # With nothing left to take away from, the rest of the other list is not gone
+  # through: nothing would be compared there, so nothing would be paid for it,
+  # and the work would be as long as that list.
+  defp without([], _other, left, m), do: {:ok, [], compare_parts(m) - left}
   defp without(list, [], left, m), do: {:ok, list, compare_parts(m) - left}
 
   defp without(list, [element | rest], left, m) do

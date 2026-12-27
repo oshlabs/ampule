@@ -222,6 +222,31 @@ defmodule Ampule.OperatorsTest do
       assert error!(reversed, limits: [run_steps: 10_000_000, compare_parts: 100_000]).reason ==
                :comparison_too_large
     end
+
+    # The attack of 27 December 2026 found that the list on the right was gone
+    # through to its end when nothing was left on the left. Nothing is compared
+    # there, so it cost no step: a million steps took 15 seconds, and an hour
+    # with a longer list. This measures work and not time: see
+    # Ampule.Test.Script.work/1.
+    test "does not go through the list on the right when nothing is left on the left" do
+      spin = fn minus ->
+        compile!(
+          @build <>
+            "def spin(_l, 0), do: 0\n" <>
+            "def spin(l, n), do: spin(l, n - 1 + length(#{minus}))\n" <>
+            "spin(build(20_000, []), 200)"
+        )
+      end
+
+      {plain, {:done, 0, plain_run}} = work(fn -> Ampule.run(spin.("[] -- []")) end)
+
+      for minus <- ["[] -- l", "[20_000] -- [20_000 | l]", "([] -- l) -- l"] do
+        {work, {:done, 0, run}} = work(fn -> Ampule.run(spin.(minus)) end)
+        # 200 walks through 20,000 elements are some 8 million reductions.
+        assert work < plain + 500_000, "#{minus} took #{work} reductions, and [] -- [] #{plain}"
+        assert run.steps < plain_run.steps + 1_000
+      end
+    end
   end
 
   describe "value[key]" do
