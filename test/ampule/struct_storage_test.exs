@@ -82,6 +82,48 @@ defmodule Ampule.StructStorageTest do
 
   defp put(fields, field, value), do: List.keystore(fields, field, 0, {field, value})
 
+  # Loads a snapshot in a process of its own. Gives what came of it, and how
+  # often that process asked the VM for the atom of a name.
+  defp asked(snapshot, program, name) do
+    test = self()
+
+    loader =
+      spawn_link(fn ->
+        receive do
+          :load -> send(test, {:loaded, Ampule.load(snapshot, program)})
+        end
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    :erlang.trace_pattern({:erlang, :binary_to_existing_atom, 2}, true, [])
+    :erlang.trace(loader, true, [:call])
+    send(loader, :load)
+    assert_receive {:loaded, result}, 5_000
+
+    # The messages of the trace are all there when this one is.
+    delivered = :erlang.trace_delivered(loader)
+    assert_receive {:trace_delivered, ^loader, ^delivered}, 5_000
+    :erlang.trace_pattern({:erlang, :binary_to_existing_atom, 2}, false, [])
+    send(loader, :stop)
+
+    {result, lookups(loader, name, 0)}
+  end
+
+  defp lookups(loader, name, count) do
+    receive do
+      {:trace, ^loader, :call, {:erlang, :binary_to_existing_atom, [^name, _encoding]}} ->
+        lookups(loader, name, count + 1)
+
+      {:trace, ^loader, :call, _other} ->
+        lookups(loader, name, count)
+    after
+      0 -> count
+    end
+  end
+
   describe "the state of a run" do
     test "holds structs, and they come back as they were" do
       {program, run, snapshot} = waiting()
@@ -241,10 +283,102 @@ defmodule Ampule.StructStorageTest do
     test "with a field that nothing in the host knows is refused, and no atom is made" do
       field = "a_field_that_no_code_has_#{System.unique_integer([:positive])}"
 
-      assert with_uri(&{"SIP.URI", put(&1, field, 1)}) ==
+      refusal =
+        {:error,
+         {:invalid_struct,
+          "SIP.URI: it was stored with the field :#{field}, which the struct does not have now"}}
+
+      assert with_uri(&{"SIP.URI", put(&1, field, 1)}) == refusal
+
+      # The function that brings a URI up to date is not asked about it.
+      assert with_uri(&{"SIP.URI", &1 |> put(field, 1) |> put("host", "raises")}) == refusal
+
+      # Beside a field that the function knows, the one that nothing knows is named.
+      later = "zz_" <> field
+
+      older = fn fields ->
+        fields |> List.keydelete("params", 0) |> put("transport", {:a, "tcp"}) |> put(later, 1)
+      end
+
+      assert with_uri(&{"SIP.URI", older.(&1)}) ==
                {:error,
                 {:invalid_struct,
-                 "SIP.URI: it was stored with the field :#{field}, which the host does not know"}}
+                 "SIP.URI: it was stored with the field :#{later}, which the struct does not have now"}}
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(field) end
+    end
+
+    # Whoever can change a snapshot could otherwise ask which atoms the VM has,
+    # one name at a time, and so which modules the host has loaded.
+    test "with a field that it does not have now is refused in the same words, whether the VM has an atom of that name or not" do
+      {program, _run, snapshot} = waiting()
+      unknown = "a_field_that_no_code_has_#{System.unique_integer([:positive])}"
+
+      load = fn change ->
+        changed =
+          rewritten(snapshot, fn
+            "PBX.Note", fields -> {"PBX.Note", change.(fields)}
+            name, fields -> {name, fields}
+          end)
+
+        Ampule.load(changed, program)
+      end
+
+      for {name, shown} <- [
+            {"port", ":port"},
+            {"Elixir.Enum", ~S|:"Elixir.Enum"|},
+            {unknown, ":" <> unknown}
+          ] do
+        refusal =
+          {:error,
+           {:invalid_struct,
+            "PBX.Note: it was stored with the field #{shown}, which the struct does not have now"}}
+
+        assert load.(&put(&1, name, 1)) == refusal
+
+        # Of two such fields, the one that comes first by its name is named.
+        assert load.(&(&1 |> put("undefined", 1) |> put(name, 1))) == refusal
+
+        # What else is wrong with the struct is found as it is for any field.
+        assert load.(&[{name, 1}, {name, 2} | &1]) ==
+                 {:error, {:damaged, "a struct has a field twice"}}
+
+        assert load.(&[{name, 1} | put(&1, "text", {:f, 0, 0, []})]) ==
+                 {:error, {:damaged, "a struct holds a function value"}}
+
+        assert load.(fn _fields -> [{name, 1}] end) ==
+                 {:error, {:invalid_struct, "PBX.Note: missing :text, :tags"}}
+      end
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(unknown) end
+    end
+
+    # A look for an atom that is not there takes longer than one that finds it,
+    # and a snapshot can name a field as often as the limit of parts allows.
+    test "with a field that it does not have now does not ask the VM for an atom, unless a function of the host brings the struct up to date" do
+      {program, _run, snapshot} = waiting()
+      field = "a_field_that_no_code_has_#{System.unique_integer([:positive])}"
+
+      with_field = fn struct, times ->
+        rewritten(snapshot, fn
+          ^struct, fields -> {struct, List.duplicate({field, 1}, times) ++ fields}
+          name, fields -> {name, fields}
+        end)
+      end
+
+      # A note has no such function. It is refused, and the VM is not asked.
+      assert {{:error, {:invalid_struct, "PBX.Note: it was stored with the field " <> _rest}}, 0} =
+               asked(with_field.("PBX.Note", 1), program, field)
+
+      assert {{:error, {:damaged, "a struct has a field twice"}}, 0} =
+               asked(with_field.("PBX.Note", 500), program, field)
+
+      # A URI has one. The VM is asked once, and not for a field that is there twice.
+      assert {{:error, {:invalid_struct, "SIP.URI: it was stored with the field " <> _rest}}, 1} =
+               asked(with_field.("SIP.URI", 1), program, field)
+
+      assert {{:error, {:damaged, "a struct has a field twice"}}, 0} =
+               asked(with_field.("SIP.URI", 500), program, field)
 
       assert_raise ArgumentError, fn -> String.to_existing_atom(field) end
     end

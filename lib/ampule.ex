@@ -1493,7 +1493,10 @@ defmodule Ampule do
   script like any value that the host hands over. Without such a function, and for a
   struct that the host does not take, `load/3` gives `{:error, {:invalid_struct, why}}`.
   The name of a field that was stored becomes an atom only when the VM has that atom
-  already, so a snapshot cannot make atoms with the names of fields.
+  already, so a snapshot cannot make atoms with the names of fields. A struct with a
+  stored field of another name is not handed to that function. It is refused in the
+  words for any field that the struct does not have now, which do not say whether the
+  VM has an atom of that name.
 
   Raises `ArgumentError` for a mistake of the host, such as a function that returns
   something other than a program or `nil`.

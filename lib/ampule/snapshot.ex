@@ -1113,7 +1113,7 @@ defmodule Ampule.Snapshot do
     known = Map.new(entry.keys, &{Atom.to_string(&1), &1})
 
     # What a struct holds goes to code of the host, so it holds no function.
-    {pairs, after_it} = get_fields(entries, left - 3, %{d | plain: true}, {name, known}, [])
+    {pairs, after_it} = get_fields(entries, left - 3, %{d | plain: true}, known, [])
     fields = :maps.from_list(pairs)
     if map_size(fields) != length(pairs), do: damaged("a struct has a field twice")
 
@@ -1133,34 +1133,29 @@ defmodule Ampule.Snapshot do
   end
 
   # The fields of a struct, by their names. Each is a part, as a key of a map is.
-  defp get_fields([], left, _d, _struct, pairs), do: {pairs, left}
+  defp get_fields([], left, _d, _known, pairs), do: {pairs, left}
 
-  defp get_fields([field, value | rest], left, d, {name, known} = struct, pairs) do
+  defp get_fields([field, value | rest], left, d, known, pairs) do
     key =
       case known do
         %{^field => key} -> key
-        _other -> old_field(field, name)
+        _other -> old_field(field)
       end
 
     {value, left} = get(value, left - 1, d)
-    get_fields(rest, left, d, struct, [{key, value} | pairs])
+    get_fields(rest, left, d, known, [{key, value} | pairs])
   end
 
-  defp get_fields(_other, _left, _d, _struct, _pairs),
+  defp get_fields(_other, _left, _d, _known, _pairs),
     do: damaged("a struct has a field without a value")
 
-  # A field that the struct had when it was stored and has no longer. The
-  # function of the host that brings the struct up to date names the field, so
-  # its atom is there. An atom is never made here.
-  defp old_field(field, name) do
-    if not (Symbol.name?(field) and byte_size(field) <= 255 and field != "__struct__"),
-      do: damaged("a field of a struct has no name")
-
-    String.to_existing_atom(field)
-  rescue
-    ArgumentError ->
-      shown = Ampule.Render.text(%Symbol{name: field}, 60)
-      invalid(name, "it was stored with the field #{shown}, which the host does not know")
+  # A field that the struct had when it was stored and has no longer. Its name
+  # stays a text while the struct is read, and the struct is read on like any
+  # other. Whether the VM has an atom of that name is not asked here.
+  defp old_field(field) do
+    if Symbol.name?(field) and byte_size(field) <= 255 and field != "__struct__",
+      do: field,
+      else: damaged("a field of a struct has no name")
   end
 
   # A struct that has the fields of today is checked by the host's own rule.
@@ -1180,7 +1175,7 @@ defmodule Ampule.Snapshot do
   # A struct that was stored with other fields. What the upgrade of the host
   # makes of it is a value of the host, and passes the door.
   defp upgraded(%{name: name, module: module} = entry, fields, left, d) do
-    case Exposed.upgrade(entry, fields) do
+    case Exposed.upgrade(entry, by_atoms(entry, fields)) do
       :none ->
         invalid(name, changed(fields, entry.keys))
 
@@ -1205,21 +1200,53 @@ defmodule Ampule.Snapshot do
     end
   end
 
+  # The fields as the function of the host takes them, by their atoms. That
+  # function names the fields that it brings up to date, so their atoms are
+  # there, and an atom is never made here. A field whose name is no atom of
+  # the VM is one that no code of the host names: its struct is not handed to
+  # the function, and is refused like any struct with a field that it does not
+  # have now, for the first such field by its name.
+  #
+  # Without such a function the struct is refused in any case, and the VM is
+  # not asked. So neither the words of that refusal nor the time that it takes
+  # say which atoms the VM has.
+  defp by_atoms(%{upgrade: nil}, fields), do: fields
+
+  defp by_atoms(%{name: name}, fields) do
+    pairs = for {field, value} <- fields, do: {atom_of(field), value}
+
+    case for {field, _value} <- pairs, is_binary(field), do: field do
+      [] -> Map.new(pairs)
+      unnamed -> invalid(name, stored_with(unnamed))
+    end
+  end
+
+  # The atom of the name of a field, when the VM has that atom.
+  defp atom_of(field) when is_atom(field), do: field
+
+  defp atom_of(field) do
+    String.to_existing_atom(field)
+  rescue
+    ArgumentError -> field
+  end
+
   # How the fields of a stored struct differ from those the struct has now.
   defp changed(fields, keys) do
     missing = for key <- keys, not is_map_key(fields, key), do: inspect(key)
 
     case missing do
-      [] ->
-        stored = fields |> Map.keys() |> Enum.reject(&(&1 in keys)) |> Enum.sort() |> hd()
-        "it was stored with the field #{inspect(stored)}, which the struct does not have now"
-
-      [one] ->
-        "missing #{one}"
-
-      several ->
-        "missing " <> Enum.join(several, ", ")
+      [] -> fields |> Map.keys() |> Enum.filter(&is_binary/1) |> stored_with()
+      [one] -> "missing #{one}"
+      several -> "missing " <> Enum.join(several, ", ")
     end
+  end
+
+  # Names the first, by its name, of the fields that a struct was stored with
+  # and does not have now, as a script writes an atom. The words and the order
+  # are the same for a name that is an atom of the VM and for one that is not.
+  defp stored_with(fields) do
+    shown = Ampule.Render.text(%Symbol{name: Enum.min(fields)}, 60)
+    "it was stored with the field #{shown}, which the struct does not have now"
   end
 
   defp get_pairs([], left, _d, pairs), do: {pairs, left}
