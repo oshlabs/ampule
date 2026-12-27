@@ -971,19 +971,20 @@ defmodule Ampule.Machine do
   defp take(:integer, nil, endian, signed?, bits, m),
     do: take(:integer, 8, endian, signed?, bits, m)
 
-  # The VM reads no whole number of 4,194,304 bits or more out of a text. A
-  # number of that size is over every limit that a host can set.
+  # A segment of 4,194,304 bits or more is refused without being read. A number
+  # that fills it is over every limit that a host can set.
   defp take(:integer, size, _endian, _signed?, bits, _m)
        when size >= 4_194_304 and size <= bit_size(bits),
        do: {:error, :number_too_large, []}
 
+  # A number that the VM does not read is over the limit as well.
   defp take(:integer, size, endian, signed?, bits, m) when size <= bit_size(bits) do
-    {value, rest} = whole_number(size, endian, signed?, bits)
     limit = integer_limit(m)
 
-    if value < limit and value > -limit,
-      do: {:ok, value, rest},
-      else: {:error, :number_too_large, []}
+    case whole_number(size, endian, signed?, bits) do
+      {value, rest} when value < limit and value > -limit -> {:ok, value, rest}
+      _over -> {:error, :number_too_large, []}
+    end
   end
 
   defp take(:binary, nil, _endian, _signed?, bits, _m) when is_binary(bits), do: {:ok, bits, <<>>}
@@ -999,24 +1000,36 @@ defmodule Ampule.Machine do
 
   defp take(_type, _size, _endian, _signed?, _bits, _m), do: :nomatch
 
+  # The whole number at the front of the bits, and what comes after it. The VM
+  # has no whole number of more than 65,535 words of 64 bits, which is
+  # 4,194,240 bits. It reads every segment up to that size. Of a larger one it
+  # reads a number that fits, and for any other its match fails: that is :over.
   defp whole_number(size, :big, false, bits) do
-    <<value::integer-size(^size)-big-unsigned, rest::bitstring>> = bits
-    {value, rest}
+    case bits do
+      <<value::integer-size(^size)-big-unsigned, rest::bitstring>> -> {value, rest}
+      _unread -> :over
+    end
   end
 
   defp whole_number(size, :big, true, bits) do
-    <<value::integer-size(^size)-big-signed, rest::bitstring>> = bits
-    {value, rest}
+    case bits do
+      <<value::integer-size(^size)-big-signed, rest::bitstring>> -> {value, rest}
+      _unread -> :over
+    end
   end
 
   defp whole_number(size, :little, false, bits) do
-    <<value::integer-size(^size)-little-unsigned, rest::bitstring>> = bits
-    {value, rest}
+    case bits do
+      <<value::integer-size(^size)-little-unsigned, rest::bitstring>> -> {value, rest}
+      _unread -> :over
+    end
   end
 
   defp whole_number(size, :little, true, bits) do
-    <<value::integer-size(^size)-little-signed, rest::bitstring>> = bits
-    {value, rest}
+    case bits do
+      <<value::integer-size(^size)-little-signed, rest::bitstring>> -> {value, rest}
+      _unread -> :over
+    end
   end
 
   # The parameters of a function against its arguments.

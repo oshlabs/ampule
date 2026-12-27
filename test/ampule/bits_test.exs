@@ -22,6 +22,15 @@ defmodule Ampule.BitsTest do
     run.steps - parts
   end
 
+  # What a script ends with, and the steps of its run: its result, or the
+  # reason of its error.
+  defp outcome(source) do
+    case source |> compile!(dialect: @bits) |> Ampule.run() do
+      {:done, value, run} -> {value, run.steps}
+      {:error, error, run} -> {error.reason, run.steps}
+    end
+  end
+
   describe "the feature" do
     test "is off unless a dialect switches it on" do
       assert :bits not in %Dialect{}.features
@@ -342,6 +351,74 @@ defmodule Ampule.BitsTest do
 
       assert bits_error!("x = <<255, 0::size(1992)>>\n<<a::2000>> = x").reason ==
                :number_too_large
+    end
+
+    # The VM has no whole number of more than 65,535 words of 64 bits, which is
+    # 4,194,240 bits. It reads every segment up to that size. Of a larger one it
+    # reads a number that fits, and no other.
+    test "holds a number that the VM does not read to that limit as well" do
+      sizes = [4_194_240, 4_194_241, 4_194_303]
+      over = :number_too_large
+      zeros = "<<0::size(4194304)>>"
+      ones = "String.duplicate(<<255>>, 524288)"
+      letters = ~S|String.duplicate("a", 524288)|
+      first_bit = "<<1::size(1), 0::size(4194303)>>"
+      late_bit = "<<0::size(4194240), 1::size(1), 0::size(63)>>"
+
+      for {text, type, expected} <- [
+            {zeros, "big-unsigned", [0, 0, 0]},
+            {zeros, "little-signed", [0, 0, 0]},
+            {ones, "big-unsigned", [over, over, over]},
+            {ones, "little-unsigned", [over, over, over]},
+            {ones, "big-signed", [-1, -1, -1]},
+            {ones, "little-signed", [-1, -1, -1]},
+            {letters, "big-unsigned", [over, over, over]},
+            {letters, "little-unsigned", [over, over, over]},
+            {letters, "big-signed", [over, over, over]},
+            {letters, "little-signed", [over, over, over]},
+            {first_bit, "big-unsigned", [over, over, over]},
+            {first_bit, "big-signed", [over, over, over]},
+            {first_bit, "little-unsigned", [128, 128, 128]},
+            {first_bit, "little-signed", [128, 128, 128]},
+            {late_bit, "big-unsigned", [0, 1, 4_611_686_018_427_387_904]},
+            {late_bit, "big-signed", [0, 1, 4_611_686_018_427_387_904]},
+            {late_bit, "little-unsigned", [0, over, over]},
+            {late_bit, "little-signed", [0, over, over]}
+          ] do
+        outcomes =
+          for size <- sizes do
+            outcome(
+              "t = #{text}\n<<a::#{type}-size(#{size}), _::size(#{4_194_304 - size})>> = t\na"
+            )
+          end
+
+        assert Enum.map(outcomes, &elem(&1, 0)) == expected, "#{text} as #{type}"
+
+        # The error comes with the steps that the run used, which are the same
+        # for a number that the VM read and for one that it did not.
+        errors = for {^over, steps} <- outcomes, uniq: true, do: steps
+        assert errors == Enum.take(errors, 1)
+        assert Enum.all?(errors, &(&1 < 100_000))
+      end
+    end
+
+    test "gives that error wherever the pattern stands" do
+      text = ~S|String.duplicate("a", 524288)|
+
+      for source <- [
+            "<<a::size(4194303), _::size(1), _::binary>> = #{text}\na",
+            "def f(<<a::size(4194303), _::size(1), _::binary>>), do: a\n" <>
+              "def f(_), do: :other\nf(#{text})",
+            "case #{text} do\n  <<a::size(4194303), _::size(1)>> -> a\n  _ -> :other\nend",
+            "f = fn\n  <<a::size(4194303), _::size(1)>> -> a\n  _ -> :other\nend\nf.(#{text})",
+            "with <<a::size(4194303), _::size(1)>> <- #{text}, do: a",
+            "n = 4194303\n<<a::size(^n), _::size(1), _::binary>> = #{text}\na",
+            "<<n::size(24), a::size(n), _::size(1), _::binary>> = " <>
+              "<<4194303::size(24), #{text}::binary>>\na"
+          ] do
+        assert {:number_too_large, steps} = outcome(source), source
+        assert steps < 100_000
+      end
     end
   end
 
