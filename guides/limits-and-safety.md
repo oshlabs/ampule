@@ -4,7 +4,9 @@ Ampule exists to run scripts of people whom your application does not trust. Thi
 it promises about such a script, what the promise rests on, and what stays your part.
 
 Ampule is at version 0.1.0. Nine agents have reviewed it against its threat model, and nobody
-outside of its project has reviewed it yet. Treat the promises below as what the design and its
+outside of its project has reviewed it yet. An attack on that version then found a script that
+ends the VM of a host, and others that take more time and memory than their limits allow. They
+are mended in the code after version 0.1.0, which has them. Treat the promises below as what the design and its
 tests aim at, and put scripts of hostile strangers on a node of their own until that review has
 happened.
 
@@ -258,7 +260,8 @@ counted, and can make a run that ends with the error `:internal`. Keep them wher
 cannot write, or sign them with `Ampule.dump(run, sign: key)` and load them with
 `Ampule.load(snapshot, program, verify: key)`. The signature is looked at only when `verify:` is
 given. A snapshot whose signature was not checked gets the limits on sizes of the dialect, or
-those of `limits:`, and not the ones that it names itself.
+those of `limits:`, and not the ones that it names itself, and it owes no more steps than one
+step can cost.
 
 A stored program cannot be signed. It is held to the dialect like a text, and the code that it
 brings for the library must be what this version of Ampule compiles: after an upgrade of
@@ -317,6 +320,14 @@ which run with every build.
   that its dialect does not have. What was mended has a test, and what was left is in the
   threat model. The reviewers were agents of the same kind as the one that wrote most of the
   code, so this is not the review from outside.
+
+  After version 0.1.0 one more agent attacked the code, with the question whether scripts alone
+  can end the VM. They could. A program with one regular expression in thousands of places was
+  small in memory and gigabytes large the moment it was copied to another process, and a runner
+  made such a copy when it started. A second script ran for an hour on a million steps, because
+  one operation cost none. A third kind was found while those were mended: operations that
+  follow each other when calls return, with no look at the steps between them. All of them are
+  mended and have tests, and version 0.1.0 has them.
 
   More of that kind may still be there. A runner ends a worker that takes more memory than it
   may have, or that does not report within two seconds, whatever the reason. What a runner

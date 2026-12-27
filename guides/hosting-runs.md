@@ -471,6 +471,9 @@ otherwise, and has to report to its runner within two seconds, the option `:watc
 is counted by its steps and reports in time whatever it does. What these two catch is the code
 around a script: a command of the dialect that takes more memory than it should, or one that does
 not return. The run then ends with an error, and nothing else in the application is touched.
+One more run ends with `:out_of_memory`, as soon as its runner has started: that of a program
+which is larger than its worker may be, where the storage that the runners share has no room
+for it.
 
 ```elixir
 defmodule MyPrint.Stuck do
