@@ -22,6 +22,19 @@ defmodule Ampule.Limits do
   tuple or a map and those of what is in it, and one for a text and for every 8 bytes
   of it.
 
+  Work on a whole number of more than 1,024 bits costs steps by its size, so a
+  dialect that raises `:integer_bits` has numbers that cost what they take. `+`,
+  `-`, the other sign and `abs` cost a step more for every 128 bytes of the longer
+  number. `*` costs that, and a step for every 8,192 in the product of the bytes of
+  the two numbers. `div` and `rem` cost a step for every 128 bytes of the first
+  number. Unless the second number fits in 8 bytes, they cost a step besides for
+  every 4,096 in the product of the bytes of the first number and the bytes of the
+  quotient, which are one more than the first number has more than the second.
+  `in` with a range divides by its step, and `#{}` writes the digits of a number at
+  the cost of `Integer.to_string/1`. A function of the library that is given such a
+  number costs more as well, as `Ampule.Library` says. A number of 1,024 bits or
+  fewer costs none of this, whatever the limit is.
+
   A run that reaches `:run_steps` still has its whole state: `Ampule.grant/2` raises
   the limit for that run, and `Ampule.continue/2` lets it go on. The other limits of
   running are caps. A script that reaches one has asked for something that cannot be

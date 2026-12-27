@@ -2,7 +2,7 @@ defmodule Ampule.WalkTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  import Ampule.Walk, only: [is_key: 1, is_plain_map: 1]
+  import Ampule.Walk, only: [is_key: 1, is_plain_map: 1, is_small: 1]
 
   alias Ampule.Function
   alias Ampule.Symbol
@@ -277,6 +277,18 @@ defmodule Ampule.WalkTest do
       refute is_plain_map(%Function{index: 0, arity: 0, env: %{}})
       refute is_plain_map([])
     end
+
+    test "is_small is true for a whole number of fewer than 60 bits" do
+      top = Integer.pow(2, 59)
+
+      for number <- [0, 1, -1, 12_345, top - 1, 1 - top] do
+        assert is_small(number)
+      end
+
+      for other <- [top, -top, Integer.pow(2, 64), -Integer.pow(2, 1_024), 1.0, "1", nil, [1]] do
+        refute is_small(other)
+      end
+    end
   end
 
   describe "key_cost/1" do
@@ -287,6 +299,98 @@ defmodule Ampule.WalkTest do
       assert Walk.key_cost(%Symbol{name: String.duplicate("a", 160)}) == 10
       assert Walk.key_cost(:ok) == 0
       assert Walk.key_cost(12) == 0
+    end
+  end
+
+  describe "whole_bytes/1" do
+    test "is 8 for a number of a word, and the bytes of a larger one" do
+      word = Integer.pow(2, 64)
+
+      for number <- [0, 1, -1, Integer.pow(2, 59), -Integer.pow(2, 59), word - 1, 1 - word] do
+        assert Walk.whole_bytes(number) == 8
+      end
+
+      assert Walk.whole_bytes(word) == 9
+      assert Walk.whole_bytes(-word) == 9
+
+      for bits <- Enum.to_list(64..300) ++ Enum.to_list(2_030..2_060) ++ [4_096, 65_535, 65_536],
+          number <- [Integer.pow(2, bits), -Integer.pow(2, bits), Integer.pow(2, bits + 1) - 1] do
+        bytes = byte_size(:binary.encode_unsigned(abs(number)))
+        assert {bits, Walk.whole_bytes(number)} == {bits, bytes}
+      end
+    end
+  end
+
+  # A number of 65,536 bits has 8 KB. One division of it took 0.13 ms, and
+  # up to 0.85 ms, for one step.
+  describe "the cost of work on whole numbers" do
+    # 128 bytes, 129 bytes, 4,096 bytes and 8,192 bytes.
+    @plain Integer.pow(2, 1_024) - 1
+    @long Integer.pow(2, 1_024)
+    @half Integer.pow(2, 32_767)
+    @huge Integer.pow(2, 65_535)
+
+    test "is nothing for numbers of 1,024 bits or fewer" do
+      numbers = [0, 1, -1, 3, Integer.pow(2, 64), -Integer.pow(2, 500), @plain, -@plain]
+
+      for a <- numbers, b <- numbers do
+        assert Walk.length_cost(a) == 0
+        assert Walk.sum_cost(a, b) == 0
+        assert Walk.product_cost(a, b) == 0
+        assert Walk.quotient_cost(a, b) == 0
+        assert Walk.range_cost(a, b, 1) == 0
+        assert Walk.range_cost(a, b, b) == 0
+      end
+    end
+
+    test "is a step for every 128 bytes of the longer number, for work that goes through it once" do
+      assert Walk.length_cost(@long) == 1
+      assert Walk.length_cost(-@long) == 1
+      assert Walk.length_cost(@half) == 32
+      assert Walk.length_cost(-@huge) == 64
+
+      assert Walk.sum_cost(@huge, 1) == 64
+      assert Walk.sum_cost(1, -@huge) == 64
+      assert Walk.sum_cost(@half, @huge) == 64
+      assert Walk.sum_cost(@half, @plain) == 32
+      assert Walk.sum_cost(@plain, @long) == 1
+    end
+
+    test "has a step for every 8,192 in the product of the bytes of two factors" do
+      assert Walk.product_cost(@half, @half) == 32 + div(4_096 * 4_096, 8_192)
+      assert Walk.product_cost(@huge, @plain) == 64 + div(8_192 * 128, 8_192)
+      assert Walk.product_cost(@long, @plain) == 1 + div(129 * 128, 8_192)
+      # A factor of a word counts as 8 bytes.
+      assert Walk.product_cost(@huge, 3) == 64 + 8
+      assert Walk.product_cost(-3, @huge) == 64 + 8
+    end
+
+    test "has a step for every 4,096 in the product of the bytes of a number and its quotient" do
+      # The quotient has the bytes that the first number has more than the
+      # second, and one.
+      assert Walk.quotient_cost(@huge, @half) == 64 + 1 + div(8_192 * 4_097, 4_096)
+      assert Walk.quotient_cost(@huge, @plain) == 64 + 1 + div(8_192 * 8_065, 4_096)
+      assert Walk.quotient_cost(-@huge, Integer.pow(2, 64)) == 64 + 1 + div(8_192 * 8_184, 4_096)
+      assert Walk.quotient_cost(@huge, -@huge) == 64 + 1 + 2
+      assert Walk.quotient_cost(@half, @huge) == 32 + 1 + 1
+      assert Walk.quotient_cost(@long, @long) == 1 + 1 + 0
+
+      # A number of one word is divided by in one go through the other.
+      assert Walk.quotient_cost(@huge, 3) == 64
+      assert Walk.quotient_cost(@huge, 1 - Integer.pow(2, 64)) == 64
+
+      # A number of 1,024 bits or fewer costs nothing to divide, by any number.
+      assert Walk.quotient_cost(5, @huge) == 0
+      assert Walk.quotient_cost(@plain, @huge) == 0
+    end
+
+    test "is that of a division for a range, by its longer end and its step" do
+      assert Walk.range_cost(0, @huge, @half) == Walk.quotient_cost(@huge, @half)
+      assert Walk.range_cost(@huge, 0, -@half) == Walk.quotient_cost(@huge, @half)
+      assert Walk.range_cost(-@huge, @half, 7) == 64
+      assert Walk.range_cost(@plain, @long, @long) == 1 + 1 + 0
+      # A range of small numbers has one number or none, whatever its step is.
+      assert Walk.range_cost(0, 5, @huge) == 0
     end
   end
 end

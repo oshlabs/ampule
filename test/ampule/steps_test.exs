@@ -5,7 +5,10 @@ defmodule Ampule.StepsTest do
   use ExUnitProperties
 
   import Ampule.Test.Script
+  import Bitwise, only: [bsl: 2]
 
+  alias Ampule.Dialect
+  alias Ampule.Limits
   alias Ampule.Report
   alias Ampule.Test.Toolbox
 
@@ -103,6 +106,289 @@ defmodule Ampule.StepsTest do
       assert {:done, 500, second} = Ampule.run(program)
       assert first.steps == second.steps
       assert first.steps == 4509
+    end
+  end
+
+  # A dialect can allow whole numbers of 65,536 bits, which are 8 KB. Work on
+  # them cost one step whatever it took: 0.13 ms for one division, and 15 µs
+  # for a step of a loop that did nothing else.
+  describe "work on a whole number of more than 1,024 bits" do
+    @wide [integer_bits: 65_536]
+
+    # The numbers of the scripts below. a has 8,192 bytes, b has 4,096 and r
+    # has 129. p and q have 1,024 bits, which are 128 bytes.
+    @long %{a: bsl(1, 65_535), b: bsl(1, 32_767), r: bsl(1, 1_024)}
+    @plain %{p: bsl(1, 1_024) - 1, q: bsl(1, 1_023)}
+
+    # The steps of a script, without what its context costs on the way in.
+    defp steps_with(source, numbers, limits) do
+      dialect = %Dialect{context: for(name <- Map.keys(numbers), do: {name, :any})}
+      go = &Ampule.run(compile!(&1, dialect: dialect), context: numbers, limits: limits)
+
+      {:done, _value, run} = go.(source)
+      {:done, 0, empty} = go.("0")
+      run.steps - empty.steps
+    end
+
+    # What the long numbers of one script cost more than the plain numbers of
+    # the other, which does the same with them.
+    defp more(long, plain) do
+      numbers = Map.merge(@long, @plain)
+
+      steps_with("is_nil(#{long})", numbers, @wide) -
+        steps_with("is_nil(#{plain})", numbers, @wide)
+    end
+
+    test "costs a step for every 128 bytes when the work goes through it once" do
+      assert more("@a + @b", "@p + @q") == 64
+      assert more("@b + @a", "@q + @p") == 64
+      assert more("@a - @b", "@p - @q") == 64
+      assert more("@b - 1", "@p - 1") == 32
+      assert more("1 - @b", "1 - @p") == 32
+      assert more("-@a", "-@p") == 64
+      assert more("abs(-@b)", "abs(-@p)") == 32 + 32
+      # The first number that is not plain has one byte more than 128.
+      assert more("@r + 1", "@p + 1") == 1
+      assert more("-@r", "-@p") == 1
+    end
+
+    test "costs by the product of the sizes when it is multiplied" do
+      # 32 for the length, and 4,096 times 4,096 has 8,192 that often.
+      assert more("@b * @b", "@q * @q") == 32 + 2_048
+      assert more("@b * @q", "@q * @q") == 32 + 64
+      # A factor of a word counts as 8 bytes.
+      assert more("@b * 3", "@q * 3") == 32 + 4
+      assert more("3 * @b", "3 * @q") == 32 + 4
+      assert more("@r * @r", "@q * @q") == 1 + 2
+    end
+
+    test "costs by its size and the size of the quotient when it is divided" do
+      # 64 for the length, 1, and 8,192 times 4,097 has 4,096 that often.
+      for function <- ["div", "rem"] do
+        assert more("#{function}(@a, @b)", "#{function}(@p, @q)") == 64 + 1 + 8_194
+        assert more("#{function}(@a, @q)", "#{function}(@p, @q)") == 64 + 1 + 16_130
+        assert more("#{function}(@a, @r)", "#{function}(@p, @q)") == 64 + 1 + 16_128
+        # The shortest number that is not of one word is the slowest to divide by.
+        assert more("#{function}(@a, #{bsl(1, 64)})", "#{function}(@p, #{bsl(1, 64)})") ==
+                 64 + 1 + 16_368
+
+        # A number of one word is divided by in one go through the other.
+        assert more("#{function}(@a, 3)", "#{function}(@p, 3)") == 64
+        assert more("#{function}(@a, -#{bsl(1, 64) - 1})", "#{function}(@p, 3)") == 64
+        # A number that is divided by a longer one is itself what is left.
+        assert more("#{function}(@b, @a)", "#{function}(@q, @p)") == 32 + 1 + 1
+        assert more("#{function}(5, @a)", "#{function}(5, @p)") == 0
+      end
+    end
+
+    test "costs by the division when it is looked for in a range" do
+      assert more("@b in 0..@a//@b", "@q in 0..@p//@q") == 64 + 1 + 8_194
+      assert more("5 in 0..@a", "5 in 0..@p") == 64
+      assert more("5 in @a..0//-1", "5 in @p..0//-1") == 64
+      # The ends of the range say what the division costs.
+      assert more("@a in 0..5//@b", "@p in 0..5//@q") == 0
+    end
+
+    test "costs what Integer.to_string/1 costs when it is written into a text" do
+      limits = Limits.new(@wide)
+      {:ok, digits, cost} = Ampule.Library.Integer.call(:to_string, [@long.a], limits)
+      plain = Integer.to_string(@plain.p)
+
+      assert cost > 50_000
+
+      assert more(~S|"#{@a}"|, ~S|"#{@p}"|) ==
+               cost + div(byte_size(digits), 16) - div(byte_size(plain), 16)
+
+      # The call itself costs that, and what a function costs that is given
+      # such a number.
+      assert more("to_string(@a)", "to_string(@p)") ==
+               cost + 64 - elem(Ampule.Library.Integer.call(:to_string, [@plain.p], limits), 2)
+    end
+
+    test "is paid for by a function of the library that is given it" do
+      assert more("Enum.at([1], @a)", "Enum.at([1], @p)") == 64
+      assert more("Enum.at([1], 0, @a)", "Enum.at([1], 0, @p)") == 64
+      assert more(~S|String.at("abc", -@b)|, ~S|String.at("abc", -@p)|) == 32 + 32
+      assert more("max(@a, @b)", "max(@p, @q)") == 64 + 32
+
+      # A range costs the division of its length by its step, twice.
+      assert more("Enum.count(0..@a//@b)", "Enum.count(0..@p//@q)") == 2 * (64 + 1 + 8_194)
+      assert more("Enum.count(1..@a)", "Enum.count(1..@p)") == 2 * 64
+      assert more("Enum.empty?(@a..0//-3)", "Enum.empty?(@p..0//-3)") == 2 * 64
+      assert more(~S|String.slice("abc", 0..@a)|, ~S|String.slice("abc", 0..@p)|) == 2 * 64
+
+      assert more("Enum.member?(0..@a//@b, @b)", "Enum.member?(0..@p//@q, @q)") ==
+               2 * (64 + 1 + 8_194) + 32
+
+      # inspect shows 1,000 digits of a number, and finding them costs a step
+      # for every 4 bytes of it. A number of 1,024 bits has 309 digits.
+      assert more("inspect(@a)", "inspect(@p)") == 64 + div(1_000 + 4_096, 2) - div(309, 2)
+    end
+
+    test "is refused by a text when writing it out is more than one step can be" do
+      numbers = Map.merge(@long, @plain)
+      dialect = %Dialect{context: for(name <- Map.keys(numbers), do: {name, :any})}
+      limits = [compare_parts: 1_000, source_bytes: 1_000] ++ @wide
+
+      assert {:error, error, run} =
+               Ampule.run(compile!(~S|"n: #{@a}"|, dialect: dialect),
+                 context: numbers,
+                 limits: limits
+               )
+
+      assert error.reason == :too_much_work
+
+      assert error.message ==
+               "\#{} is given more than it can work on in one call: that would be the work " <>
+                 "of 56409 steps, and one call can do the work of 2000"
+
+      assert run.steps < 2_000
+    end
+
+    test "costs the same in a guard" do
+      script = fn guard, a, b ->
+        "def f(a, b) when #{guard}, do: 1\ndef f(_a, _b), do: 2\nf(#{a}, #{b})"
+      end
+
+      numbers = Map.merge(@long, @plain)
+
+      for {guard, more} <- [
+            {"rem(a, b) >= 0", 64 + 1 + 8_194},
+            {"div(a, b) >= 0", 64 + 1 + 8_194},
+            {"b in 0..a//b", 64 + 1 + 8_194},
+            {"b * b > 0", 32 + 2_048},
+            {"a - b > 0", 64},
+            {"-a < b", 64},
+            {"abs(a) > b", 64}
+          ] do
+        assert {guard,
+                steps_with(script.(guard, "@a", "@b"), numbers, @wide) -
+                  steps_with(script.(guard, "@p", "@q"), numbers, @wide)} == {guard, more}
+      end
+    end
+
+    test "costs nothing when it has 1,024 bits or fewer, whatever the limit is" do
+      scripts = [
+        "@p - @q",
+        "@q + (@q - 1)",
+        "-@p",
+        "abs(-@p)",
+        "@q * 1",
+        "div(@q, #{bsl(1, 600)}) * #{bsl(1, 500)}",
+        "div(@p, @q)",
+        "rem(@p, @q)",
+        "rem(@p, #{bsl(1, 64)})",
+        "@q in 0..@p//@q",
+        ~S|"#{@p} and #{@q}"|,
+        "to_string(@p)",
+        "inspect(@p)",
+        "inspect({@p, @q, @p, @q})",
+        "Enum.at([1], @p)",
+        "Enum.count(1..@p)",
+        "Enum.count(0..@p//@q)",
+        "Enum.max(1..@p)",
+        "Enum.sum(1..#{bsl(1, 500)})",
+        "Enum.member?(0..@p//@q, @q)",
+        "Enum.to_list(@q..(@q + 5))",
+        "Enum.max([@p, @q, @p])",
+        "Enum.sort([@p, @q, @p])",
+        "Enum.sort_by([@p, @q, @p], fn n -> n end)",
+        ~S|String.slice("abc", 0..@p)|,
+        "trunc(1.0e300)",
+        "def f(a, b) when rem(a, b) >= 0, do: 1\nf(@p, @q)"
+      ]
+
+      for script <- scripts do
+        assert steps_with(script, @plain, @wide) == steps_with(script, @plain, [])
+      end
+    end
+
+    # A program keeps the numbers that are written in it, whatever the limit of
+    # a run of it is.
+    test "costs the same in a run with a limit below that of its program" do
+      long = Integer.to_string(@long.a)
+      script = "rem(#{long}, #{bsl(1, 64)}) + rem(abs(-#{long}), 3)"
+      program = compile!(script, limits: @wide)
+
+      assert {:done, 2, wide} = Ampule.run(program)
+      assert {:done, 2, narrow} = Ampule.run(program, limits: [integer_bits: 1_024])
+      assert narrow.steps == wide.steps
+      # The division, and abs and the other division at 64 steps each.
+      assert wide.steps > 64 + 1 + 16_368 + 2 * 64
+    end
+
+    test "is still held to the limit" do
+      numbers = Map.merge(@long, @plain)
+      dialect = %Dialect{context: for(name <- Map.keys(numbers), do: {name, :any})}
+
+      for script <- ["@a + @a", "@a * @b", "-@a - @a", "Enum.sum(0..@a)", "Enum.count(-@a..@a)"] do
+        assert {:error, error, _run} =
+                 Ampule.run(compile!(script, dialect: dialect), context: numbers, limits: @wide)
+
+        assert error.reason == :number_too_large
+      end
+
+      # The largest number of 65,536 bits and the smallest are within it.
+      script = "{@a + (@a - 1), -@a - (@a - 1), Enum.count((1 - @a)..(@a - 1))}"
+      top = bsl(1, 65_536) - 1
+
+      assert {:done, {^top, bottom, ^top}, _run} =
+               Ampule.run(compile!(script, dialect: dialect),
+                 context: numbers,
+                 limits: [value_parts: 1_000_000] ++ @wide
+               )
+
+      assert bottom == -top
+    end
+
+    # The limit was turned around for every result, and made anew for every
+    # call of the library that gives a whole number: 0.9 µs and 0.3 µs with a
+    # limit of 65,536 bits, which made a loop of small numbers 10 times as slow.
+    test "takes a run of small numbers no longer for the room that its limit leaves" do
+      fastest = fn program, limits ->
+        Enum.min(
+          for _round <- 1..5 do
+            {micros, {:done, _value, _run}} =
+              :timer.tc(fn -> Ampule.run(program, limits: limits) end)
+
+            micros
+          end
+        )
+      end
+
+      for step <- ["sum + n", "sum + trunc(1.5)"] do
+        program =
+          compile!(
+            "def down(0, sum), do: sum\ndef down(n, sum), do: down(n - 1, #{step})\ndown(20000, 0)"
+          )
+
+        assert fastest.(program, @wide) <= 3 * fastest.(program, []) + 2_000
+      end
+    end
+
+    # A division of 8 KB by 4 KB takes 0.13 ms. A run of 200,000 steps did
+    # 48,000 of them, which took it 2.7 seconds.
+    test "leaves a run no more divisions than its steps pay for" do
+      script = fn a, b ->
+        """
+        def f(_a, _b, 0, sum), do: sum
+        def f(a, b, times, sum), do: f(a, b, times - 1, sum + rem(a, b))
+        f(#{a}, #{b}, 1000, 0)
+        """
+      end
+
+      numbers = Map.merge(@long, @plain)
+      dialect = %Dialect{context: for(name <- Map.keys(numbers), do: {name, :any})}
+      limits = [run_steps: 200_000] ++ @wide
+      go = &Ampule.run(compile!(&1, dialect: dialect), context: numbers, limits: limits)
+
+      # A thousand divisions of numbers of 1,024 bits are done in the steps of
+      # the loop. With numbers of 65,536 bits the run gets to its 24th.
+      assert {:done, _sum, plain} = go.(script.("@p", "@q"))
+      assert plain.steps < 20_000
+
+      assert {:paused, :budget, run} = go.(script.("@a", "@b"))
+      assert run.steps in 200_000..(200_000 + 8_300)
     end
   end
 

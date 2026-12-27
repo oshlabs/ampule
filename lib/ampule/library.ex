@@ -58,6 +58,16 @@ defmodule Ampule.Library do
   besides: one call makes 6,898 numbers of 1,024 bits at most, and they cost a
   step for every 64 bytes.
 
+  **A whole number of more than 1,024 bits costs by its size.** A dialect can
+  allow whole numbers of up to 65,536 bits with the limit `:integer_bits`, and
+  work on such a number takes the time that its size says. So a function that
+  is given one costs a step more for every 128 bytes of it. A function that is
+  given a range of such numbers divides the length of the range by its step, to
+  count the numbers or to find one by its place: it costs twice what `div` costs
+  a script for the longer end of the range and the step, as `Ampule.Limits`
+  says. Numbers of 1,024 bits or fewer cost what the page of a function says
+  and no more, whatever the limit is.
+
   **Nothing raises.** A function that is given something it cannot work on ends
   the run with a script error that says what it needs, at the place of the call.
 

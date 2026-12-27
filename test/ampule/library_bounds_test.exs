@@ -170,7 +170,8 @@ defmodule Ampule.LibraryBoundsTest do
 
       assert {:ok, list, cost} = Library.Enum.call(:to_list, [huge..(huge + 126)], wide)
       assert length(list) == 127
-      assert cost == 31 + div(127 * 8_200, 64)
+      # Counting a range of such numbers costs a step for every 128 bytes of them.
+      assert cost == 31 + div(127 * 8_200, 64) + 64
 
       assert Library.Enum.call(:to_list, [huge..(huge + 127)], wide) ==
                {:error, :list_too_large, [127, "Enum.to_list", 8_192]}
@@ -287,6 +288,97 @@ defmodule Ampule.LibraryBoundsTest do
       assert {:done, 20, run} = Ampule.run(Script.compile!(script))
       # 20 lists of 6,898 numbers: 21 MB.
       assert run.steps > div(20 * @most * 152, 64)
+    end
+  end
+
+  # A number of 65,536 bits has 8 KB. Counting a range of such numbers is a
+  # division, which took the BEAM up to 0.85 ms for one step, and putting 64
+  # of them in order cost what 64 small numbers cost.
+  describe "a function that works on whole numbers of more than 1,024 bits" do
+    @wide Limits.new(integer_bits: 65_536)
+    # 8,192 bytes, 4,096 bytes and 128 bytes.
+    @huge bsl(1, 65_535)
+    @half bsl(1, 32_767)
+    @plain bsl(1, 1_024) - 1
+
+    test "pays for the division when it makes a list of a range" do
+      step = bsl(1, 65_534)
+
+      assert {:ok, list, cost} = Library.Enum.call(:to_list, [0..@huge//step], @wide)
+      assert list == [0, step, @huge]
+      # The bytes of the numbers, and the division of 8,192 bytes by as many.
+      assert cost == div(3 * 8_200, 64) + 64 + 1 + 2
+
+      # A step of one word is divided by in one go through the numbers.
+      assert {:ok, [@huge], cost} = Library.Enum.call(:to_list, [@huge..@huge], @wide)
+      assert cost == div(8_200, 64) + 64
+
+      # A range inside a list is counted by the function that is given the list.
+      assert {:ok, [0, ^step, @huge, 1], cost} =
+               Library.Enum.call(:concat, [[0..@huge//step, [1]]], @wide)
+
+      assert cost >= div(3 * 8_200, 64) + 64 + 1 + 2
+    end
+
+    test "pays for the division when Enum.zip counts a range" do
+      plain = cost!(Library.Enum, :zip, [0..@plain//bsl(1, 1_000), [1]], @wide)
+
+      assert {:ok, [{0, 1}], cost} = Library.Enum.call(:zip, [0..@huge//@half, [1]], @wide)
+      assert cost == plain + 64 + 1 + div(8_192 * 4_097, 4_096)
+    end
+
+    test "pays for the product and its half when Enum.sum adds up a range" do
+      assert {:ok, sum, cost} = Library.Enum.call(:sum, [0..@half], @wide)
+      assert sum == div(@half * (@half + 1), 2)
+      # Two factors of 4,096 bytes, and a product of 8,192 bytes that is halved.
+      assert cost == 32 + div(4_096 * 4_096, 8_192) + 64
+
+      # A range whose sum has 1,024 bits or fewer costs what it cost.
+      small = bsl(1, 500)
+      assert Library.Enum.call(:sum, [1..small], @wide) == {:ok, div(small * (small + 1), 2), 0}
+      assert Library.Enum.call(:sum, [1..@plain], @limits) == {:error, :number_too_large, []}
+    end
+
+    test "pays for comparing them when it puts numbers in order" do
+      long = for _pair <- 1..32, number <- [@huge, @huge - bsl(1, 64)], do: number
+      plain = for _pair <- 1..32, number <- [@plain, @plain - bsl(1, 64)], do: number
+
+      # Two numbers are compared as far as they are the same, like two texts.
+      assert Library.Tools.ordered(long) == {:ok, 64 * 8_192}
+      assert Library.Tools.ordered(plain) == {:ok, 0}
+      assert Library.Tools.ordered([@huge, 1, 2.5, -@huge, @plain]) == {:ok, 2 * 8_192}
+      assert Library.Tools.ordered([@huge, "a"]) == {:error, :not_ordered, [@huge, "a"]}
+      assert Library.Tools.ordered([1, @huge, :a]) == {:error, :not_ordered, [1, :a]}
+
+      # A step for every 8 bytes, as for texts.
+      for function <- [:max, :min] do
+        assert cost!(Library.Enum, function, [long], @wide) ==
+                 cost!(Library.Enum, function, [plain], @wide) + div(64 * 8_192, 8)
+      end
+
+      # A step for every 64 bytes, for each of the 7 times that 64 numbers are
+      # compared.
+      assert {:ok, sorted, cost} = Library.Enum.call(:sort, [long], @wide)
+      assert sorted == Enum.sort(long)
+      assert cost == cost!(Library.Enum, :sort, [plain], @wide) + 7 * div(64 * 8_192, 64)
+    end
+
+    test "is held to the limit on whole numbers, whatever the limit is" do
+      for bits <-
+            [1, 7, 8, 9, 59, 60, 61, 63, 64, 65, 72, 100, 1_000, 1_024, 1_025, 4_099] ++
+              [65_535, 65_536] do
+        limits = Limits.new(integer_bits: bits)
+        top = bsl(1, bits)
+
+        for number <- [0, 1, -1, top - 1, 1 - top, div(top, 2)] do
+          assert Library.Tools.whole(number, limits) == {:ok, number}
+        end
+
+        for number <- [top, -top, top + 1, -top - 1, 2 * top, bsl(top, 8) - 1, -bsl(top, 64)] do
+          assert {bits, Library.Tools.whole(number, limits)} ==
+                   {bits, {:error, :number_too_large, []}}
+        end
+      end
     end
   end
 
@@ -823,6 +915,24 @@ defmodule Ampule.LibraryBoundsTest do
 
       assert byte_size(text) > 1_000
       assert run.steps > div(byte_size(text), 2)
+    end
+
+    # The 1,000 digits that are shown of a number of 65,536 bits were found by
+    # writing all 19,729 of them, which takes 1.6 ms.
+    test "costs a step for every four bytes of a long whole number that is cut" do
+      limits = Limits.new(integer_bits: 65_536)
+      huge = bsl(1, 65_535)
+
+      assert {:ok, text, cost} = Library.Kernel.call(:inspect, [huge], limits)
+      assert text == binary_part(Integer.to_string(huge), 0, 1_000) <> "..."
+      assert cost == 1 + div(1_000 + div(8_192, 2), 2)
+
+      assert {:ok, _text, cost} = Library.Kernel.call(:inspect, [[1, {huge}]], limits)
+      assert cost == 1 + div(1_000 + div(8_192, 2), 2)
+
+      # A number of 1,024 bits has 309 digits, and costs what it cost.
+      plain = bsl(1, 1_024) - 1
+      assert Library.Kernel.call(:inspect, [plain], limits) == {:ok, "#{plain}", 1 + div(309, 2)}
     end
   end
 

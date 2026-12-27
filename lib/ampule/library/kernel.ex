@@ -41,7 +41,8 @@ defmodule Ampule.Library.Kernel do
      [
        {~S|inspect(%{name: "ada", tags: [:a, :b]})|, ~S|"%{name: \"ada\", tags: [:a, :b]}"|},
        {~S|inspect("a text")|, ~S|"\"a text\""|}
-     ], "1 for every 2 bytes of the result"},
+     ],
+     "1 for every 2 bytes of the result, and 1 for every 4 bytes of a whole number of more than 1,024 bits that the text has only the start of"},
     {:script, "then(value, function)",
      "Calls a function with a value, and gives what the function gives. It lets a function value stand in a chain of `|>`.",
      [{"21 |> then(fn n -> n * 2 end)", "42"}]}

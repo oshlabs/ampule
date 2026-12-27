@@ -9,7 +9,7 @@ defmodule Ampule.Library.Tools do
   # is checked against the limits before it is made.
 
   import Bitwise, only: [band: 2, bsl: 2, bsr: 2]
-  import Ampule.Walk, only: [is_long_key: 1, is_plain_map: 1]
+  import Ampule.Walk, only: [is_long_key: 1, is_plain_map: 1, is_small: 1]
 
   alias Ampule.Function
   alias Ampule.Limits
@@ -98,11 +98,24 @@ defmodule Ampule.Library.Tools do
   @doc "A whole number that was made, held to the limit for whole numbers."
   @spec whole(integer, Limits.t()) :: {:ok, integer} | refusal
   def whole(number, %Limits{} = limits) when is_integer(number) do
-    limit = bsl(1, limits.integer_bits)
-
-    if number < limit and number > -limit,
+    if within?(number, limits.integer_bits),
       do: {:ok, number},
       else: {:error, :number_too_large, []}
+  end
+
+  # The bytes of a number say whether it is within the limit, but for a number
+  # whose first byte is at the limit. So the limit is made for that one alone:
+  # it can have 8 KB, and making it for every number took a microsecond.
+  defp within?(number, bits) when is_small(number) and bits >= 64, do: true
+
+  defp within?(number, bits) do
+    bytes = Walk.whole_bytes(number)
+
+    cond do
+      8 * bytes <= bits -> true
+      bytes > 8 and 8 * (bytes - 1) >= bits -> false
+      true -> abs(number) < bsl(1, bits)
+    end
   end
 
   @doc ~S"""
@@ -175,16 +188,13 @@ defmodule Ampule.Library.Tools do
   end
 
   # The bytes of a whole number that does not fit in a word of the machine, and
-  # 0 for one that does. The BEAM knows the size of a number written out
-  # without counting: its bytes and 4 more, or 7 more for one of over 255 bytes.
-  defp bytes(number) when is_long_key(number) do
-    case :erlang.external_size(number) do
-      size when size <= 259 -> size - 4
-      size -> size - 7
+  # 0 for one that does.
+  defp bytes(number) do
+    case Walk.whole_bytes(number) do
+      8 -> 0
+      bytes -> bytes
     end
   end
-
-  defp bytes(_number), do: 0
 
   @doc "The error for a comparison that went over its limit, charged in full."
   @spec over(Limits.t()) :: charged_refusal
@@ -286,11 +296,13 @@ defmodule Ampule.Library.Tools do
 
   def list(%Range{first: first, last: last, step: step} = range, name, limits)
       when is_integer(first) and is_integer(last) and is_integer(step) and step != 0 do
+    # Counting the range is a division of its numbers: see Walk.range_cost/3.
+    counted = Walk.range_cost(first, last, step)
     count = Range.size(range)
 
     with :ok <- room(count, name, limits),
          {:ok, more} <- numbers(count, first, first + (count - 1) * step, name, limits) do
-      {:ok, Enum.to_list(range), bsr(count, 2) + more}
+      {:ok, Enum.to_list(range), bsr(count, 2) + more + counted}
     end
   end
 
@@ -314,17 +326,29 @@ defmodule Ampule.Library.Tools do
   @doc ~S"""
   Says whether the elements of a list can be put in order: they are all numbers,
   or all texts. Gives the bytes of the texts, which is what comparing them costs.
+  Whole numbers of more than 1,024 bits are compared like texts, as far as
+  they are the same, so their bytes are given as well.
   """
   @spec ordered(list) :: {:ok, non_neg_integer} | refusal
   def ordered([]), do: {:ok, 0}
   def ordered([_one]), do: {:ok, 0}
-  def ordered([first | rest]) when is_number(first), do: numbers(rest, first)
+  def ordered([first | _rest] = list) when is_number(first), do: numbers(list, first, 0)
   def ordered([first | rest]) when is_binary(first), do: texts(rest, first, byte_size(first))
   def ordered([first, second | _rest]), do: {:error, :not_ordered, [first, second]}
 
-  defp numbers([], _first), do: {:ok, 0}
-  defp numbers([number | rest], first) when is_number(number), do: numbers(rest, first)
-  defp numbers([other | _rest], first), do: {:error, :not_ordered, [first, other]}
+  defp numbers([], _first, bytes), do: {:ok, bytes}
+
+  defp numbers([number | rest], first, bytes) when is_small(number) or is_float(number),
+    do: numbers(rest, first, bytes)
+
+  defp numbers([number | rest], first, bytes) when is_integer(number) do
+    case Walk.whole_bytes(number) do
+      more when more > 128 -> numbers(rest, first, bytes + more)
+      _plain -> numbers(rest, first, bytes)
+    end
+  end
+
+  defp numbers([other | _rest], first, _bytes), do: {:error, :not_ordered, [first, other]}
 
   defp texts([], _first, bytes), do: {:ok, bytes}
 

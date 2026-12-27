@@ -1690,7 +1690,8 @@ defmodule Ampule do
       true ->
         granted = min(call, budget)
         code = Program.code(run.program)
-        result = Machine.run(code, run.limits, Run.context(run), machine, granted)
+        written = run.program.dialect.limits
+        result = Machine.run(code, run.limits, Run.context(run), machine, granted, written)
         finish(result, run, run.steps + granted)
     end
   end

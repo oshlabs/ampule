@@ -46,6 +46,79 @@ defmodule Ampule.RenderTest do
     assert Render.text(1.2345678901234567, 5) == "1.234..."
   end
 
+  # Writing a number of 65,536 bits out takes 1.6 ms, and a report shows 60
+  # digits of it.
+  test "a whole number of more than 1,024 bits is cut without being written out" do
+    huge = Integer.pow(2, 65_535)
+    digits = Integer.to_string(huge)
+
+    assert Render.text(huge, 20) == binary_part(digits, 0, 20) <> "..."
+    assert Render.text(-huge, 20) == "-" <> binary_part(digits, 0, 19) <> "..."
+    assert Render.text([1, huge, 2], 30) == "[1, " <> binary_part(digits, 0, 25) <> "...]"
+    assert Render.text({huge, 2}, 30) == "{" <> binary_part(digits, 0, 28) <> "...}"
+    assert Render.text(%{huge => 1}, 30) == "%{" <> binary_part(digits, 0, 27) <> "...}"
+    assert Render.text(%{1 => huge}, 30) == "%{1 => " <> binary_part(digits, 0, 22) <> "...}"
+    assert Render.text(0..huge, 20) == "0.." <> binary_part(digits, 0, 17) <> "..."
+    assert Render.text(huge..0//-huge, 20) == binary_part(digits, 0, 20) <> "..."
+
+    # A power of ten, and the number before it, have the fewest and the most
+    # digits that their bytes can stand for.
+    for number <- [Integer.pow(10, 400), Integer.pow(10, 400) - 1, -Integer.pow(10, 400)],
+        budget <- [1, 2, 80, 397, 398, 399, 400, 401, 402, 403, 1_000] do
+      digits = Integer.to_string(number)
+
+      shown =
+        if byte_size(digits) <= budget,
+          do: digits,
+          else: binary_part(digits, 0, budget) <> "..."
+
+      assert {number, budget, Render.text(number, budget)} == {number, budget, shown}
+    end
+  end
+
+  property "a whole number of more than 1,024 bits shows the digits that it starts with" do
+    check all bytes <- integer(129..700),
+              first <- integer(1..255),
+              rest <- binary(length: bytes - 1),
+              sign <- member_of([1, -1]),
+              budget <- one_of([integer(1..100), integer(-6..6)]) do
+      number = sign * :binary.decode_unsigned(<<first, rest::binary>>)
+      digits = Integer.to_string(number)
+      # A budget of about as many characters as the number has, or a small one.
+      budget = if budget < 7, do: max(byte_size(digits) + budget, 1), else: budget
+
+      shown =
+        if byte_size(digits) <= budget,
+          do: digits,
+          else: binary_part(digits, 0, budget) <> "..."
+
+      assert Render.text(number, budget) == shown
+    end
+  end
+
+  test "finding the first digits of such a number takes room, a character for every 2 bytes" do
+    huge = Integer.pow(2, 65_535)
+    half = Integer.pow(2, 32_767)
+
+    assert {_text, 4_176} = Render.measured(huge, 80, %{})
+    assert {_text, 4_176} = Render.measured(-huge, 80, %{})
+    assert {_text, 4_176} = Render.measured([1, {huge, huge}, huge], 80, %{})
+    assert {_text, 4_176} = Render.measured(%{huge => huge}, 80, %{})
+    assert {_text, 2_128} = Render.measured(%{a: half}, 80, %{})
+    # The last number and the step of a range are not looked at behind the cut.
+    assert {_text, 4_176} = Render.measured(huge..half//-half, 80, %{})
+    assert {_text, 2_128} = Render.measured(0..half//huge, 80, %{})
+
+    # A number that there is room for is written out, and takes its digits.
+    fits = Integer.pow(2, 1_100)
+    assert Render.measured(fits, 1_000, %{}) == {Integer.to_string(fits), 332}
+
+    # A number of 1,024 bits or fewer is written out before it is cut.
+    plain = Integer.pow(2, 1_024) - 1
+    assert {_text, 80} = Render.measured(plain, 80, %{})
+    assert {_text, 80} = Render.measured(0..plain, 80, %{})
+  end
+
   test "a long text is cut off and shown with its size" do
     assert Render.text(String.duplicate("a", 100), 12) == ~S|"aaaaaaaaaa"... (100 bytes)|
     assert Render.text(String.duplicate("a", 10), 12) == ~S|"aaaaaaaaaa"|

@@ -13,9 +13,10 @@ defmodule Ampule.Machine do
   #
   # Working on one node is one step. Work whose amount depends on the size of a
   # value, or on how much of the program is looked at, is charged more steps: a
-  # text that is joined or compared, a clause that is tried. Such an operation
-  # can take the count below zero. The run then stops before the next node, and
-  # what it owes is paid by the next call.
+  # text that is joined or compared, a clause that is tried, arithmetic on a
+  # whole number of more than 1,024 bits. Such an operation can take the count
+  # below zero. The run then stops before the next node, and what it owes is
+  # paid by the next call.
   #
   # ## Frames
   #
@@ -73,11 +74,14 @@ defmodule Ampule.Machine do
   # leaves this module would carry values of the script with it.
 
   import Bitwise, only: [bsl: 2, bsr: 2]
-  import Ampule.Walk, only: [is_entry_key: 1, is_exposed: 1, is_key: 1, is_plain_map: 1]
+
+  import Ampule.Walk,
+    only: [is_entry_key: 1, is_exposed: 1, is_key: 1, is_plain_map: 1, is_small: 1]
 
   alias Ampule.Command
   alias Ampule.Exposed
   alias Ampule.Function
+  alias Ampule.Library.Integer, as: Digits
   alias Ampule.Library.Kernel, as: Shown
   alias Ampule.Library.Regex, as: Patterns
   alias Ampule.Limits
@@ -90,7 +94,9 @@ defmodule Ampule.Machine do
   # call of a command needs (what the dialect shares, which is its vocabulary by
   # name and its structs by module, and all the limits), the values of the
   # context, and two tables of the program: its patterns as the matcher walks
-  # them, and what each of its commands is called by.
+  # them, and what each of its commands is called by. The last part says
+  # whether a whole number can have more than 1,024 bits: only then does work
+  # on a number cost by its size.
   defmacrop node_at(m, id) do
     quote do: :erlang.element(unquote(id) + 1, :erlang.element(1, unquote(m)))
   end
@@ -112,6 +118,8 @@ defmodule Ampule.Machine do
   defmacrop command_at(m, number) do
     quote do: :erlang.element(unquote(number) + 1, :erlang.element(12, unquote(m)))
   end
+
+  defmacrop wide(m), do: quote(do: :erlang.element(13, unquote(m)))
 
   @typedoc ~S"""
   Where a run stands between two steps.
@@ -184,20 +192,30 @@ defmodule Ampule.Machine do
 
   The count that comes back is what is left of them. It is below zero when the
   last operation cost more than was left.
+
+  The limits that the program was compiled with are given when the run has
+  limits of its own. A whole number that is written in the script is within
+  those, and can be larger than the run makes one.
   """
-  @spec run(tuple, Limits.t(), map, state, integer) :: result
+  @spec run(tuple, Limits.t(), map, state, integer, Limits.t() | nil) :: result
+  def run(code, limits, context, state, steps, written \\ nil)
+
   def run(
         {nodes, functions, library, names, {patterns, commands, _effects}},
         %Limits{} = limits,
         context,
         state,
-        steps
+        steps,
+        written
       )
       when is_integer(steps) and is_map(context) do
+    # The bits of the largest whole number that this run can hold.
+    bits = max(limits.integer_bits, if(written, do: written.integer_bits, else: 0))
+
     m =
       {nodes, functions, bsl(1, limits.integer_bits), limits.call_depth, limits.value_bytes,
        limits.compare_parts, {names, limits}, context, limits.compare_parts + limits.source_bytes,
-       elem(library, 0), patterns, commands}
+       elem(library, 0), patterns, commands, bits > 1_024}
 
     case state do
       {:eval, id, env, k, depth} -> eval(id, env, k, steps, depth, m)
@@ -696,8 +714,13 @@ defmodule Ampule.Machine do
   # A call of a function of the library that is written in Elixir. It is one
   # step of the run: it says what it cost, and it refuses work that is more
   # than one step may be before it starts on it.
+  #
+  # The whole numbers of more than 1,024 bits that it is given, by themselves
+  # or in a range, are paid for here: a function adds to such a number or
+  # divides by it, and none of them counts that.
   defp library({module, function}, args, env, k, gas, depth, m, id) do
     {shared, limits} = door(m)
+    gas = if wide(m), do: gas - given(args, 0), else: gas
 
     # The two functions that show a value show a struct of the host as its
     # dialect says, so they are given what the dialect shares. And a function
@@ -723,6 +746,20 @@ defmodule Ampule.Machine do
       {:error, reason, values, cost} -> {:error, reason, values, {id, env, k}, gas - cost}
     end
   end
+
+  # What the whole numbers among the arguments of a call cost by their sizes.
+  # A number costs by its length, and a range what counting it costs, twice:
+  # a function counts its numbers and finds one of them by its place.
+  defp given([], cost), do: cost
+
+  defp given([number | rest], cost) when is_integer(number) and not is_small(number),
+    do: given(rest, cost + Walk.length_cost(number))
+
+  defp given([%Range{first: first, last: last, step: step} | rest], cost)
+       when is_integer(first) and is_integer(last) and is_integer(step),
+       do: given(rest, cost + 2 * Walk.range_cost(first, last, step))
+
+  defp given([_other | rest], cost), do: given(rest, cost)
 
   # Goes into the body of a function, with the variables that its parameters
   # bound.
@@ -1451,6 +1488,16 @@ defmodule Ampule.Machine do
     end
   end
 
+  # The other sign and abs make a whole number anew. One of more than 1,024
+  # bits costs by its length: see Walk.length_cost/1. Asking for the size of a
+  # number takes 10 ns, so only a run that can hold such a number asks, and
+  # not about a number that fits in a word.
+  defp unary(:-, value, m) when wide(m) and is_integer(value) and not is_small(value),
+    do: {:ok, -value, Walk.length_cost(value)}
+
+  defp unary(:abs, value, m) when wide(m) and is_integer(value) and not is_small(value),
+    do: {:ok, abs(value), Walk.length_cost(value)}
+
   defp unary(operator, value, _m), do: op1(operator, value)
 
   defp op1(:-, value) when is_number(value), do: {:ok, -value}
@@ -1503,6 +1550,22 @@ defmodule Ampule.Machine do
   defp op1(:raise, value) when is_binary(value), do: {:error, :raised, [value]}
   defp op1(:raise, value), do: {:error, :bad_argument, [:raise, "a text", value]}
 
+  # Work on whole numbers of more than 1,024 bits costs by their sizes: by
+  # the longer one for + and -, and by the product of the two for *, div and
+  # rem. Walk has the costs, and what was measured. Only a run that can hold
+  # such numbers asks for the sizes, and not for two numbers that fit in a word.
+  defp op2(:+, a, b, m)
+       when wide(m) and is_integer(a) and is_integer(b) and not (is_small(a) and is_small(b)),
+       do: whole(a + b, Walk.sum_cost(a, b), m)
+
+  defp op2(:-, a, b, m)
+       when wide(m) and is_integer(a) and is_integer(b) and not (is_small(a) and is_small(b)),
+       do: whole(a - b, Walk.sum_cost(a, b), m)
+
+  defp op2(:*, a, b, m)
+       when wide(m) and is_integer(a) and is_integer(b) and not (is_small(a) and is_small(b)),
+       do: whole(a * b, Walk.product_cost(a, b), m)
+
   defp op2(:+, a, b, m) when is_integer(a) and is_integer(b), do: whole(a + b, m)
   defp op2(:-, a, b, m) when is_integer(a) and is_integer(b), do: whole(a - b, m)
   defp op2(:*, a, b, m) when is_integer(a) and is_integer(b), do: whole(a * b, m)
@@ -1515,12 +1578,12 @@ defmodule Ampule.Machine do
     end
   end
 
-  defp op2(operator, a, b, _m) when operator in [:div, :rem] do
+  defp op2(operator, a, b, m) when operator in [:div, :rem] do
     cond do
       not (is_integer(a) and is_integer(b)) -> {:error, :not_whole_numbers, [a, b]}
       b == 0 -> {:error, :division_by_zero, [a]}
-      operator == :div -> {:ok, div(a, b)}
-      true -> {:ok, rem(a, b)}
+      operator == :div -> {:ok, div(a, b), quotient_cost(a, b, m)}
+      true -> {:ok, rem(a, b), quotient_cost(a, b, m)}
     end
   end
 
@@ -1562,6 +1625,12 @@ defmodule Ampule.Machine do
   # value in list looks at the elements one by one, with ===. All of that is
   # one comparison, with the limit of one.
   defp op2(:in, value, list, m) when is_list(list), do: member(list, value, compare_parts(m), m)
+
+  # Whether a number is one of a range is asked with a division by its step.
+  defp op2(:in, value, %Range{first: first, last: last, step: step}, m)
+       when wide(m) and is_integer(first) and is_integer(last) and is_integer(step) and
+              not (is_small(first) and is_small(last)),
+       do: {:ok, in_range?(value, first, last, step), Walk.range_cost(first, last, step)}
 
   defp op2(:in, value, %Range{first: first, last: last, step: step}, _m),
     do: {:ok, in_range?(value, first, last, step)}
@@ -1733,17 +1802,29 @@ defmodule Ampule.Machine do
   defp range_part("step", _first, _last, step), do: {:ok, step}
   defp range_part(_name, _first, _last, _step), do: :error
 
+  # What a division costs beyond its step, in a run that can hold whole
+  # numbers of more than 1,024 bits.
+  defp quotient_cost(a, b, m) when wide(m) and not is_small(a), do: Walk.quotient_cost(a, b)
+  defp quotient_cost(_a, _b, _m), do: 0
+
   defp order(:<, a, b), do: a < b
   defp order(:<=, a, b), do: a <= b
   defp order(:>, a, b), do: a > b
   defp order(:>=, a, b), do: a >= b
 
+  # The limit is not turned around for this: it can have 8 KB, and making
+  # it anew for every sum took 0.8 µs.
   defp whole(result, m) do
-    limit = integer_limit(m)
-
-    if result < limit and result > -limit,
+    if abs(result) < integer_limit(m),
       do: {:ok, result},
       else: {:error, :number_too_large, []}
+  end
+
+  # The same for work that cost more than its step.
+  defp whole(result, cost, m) do
+    if abs(result) < integer_limit(m),
+      do: {:ok, result, cost},
+      else: {:error, :number_too_large, [], cost}
   end
 
   # Arithmetic with a float in it. The BEAM raises when the result does not fit
@@ -1762,6 +1843,19 @@ defmodule Ampule.Machine do
 
   # A value inside "...": the text and what making it cost.
   defp as_text(value, _m) when is_binary(value), do: {:ok, value, 0}
+
+  # The digits of a whole number of more than 1,024 bits cost what
+  # Integer.to_string/1 costs: writing them is work for the square of their
+  # number, 1.6 ms for a number of 65,536 bits.
+  defp as_text(value, m) when wide(m) and is_integer(value) and not is_small(value) do
+    {_shared, limits} = door(m)
+
+    case Walk.length_cost(value) do
+      0 -> {:ok, Integer.to_string(value), 0}
+      _long -> digits(Digits.text(value, "\#{}", limits))
+    end
+  end
+
   defp as_text(value, _m) when is_integer(value), do: {:ok, Integer.to_string(value), 0}
   defp as_text(value, _m) when is_float(value), do: {:ok, Float.to_string(value), 0}
   defp as_text(nil, _m), do: {:ok, "", 0}
@@ -1775,4 +1869,9 @@ defmodule Ampule.Machine do
   end
 
   defp as_text(_value, _m), do: :none
+
+  # What Integer.to_string/1 gave, as a text with values in it takes it: a
+  # call that is refused has cost nothing.
+  defp digits({:ok, text, cost}), do: {:ok, text, cost}
+  defp digits({:error, reason, values}), do: {:error, reason, values, 0}
 end

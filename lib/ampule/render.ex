@@ -21,6 +21,7 @@ defmodule Ampule.Render do
   alias Ampule.Function
   alias Ampule.Pattern
   alias Ampule.Symbol
+  alias Ampule.Walk
 
   # How deep the parts of a value are shown: "..." stands for what is deeper.
   # Every level has work that makes no text, such as putting the keys of a
@@ -39,20 +40,22 @@ defmodule Ampule.Render do
   @doc ~S"""
   The same, with the room that the value took: the characters of the text, and
   what a look into a large map takes (see below). It is `budget` for a text that
-  was cut. A caller that charges for the text charges by this.
+  was cut, and more than that when the cut is in a whole number of more than
+  1,024 bits: finding the first digits of one takes room as well (see below). A
+  caller that charges for the text charges by this.
   """
   @spec measured(term, pos_integer, Exposed.shared()) :: {String.t(), non_neg_integer}
   def measured(value, budget, shared)
       when is_integer(budget) and budget > 0 and is_map(shared) do
     {iodata, left} = render(value, budget, {shared, @deep})
-    {IO.iodata_to_binary(iodata), if(left < 0, do: budget, else: budget - left)}
+    {IO.iodata_to_binary(iodata), if(left < 0, do: budget - 1 - left, else: budget - left)}
   end
 
   # The second part of what comes back is the room that is left. -1 says that
-  # the text was cut. The third argument is what the dialect shares, and how
-  # many levels of parts can still be shown.
-  defp render(value, left, _shared) when is_integer(value),
-    do: cut(Integer.to_string(value), left)
+  # the text was cut, and a number below it that the cut took that much room
+  # besides. The third argument is what the dialect shares, and how many
+  # levels of parts can still be shown.
+  defp render(value, left, _shared) when is_integer(value), do: numbers([value], left)
 
   defp render(value, left, _shared) when is_float(value), do: cut(float(value), left)
 
@@ -157,17 +160,59 @@ defmodule Ampule.Render do
   # As Elixir shows it: an empty range that counts up says so with its step.
   defp render(%Range{first: first, last: last, step: 1}, left, _shared)
        when is_integer(first) and is_integer(last) and first <= last,
-       do: cut("#{first}..#{last}", left)
+       do: numbers([first, "..", last], left)
 
   defp render(%Range{first: first, last: last, step: step}, left, _shared)
        when is_integer(first) and is_integer(last) and is_integer(step),
-       do: cut("#{first}..#{last}//#{step}", left)
+       do: numbers([first, "..", last, "//", step], left)
 
   # Parts that are too deep in a value to be shown.
   defp render(value, left, {_shared, 0}) when is_list(value) or is_tuple(value) or is_map(value),
     do: cut("...", left)
 
   defp render(_value, left, _shared), do: cut("#Value", left)
+
+  # Whole numbers, and the texts that stand between them. What comes after
+  # the place of the cut is not made into text at all.
+  defp numbers(parts, left) do
+    {texts, _size, work} =
+      Enum.reduce(parts, {[], 0, 0}, fn
+        _part, {_texts, size, _work} = done when size > left ->
+          done
+
+        part, {texts, size, work} when is_binary(part) ->
+          {[part | texts], size + byte_size(part), work}
+
+        part, {texts, size, work} ->
+          {text, more} = digits(part, left)
+          {[text | texts], size + byte_size(text), work + more}
+      end)
+
+    {shown, left} = cut(IO.iodata_to_binary(:lists.reverse(texts)), left)
+    {shown, left - work}
+  end
+
+  # The digits of a whole number, and the room that making them took beyond
+  # their own.
+  #
+  # Writing a number out is work for the square of its digits: 1.6 ms for a
+  # number of 65,536 bits, of which a report shows 60 digits. So a number of
+  # more than 1,024 bits that there is no room for is not written out. Its first
+  # digits are what is left of it when it is divided by a power of ten, which
+  # is 0.2 ms at the most. That work takes room as if it were text: a character
+  # for every 2 bytes of the number.
+  defp digits(value, left) do
+    bytes = Walk.whole_bytes(value)
+    # The number has 2 digits more than this at the least: a byte is 2.408 digits.
+    skip = div((bytes - 1) * 24_082, 10_000) - max(left, 1) - 1
+
+    if bytes > 128 and skip > 0 do
+      first = Integer.to_string(div(abs(value), Integer.pow(10, skip)))
+      {if(value < 0, do: "-" <> first, else: first), div(bytes, 2)}
+    else
+      {Integer.to_string(value), 0}
+    end
+  end
 
   defp cut(text, left) when byte_size(text) <= left, do: {text, left - byte_size(text)}
 
@@ -192,7 +237,7 @@ defmodule Ampule.Render do
   defp items([item | rest], left, show, shown) do
     case show.(item, left) do
       # What was cut says so itself, and nothing after it is shown.
-      {text, -1} -> {join([text | shown]), -1}
+      {text, left} when left < 0 -> {join([text | shown]), left}
       {text, left} -> items(rest, max(left - 2, 0), show, [text | shown])
     end
   end
@@ -207,8 +252,8 @@ defmodule Ampule.Render do
       nil ->
         {key_text, left} = render(key, left, shared)
 
-        if left == -1,
-          do: {key_text, -1},
+        if left < 0,
+          do: {key_text, left},
           else: after_key([key_text, " => "], value, left - 4, shared)
 
       name ->

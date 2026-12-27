@@ -124,6 +124,123 @@ defmodule Ampule.Walk do
     end
   end
 
+  # The largest whole number that the BEAM keeps in the place of a value.
+  @small 0x7FFFFFFFFFFFFFF
+
+  @doc ~S"""
+  Whether a whole number is small: one of fewer than 60 bits, which the BEAM
+  keeps in the place of a value. Work on such a number is no work on memory,
+  and a guard asks nothing about a number sooner than this.
+  """
+  defguard is_small(number) when is_integer(number) and number <= @small and number >= -@small
+
+  @doc ~S"""
+  The bytes of a whole number: 8 for one that fits in a word of the machine,
+  and its own bytes for a larger one. The BEAM knows them without counting.
+  """
+  @spec whole_bytes(integer) :: pos_integer
+  def whole_bytes(number) when is_small(number), do: 8
+
+  def whole_bytes(number) when is_integer(number) do
+    # Written out, a number has its bytes and 4 more, or 7 more when it has
+    # over 255 bytes. The BEAM knows that size without counting: asking for it
+    # takes 10 ns, which is what comparing two such numbers takes.
+    case :erlang.external_size(number) do
+      size when size <= 12 -> 8
+      size when size <= 259 -> size - 4
+      size -> size - 7
+    end
+  end
+
+  # The bytes of a whole number of 1,024 bits. Work on a number of that size
+  # or less costs nothing beyond its step, whatever the limit for numbers is.
+  @plain 128
+
+  @doc ~S"""
+  What work that goes through a whole number once costs beyond a step, as
+  taking its sign away does: a step for every 128 bytes of a number of more
+  than 1,024 bits, and nothing for a smaller one.
+
+  The limit `:integer_bits` can be 64 times what it is by default, and work on
+  a number takes the time that its size says. A number of 65,536 bits has 8 KB:
+  the BEAM adds two of them in a microsecond, multiplies two of half that size
+  in 62 µs, and divides one by a number of 9 bytes in 950 µs. At a step each,
+  a run did such work at 15 µs a step. Measured, the costs here keep it under
+  0.15 µs a step for numbers of every size.
+
+  A script that only has numbers of 1,024 bits or fewer pays nothing of this,
+  with any limit.
+  """
+  @spec length_cost(integer) :: non_neg_integer
+  def length_cost(number) when is_integer(number), do: long(whole_bytes(number))
+
+  @doc "The same for `+` and `-`, by the longer of the two numbers."
+  @spec sum_cost(integer, integer) :: non_neg_integer
+  def sum_cost(a, b) when is_integer(a) and is_integer(b),
+    do: long(max(whole_bytes(a), whole_bytes(b)))
+
+  defp long(bytes) when bytes <= @plain, do: 0
+  defp long(bytes), do: bsr(bytes, 7)
+
+  @doc ~S"""
+  What multiplying two whole numbers costs beyond a step, when one of them has
+  more than 1,024 bits: what `length_cost/1` says for the longer one, and a
+  step for every 8,192 in the product of their sizes in bytes.
+
+  The BEAM takes 0.02 ns for each of those at the most, which is with a long
+  number and a short one. Two long ones take it less.
+  """
+  @spec product_cost(integer, integer) :: non_neg_integer
+  def product_cost(a, b) when is_integer(a) and is_integer(b) do
+    one = whole_bytes(a)
+    other = whole_bytes(b)
+
+    case long(max(one, other)) do
+      0 -> 0
+      length -> length + bsr(one * other, 13)
+    end
+  end
+
+  @doc ~S"""
+  What `div` and `rem` cost beyond a step, when the number that is divided
+  has more than 1,024 bits: what `length_cost/1` says for it, and a step for
+  every 4,096 in the product of its size and the size of the quotient, both in
+  bytes. The quotient has the bytes that the first number has more than the
+  second, and one.
+
+  The BEAM takes up to 0.04 ns for each of those. That is with a second number
+  that is nearly as long as the first. A second number of 2 to 7 words takes
+  it 0.014 ns, however short the number is: the time follows the square of the
+  first number then. The BEAM divides faster by a second number between those,
+  of 8 words and more, and that costs the same here: one cost holds for all
+  of them, and the slowest sets it. Only a second number of one word is divided
+  by in one go through the first, and costs by its length alone.
+  """
+  @spec quotient_cost(integer, integer) :: non_neg_integer
+  def quotient_cost(a, b) when is_small(a) and is_integer(b), do: 0
+
+  def quotient_cost(a, b) when is_integer(a) and is_integer(b),
+    do: quotient(whole_bytes(a), whole_bytes(b))
+
+  @doc ~S"""
+  What counting the numbers of a range costs beyond a step, and asking whether
+  a number is one of them. Both divide the length of the range by its step, so
+  it is what `quotient_cost/2` says for the longer end of the range and the
+  step.
+  """
+  @spec range_cost(integer, integer, integer) :: non_neg_integer
+  def range_cost(first, last, step) when is_small(first) and is_small(last) and is_integer(step),
+    do: 0
+
+  def range_cost(first, last, step) when is_integer(first) and is_integer(last),
+    do: quotient(max(whole_bytes(first), whole_bytes(last)), whole_bytes(step))
+
+  defp quotient(bytes, _other) when bytes <= @plain, do: 0
+  defp quotient(bytes, 8), do: bsr(bytes, 7)
+
+  defp quotient(bytes, other),
+    do: bsr(bytes, 7) + 1 + bsr(bytes * (max(bytes - other, 0) + 1), 12)
+
   @doc ~S"""
   The parts of a range: 1, and the parts of its three whole numbers. That is 4
   for a range of numbers that each fill no more than a word of the machine.

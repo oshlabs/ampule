@@ -494,6 +494,13 @@ defmodule Ampule.Library.Enum do
                list of them costs a step for every 64 bytes of the numbers besides, and one
                call makes no more of them than the limit `:value_bytes` has room for: 6,898
                numbers of 1,024 bits with the default limits.
+
+               Counting a range, or finding one of its numbers by its place, is a division
+               of its length by its step. With numbers of more than 1,024 bits that costs
+               by their sizes, as every function of the library does that is given such
+               numbers: `Ampule.Library` has the costs. `Enum.sum/1` multiplies the number
+               of numbers by the sum of the first and the last besides, which costs a step
+               for every 8,192 in the product of the bytes of the two.
                """,
                @table
              )
@@ -677,8 +684,14 @@ defmodule Ampule.Library.Enum do
 
   def call(:sum, [range], limits) when is_range(range) do
     size = Range.size(range)
-    last = range.first + (size - 1) * range.step
-    Tools.whole(div(size * (range.first + last), 2), limits)
+    ends = 2 * range.first + (size - 1) * range.step
+    product = size * ends
+    # The count of the numbers is multiplied by the sum of the first and the
+    # last, and halved. With numbers of more than 1,024 bits that costs what
+    # `*` and `div` cost a script: see Walk.product_cost/2.
+    cost = Walk.product_cost(size, ends) + Walk.quotient_cost(product, 2)
+
+    with {:ok, sum} <- Tools.whole(div(product, 2), limits), do: {:ok, sum, cost}
   end
 
   def call(:sum, [enumerable], limits) do
@@ -1002,8 +1015,13 @@ defmodule Ampule.Library.Enum do
   defp columns([], done, rows, cost, _limits), do: {:ok, :lists.reverse(done), rows || 0, cost}
 
   defp columns([range | rest], done, rows, cost, limits) when is_range(range) do
-    count = min(Range.size(range), Tools.most(limits) + 1)
-    columns(rest, [range | done], min(rows || count, count), cost, limits)
+    # Counting a range is a division of its numbers: see Walk.range_cost/3.
+    cost = cost + Walk.range_cost(range.first, range.last, range.step)
+
+    with :ok <- worked(cost, "Enum.zip", limits) do
+      count = min(Range.size(range), Tools.most(limits) + 1)
+      columns(rest, [range | done], min(rows || count, count), cost, limits)
+    end
   end
 
   defp columns([enumerable | rest], done, rows, cost, limits) do
