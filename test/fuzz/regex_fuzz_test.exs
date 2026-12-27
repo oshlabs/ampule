@@ -127,7 +127,7 @@ defmodule Ampule.RegexFuzzTest do
   # where there is one, a place in the pattern.
   defp compiled(source, modifiers) do
     case Pattern.compile(source, modifiers) do
-      {:ok, %Pattern{} = pattern} ->
+      {:ok, %Pattern.Compiled{} = pattern} ->
         {:ok, pattern}
 
       {:error, {place, message, hint}}

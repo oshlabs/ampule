@@ -79,6 +79,7 @@ defmodule Ampule.Machine do
   alias Ampule.Exposed
   alias Ampule.Function
   alias Ampule.Library.Kernel, as: Shown
+  alias Ampule.Library.Regex, as: Patterns
   alias Ampule.Limits
   alias Ampule.Symbol
   alias Ampule.Walk
@@ -87,8 +88,9 @@ defmodule Ampule.Machine do
   # the functions, the first whole number that is too large, the limits on the
   # depth of calls, the size of a value and the parts of a comparison, what a
   # call of a command needs (what the dialect shares, which is its vocabulary by
-  # name and its structs by module, and all the limits), and the values of the
-  # context.
+  # name and its structs by module, and all the limits), the values of the
+  # context, and two tables of the program: its patterns as the matcher walks
+  # them, and what each of its commands is called by.
   defmacrop node_at(m, id) do
     quote do: :erlang.element(unquote(id) + 1, :erlang.element(1, unquote(m)))
   end
@@ -105,6 +107,11 @@ defmodule Ampule.Machine do
   defmacrop context(m), do: quote(do: :erlang.element(8, unquote(m)))
   defmacrop choice(m), do: quote(do: :erlang.element(9, unquote(m)))
   defmacrop library_from(m), do: quote(do: :erlang.element(10, unquote(m)))
+  defmacrop patterns(m), do: quote(do: :erlang.element(11, unquote(m)))
+
+  defmacrop command_at(m, number) do
+    quote do: :erlang.element(unquote(number) + 1, :erlang.element(12, unquote(m)))
+  end
 
   @typedoc ~S"""
   Where a run stands between two steps.
@@ -142,7 +149,7 @@ defmodule Ampule.Machine do
   @spec start(tuple, non_neg_integer) ::
           {:eval, node :: non_neg_integer, env :: map, continuation :: list,
            depth :: non_neg_integer}
-  def start({_nodes, functions, _library, _names}, index \\ 0) do
+  def start({_nodes, functions, _library, _names, _tables}, index \\ 0) do
     {0, [{[], nil, body}]} = elem(functions, index)
     {:eval, body, %{}, if(index == 0, do: [], else: [{:block, index}]), 0}
   end
@@ -156,7 +163,11 @@ defmodule Ampule.Machine do
   @spec handle(tuple, term, tuple) ::
           {:eval, node :: non_neg_integer, env :: map, continuation :: list,
            depth :: non_neg_integer}
-  def handle({_nodes, functions, _library, _names}, value, {:took, index, _, _, _} = took) do
+  def handle(
+        {_nodes, functions, _library, _names, _tables},
+        value,
+        {:took, index, _, _, _} = took
+      ) do
     case elem(functions, index) do
       {0, [{[], nil, body}]} -> {:eval, body, %{}, [took], 0}
       {1, [{[:pany], nil, body}]} -> {:eval, body, %{}, [took], 0}
@@ -171,12 +182,18 @@ defmodule Ampule.Machine do
   last operation cost more than was left.
   """
   @spec run(tuple, Limits.t(), map, state, integer) :: result
-  def run({nodes, functions, library, names}, %Limits{} = limits, context, state, steps)
+  def run(
+        {nodes, functions, library, names, {patterns, commands, _effects}},
+        %Limits{} = limits,
+        context,
+        state,
+        steps
+      )
       when is_integer(steps) and is_map(context) do
     m =
       {nodes, functions, bsl(1, limits.integer_bits), limits.call_depth, limits.value_bytes,
        limits.compare_parts, {names, limits}, context, limits.compare_parts + limits.source_bytes,
-       elem(library, 0)}
+       elem(library, 0), patterns, commands}
 
     case state do
       {:eval, id, env, k, depth} -> eval(id, env, k, steps, depth, m)
@@ -290,10 +307,10 @@ defmodule Ampule.Machine do
   defp node(id, env, k, gas, depth, m, {:interp, [first | rest]}),
     do: eval(first, env, [{:interp, id, rest, [], 0} | k], gas, depth, m)
 
-  defp node(id, env, k, gas, depth, m, {:command, spec, []}),
-    do: command(spec, [], env, k, gas, depth, m, id)
+  defp node(id, env, k, gas, depth, m, {:command, number, []}),
+    do: command(number, [], env, k, gas, depth, m, id)
 
-  defp node(id, env, k, gas, depth, m, {:command, _spec, [first | rest]}),
+  defp node(id, env, k, gas, depth, m, {:command, _number, [first | rest]}),
     do: eval(first, env, [{:cargs, id, rest, []} | k], gas, depth, m)
 
   defp node(id, env, k, gas, depth, m, {:lib, called, []}),
@@ -302,10 +319,10 @@ defmodule Ampule.Machine do
   defp node(id, env, k, gas, depth, m, {:lib, _called, [first | rest]}),
     do: eval(first, env, [{:largs, id, rest, []} | k], gas, depth, m)
 
-  defp node(id, env, k, gas, depth, _m, {:effect, _spec, []}),
+  defp node(id, env, k, gas, depth, _m, {:effect, _number, []}),
     do: {:effect, id, [], env, k, depth, gas}
 
-  defp node(id, env, k, gas, depth, m, {:effect, _spec, [first | rest]}),
+  defp node(id, env, k, gas, depth, m, {:effect, _number, [first | rest]}),
     do: eval(first, env, [{:eargs, id, rest, []} | k], gas, depth, m)
 
   # @name
@@ -360,8 +377,8 @@ defmodule Ampule.Machine do
     do: cont(value, caller_env, k, gas, depth - 1, m)
 
   defp cont(value, env, [{:cargs, id, [], values} | k], gas, depth, m) do
-    {:command, spec, _args} = node_at(m, id)
-    command(spec, :lists.reverse(values, [value]), env, k, gas, depth, m, id)
+    {:command, number, _args} = node_at(m, id)
+    command(number, :lists.reverse(values, [value]), env, k, gas, depth, m, id)
   end
 
   defp cont(value, env, [{:cargs, id, [next | rest], values} | k], gas, depth, m),
@@ -633,11 +650,12 @@ defmodule Ampule.Machine do
     do: {:error, :not_a_function, [other], {id, env, k}, gas}
 
   # A call of a command of the dialect: the code of the host runs, between two
-  # steps of the script.
-  defp command(spec, args, env, k, gas, depth, m, id) do
+  # steps of the script. The node has the number of the command in the commands
+  # of the program.
+  defp command(number, args, env, k, gas, depth, m, id) do
     {names, limits} = door(m)
 
-    case Command.call(spec, args, names, limits) do
+    case Command.call(command_at(m, number), args, names, limits) do
       {:ok, value, cost} -> cont(value, env, k, gas - cost, depth, m)
       {:error, reason, values, cost} -> {:error, reason, values, {id, env, k}, gas - cost}
     end
@@ -650,11 +668,21 @@ defmodule Ampule.Machine do
     {shared, limits} = door(m)
 
     # The two functions that show a value show a struct of the host as its
-    # dialect says, so they are given what the dialect shares.
+    # dialect says, so they are given what the dialect shares. And a function
+    # that works with a regular expression is given the patterns of the
+    # program: a run holds how a pattern is written, and the program has what
+    # the matcher walks.
     result =
-      if module == Shown and function in [:to_string, :inspect],
-        do: Shown.show(function, args, shared, limits),
-        else: module.call(function, args, limits)
+      cond do
+        module == Patterns ->
+          Patterns.call(function, args, limits, patterns(m))
+
+        module == Shown and function in [:to_string, :inspect] ->
+          Shown.show(function, args, shared, limits)
+
+        true ->
+          module.call(function, args, limits)
+      end
 
     case result do
       {:ok, value} -> cont(value, env, k, gas, depth, m)

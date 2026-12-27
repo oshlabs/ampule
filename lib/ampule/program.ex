@@ -109,7 +109,9 @@ defmodule Ampule.Program do
   ]
 
   @typedoc "The code of a program. A host must not rely on what is inside."
-  @opaque code :: {nodes :: tuple, functions :: tuple, library :: tuple, names :: map}
+  @opaque code ::
+            {nodes :: tuple, functions :: tuple, library :: tuple, names :: map,
+             tables :: {patterns :: tuple, commands :: tuple, effects :: tuple}}
 
   @typedoc "What error reports need: places in the text and names. A host must not rely on what is inside."
   @opaque debug :: map
@@ -798,7 +800,7 @@ defmodule Ampule.Program do
 
   """
   @spec entries(t) :: [atom | {atom, String.t() | integer | atom | Ampule.Symbol.t()}]
-  def entries(%__MODULE__{code: {_nodes, _functions, layout, shared}, dialect: dialect}) do
+  def entries(%__MODULE__{code: {_nodes, _functions, layout, shared, _tables}, dialect: dialect}) do
     blocks = elem(layout, 3)
     known = Map.new(dialect.entries, &{Atom.to_string(&1.name), &1.name})
 
@@ -821,7 +823,7 @@ defmodule Ampule.Program do
   # the host names as entries/1 lists it. Gives :error for a block that the
   # program does not have.
   @spec start(t, term) :: {:ok, non_neg_integer} | :error
-  def start(%__MODULE__{code: {_nodes, _functions, layout, _shared}}, entry) do
+  def start(%__MODULE__{code: {_nodes, _functions, layout, _shared, _tables}}, entry) do
     blocks = elem(layout, 3)
 
     wanted =
@@ -845,7 +847,7 @@ defmodule Ampule.Program do
   @doc false
   # The function that handles an event, by the name of the event, or nil.
   @spec handler(t, String.t()) :: non_neg_integer | nil
-  def handler(%__MODULE__{code: {_nodes, _functions, layout, _shared}}, event)
+  def handler(%__MODULE__{code: {_nodes, _functions, layout, _shared, _tables}}, event)
       when is_binary(event) do
     case layout |> elem(4) |> List.keyfind(event, 0) do
       {_event, index} -> index
@@ -854,8 +856,18 @@ defmodule Ampule.Program do
   end
 
   @doc false
-  @spec code(t) :: {nodes :: tuple, functions :: tuple, library :: tuple, names :: map}
+  @spec code(t) ::
+          {nodes :: tuple, functions :: tuple, library :: tuple, names :: map, tables :: tuple}
   def code(%__MODULE__{code: code}), do: code
+
+  @doc false
+  # What a run needs to make the request of the effect that is called at a
+  # node: the node has the number of the effect in the effects of the program.
+  @spec effect(t, non_neg_integer) :: tuple
+  def effect(%__MODULE__{code: {nodes, _functions, _library, _shared, tables}}, id) do
+    {:effect, number, _arguments} = elem(nodes, id)
+    tables |> elem(2) |> elem(number)
+  end
 
   @doc false
   @spec debug(t) :: map

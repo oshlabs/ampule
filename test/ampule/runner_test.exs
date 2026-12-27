@@ -994,7 +994,7 @@ defmodule Ampule.RunnerTest do
           "Enum.map(list, fn x -> x * 2 end) |> Enum.reduce(0, fn x, sum -> x + sum end)"
 
       program = Script.compile!(source)
-      {_nodes, _functions, layout, _shared} = Ampule.Program.code(program)
+      {_nodes, _functions, layout, _shared, _tables} = Ampule.Program.code(program)
       seen = stood(Ampule.run(program, steps: 1), program, elem(layout, 0), [])
 
       assert length(seen) > 20

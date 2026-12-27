@@ -601,7 +601,7 @@ defmodule Ampule.Test.GeneratorsTest do
   defp operations(program) do
     # The code of the library that a program calls comes after the code of its
     # script, and is not what the script wrote.
-    {nodes, functions, layout, _names} = program.code
+    {nodes, functions, layout, _names, _tables} = program.code
     {script_nodes, script_functions, library, blocks, handlers, _modules} = layout
 
     of_nodes =

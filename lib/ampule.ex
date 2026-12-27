@@ -1014,8 +1014,8 @@ defmodule Ampule do
 
   defp answered(run, admitted, slice) do
     {{:wait, id, env, k, depth}, debt} = Run.kept(run)
-    {nodes, _functions, _library, names} = Program.code(run.program)
-    {:effect, {_name, _params, _defaults, type, _savepoint, label}, _arguments} = elem(nodes, id)
+    names = elem(Program.code(run.program), 3)
+    {_name, _params, _defaults, type, _savepoint, label} = Program.effect(run.program, id)
 
     case admitted do
       {:ok, value, parts} ->
@@ -1634,8 +1634,7 @@ defmodule Ampule do
 
   # The name of the effect that is called at a node, and its name for messages.
   defp effect(program, id) do
-    {nodes, _functions, _library, _names} = Program.code(program)
-    {:effect, {name, _params, _defaults, _type, _savepoint, label}, _arguments} = elem(nodes, id)
+    {name, _params, _defaults, _type, _savepoint, label} = Program.effect(program, id)
     {name, label}
   end
 
@@ -1716,8 +1715,7 @@ defmodule Ampule do
   # checked against their types as well, and a step for every 4 parts of what
   # the run holds, which are only counted.
   defp finish({:effect, id, values, env, k, depth, left}, run, steps) do
-    {nodes, _functions, _library, _names} = Program.code(run.program)
-    {:effect, {name, params, defaults, _type, savepoint, label}, _arguments} = elem(nodes, id)
+    {name, params, defaults, _type, savepoint, label} = Program.effect(run.program, id)
     cap = run.limits.value_parts
     place = {id, env, k}
 
@@ -1782,7 +1780,7 @@ defmodule Ampule do
   # The name of the function that a call names, and whether it is a function of
   # the library. A function value has no name.
   defp callee(program, {id, _env, _k}) do
-    {nodes, _functions, layout, _vocabulary} = Program.code(program)
+    {nodes, _functions, layout, _vocabulary, _tables} = Program.code(program)
     script_functions = elem(layout, 1)
 
     case elem(nodes, id) do
@@ -1819,7 +1817,7 @@ defmodule Ampule do
   # over. The last frame of the continuation says which, and it is the same
   # frame for as long as a call of the machine lasts.
   defp last_statement(run) do
-    {nodes, functions, _library, _names} = Program.code(run.program)
+    {nodes, functions, _library, _names, _tables} = Program.code(run.program)
 
     {index, k} =
       case List.last(continuation(Run.kept(run))) do

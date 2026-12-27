@@ -46,7 +46,7 @@ fn x -> x + a + c end|)
   test "a state that the machine did not make ends as an error of fixed size, not as an exception" do
     program = compile!("x = 1\nx + 2")
     big = String.duplicate("x", 100_000)
-    {nodes, _functions, _library, _names} = program.code
+    {nodes, _functions, _library, _names, _tables} = program.code
     variable = Enum.find_index(Tuple.to_list(nodes), &match?({:var, _slot}, &1))
 
     for state <- [

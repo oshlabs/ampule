@@ -467,7 +467,7 @@ defmodule Ampule.BranchesTest do
       # The program does not grow by the number of the arguments with each one.
       parameters = Enum.map_join(1..255, ", ", &"a#{&1}")
       source = "def g(#{parameters}), do: a1\n" <> String.duplicate("h = &g/255\n", 100)
-      {nodes, _functions, _library, _names} = compile!(source).code
+      {nodes, _functions, _library, _names, _tables} = compile!(source).code
 
       assert tuple_size(nodes) < 1_000
     end

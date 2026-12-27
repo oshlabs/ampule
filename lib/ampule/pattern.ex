@@ -1,59 +1,47 @@
 defmodule Ampule.Pattern do
   @moduledoc false
-  # A regular expression of a script, compiled for the matcher of Ampule.
+  # A regular expression of a script.
   #
   # A pattern from a script never reaches the regular expression engine of the
   # BEAM: that engine tries one way after the other, and some patterns make it
-  # try for longer than anything else in a run may take. This is the pattern as
-  # the matcher of Ampule.Pattern.Matcher walks it, which follows all the ways
-  # side by side and so takes a time that grows in a straight line with the
-  # text. The price is that a pattern cannot ask for the text that a group
-  # matched (a backreference), and cannot look ahead or behind.
+  # try for longer than anything else in a run may take. A pattern is compiled
+  # for the matcher of Ampule.Pattern.Matcher, which follows all the ways side
+  # by side and so takes a time that grows in a straight line with the text.
+  # The price is that a pattern cannot ask for the text that a group matched
+  # (a backreference), and cannot look ahead or behind.
   #
   # The value is sealed: no operation of the language looks inside one or
   # makes one, apart from ~r.
   #
   # A pattern without the modifier u works on bytes, as it does in Elixir, and
   # one with it on characters.
+  #
+  # ## The value, and what the matcher walks
+  #
+  # What a run holds of a pattern is how it is written: its text and its
+  # modifiers. What the matcher walks, an Ampule.Pattern.Compiled, is kept by
+  # the program, once for every pattern that is written in the script, and a
+  # search takes it from there (find/2).
+  #
+  # So a pattern weighs in a run what Ampule.Walk counts for it, however many
+  # variables and elements of lists hold it. In version 0.1.0 a run held the
+  # instructions themselves. In memory every holder pointed to the one term of
+  # the program. A copy has no such sharing: a run that waited with a list of
+  # 600 patterns, of a script of 189 bytes, was 7 GB the moment it was sent to
+  # another process, and that ended the VM.
 
+  alias Ampule.Pattern.Compiled
   alias Ampule.Pattern.Matcher
   alias Ampule.Pattern.Parser
 
-  @enforce_keys [
-    :source,
-    :modifiers,
-    :code,
-    :sets,
-    :groups,
-    :names,
-    :utf,
-    :crlf,
-    :skip,
-    :anchored
-  ]
-  defstruct [:source, :modifiers, :code, :sets, :groups, :names, :utf, :crlf, :skip, :anchored]
+  @enforce_keys [:source, :modifiers]
+  defstruct [:source, :modifiers]
 
   @typedoc ~S"""
-  A compiled pattern: the text between the delimiters of `~r`, the modifiers
-  behind it, the instructions of the matcher, the sets of characters that those
-  instructions name, the number of groups that capture, the names of the groups
-  that have one, whether it works on characters, whether a carriage return and
-  a line feed together are one end of a line in it, whether a search skips the
-  place between those two, and whether it can match at the start of the text
-  only.
+  A regular expression as a run holds it: the text between the delimiters of
+  `~r`, and the modifiers behind it.
   """
-  @type t :: %__MODULE__{
-          source: binary,
-          modifiers: binary,
-          code: tuple,
-          sets: tuple,
-          groups: non_neg_integer,
-          names: [{String.t(), pos_integer}],
-          utf: boolean,
-          crlf: boolean,
-          skip: boolean,
-          anchored: boolean
-        }
+  @type t :: %__MODULE__{source: binary, modifiers: binary}
 
   @typedoc "The places of a match: a start and an end for the whole and for each group."
   @type places :: Matcher.places()
@@ -96,7 +84,7 @@ defmodule Ampule.Pattern do
 
   @doc false
   # Compiles the text of a pattern with its modifiers. It never raises.
-  @spec compile(binary, binary) :: {:ok, t} | {:error, problem}
+  @spec compile(binary, binary) :: {:ok, Compiled.t()} | {:error, problem}
   def compile(source, modifiers) when is_binary(source) and is_binary(modifiers) do
     with :ok <- sized(source),
          {:ok, flags} <- flags(modifiers),
@@ -107,7 +95,7 @@ defmodule Ampule.Pattern do
       code = [:match, {:save, 1} | body] |> :lists.reverse() |> List.to_tuple()
 
       {:ok,
-       %__MODULE__{
+       %Compiled{
          source: source,
          modifiers: modifiers,
          code: code,
@@ -212,8 +200,8 @@ defmodule Ampule.Pattern do
   # front of every / in it, and the ends of lines as \n and \r, so that it is
   # one line. This is how a pattern is shown. It is not how one is stored: with
   # the modifier x, a comment ends at the end of a line and not at \n.
-  @spec written(t) :: String.t()
-  def written(%__MODULE__{source: source, modifiers: modifiers}),
+  @spec written(t | Compiled.t()) :: String.t()
+  def written(%{source: source, modifiers: modifiers}),
     do: IO.iodata_to_binary(["~r/", written(source, []), "/", modifiers])
 
   defp written(<<?\\, ?/, rest::binary>>, acc), do: written(rest, [acc, "\\/"])
@@ -225,17 +213,62 @@ defmodule Ampule.Pattern do
   defp written(<<c, rest::binary>>, acc), do: written(rest, [acc, c])
   defp written(<<>>, acc), do: acc
 
+  # ------------------------------------------------------------ the patterns of a program
+
+  @doc false
+  # What a program keeps of the patterns that are written in it: each of them
+  # once, compiled, in the order of their texts and modifiers. Every one of
+  # them is a pattern that compile/2 takes.
+  #
+  # They are put in order, and not into a map by their texts. A script chooses
+  # those texts, and can choose them so that a map takes them all for the same
+  # until it has compared them one by one.
+  @spec table([{binary, binary}]) :: tuple
+  def table(written) when is_list(written) do
+    written
+    |> Enum.sort()
+    |> Enum.dedup()
+    |> Enum.map(fn {source, modifiers} ->
+      {:ok, compiled} = compile(source, modifiers)
+      compiled
+    end)
+    |> List.to_tuple()
+  end
+
+  @doc false
+  # The pattern of a program that is written as a value is, or nil when the
+  # program has none. `patterns` is what table/1 made. The look is a search
+  # in what is in order: a dozen comparisons for the most patterns that a
+  # program can have.
+  @spec find(tuple, t) :: Compiled.t() | nil
+  def find(patterns, %__MODULE__{source: source, modifiers: modifiers}) when is_tuple(patterns),
+    do: find(patterns, {source, modifiers}, 0, tuple_size(patterns) - 1)
+
+  defp find(patterns, written, low, high) when low <= high do
+    middle = div(low + high, 2)
+    %Compiled{source: source, modifiers: modifiers} = compiled = elem(patterns, middle)
+    there = {source, modifiers}
+
+    cond do
+      written == there -> compiled
+      written < there -> find(patterns, written, low, middle - 1)
+      true -> find(patterns, written, middle + 1, high)
+    end
+  end
+
+  defp find(_patterns, _written, _low, _high), do: nil
+
   # ------------------------------------------------------------ searching
 
   @doc false
   # The first match of a pattern in a text, in pieces of work: see
   # Ampule.Pattern.Matcher.find/6.
-  @spec first(t, binary, Matcher.state() | nil, pos_integer) ::
+  @spec first(Compiled.t(), binary, Matcher.state() | nil, pos_integer) ::
           {:match, places, non_neg_integer}
           | {:nomatch, non_neg_integer}
           | {:more, Matcher.state(), non_neg_integer}
           | {:invalid, non_neg_integer}
-  def first(%__MODULE__{} = pattern, subject, state, budget),
+  def first(%Compiled{} = pattern, subject, state, budget),
     do: Matcher.find(pattern, subject, 0, false, state, budget)
 
   @doc false
@@ -246,12 +279,12 @@ defmodule Ampule.Pattern do
   # The matches are those that the engine of the BEAM finds when it is asked
   # for all of them: behind a match that took nothing, it looks for one at the
   # same place that takes something, and only then moves on by a character.
-  @spec all(t, binary, progress | nil, pos_integer, non_neg_integer) ::
+  @spec all(Compiled.t(), binary, progress | nil, pos_integer, non_neg_integer) ::
           {:done, [places], non_neg_integer}
           | {:more, progress, non_neg_integer}
           | {:over, non_neg_integer}
           | {:invalid, non_neg_integer}
-  def all(%__MODULE__{} = pattern, subject, progress, budget, most)
+  def all(%Compiled{} = pattern, subject, progress, budget, most)
       when is_binary(subject) and is_integer(budget) and is_integer(most) do
     cond do
       is_nil(progress) -> all(pattern, subject, {0, false, [], 0, nil}, 0, budget, most)
@@ -318,14 +351,14 @@ defmodule Ampule.Pattern do
 
   # The place one character on. With the modifier s, a carriage return and a
   # line feed together are one step.
-  defp forward(%__MODULE__{crlf: true} = pattern, subject, from) do
+  defp forward(%Compiled{crlf: true} = pattern, subject, from) do
     case subject do
       <<_::binary-size(^from), ?\r, ?\n, _::binary>> -> from + 2
       _other -> forward(%{pattern | crlf: false}, subject, from)
     end
   end
 
-  defp forward(%__MODULE__{utf: true}, subject, from) do
+  defp forward(%Compiled{utf: true}, subject, from) do
     case subject do
       <<_::binary-size(^from), c::utf8, _::binary>> -> from + Matcher.width(c, true)
       _other -> from + 1
@@ -337,8 +370,8 @@ defmodule Ampule.Pattern do
   @doc false
   # The first match, for a caller that does not pause: the places, or nil.
   # :invalid is for a text that a pattern with the modifier u cannot work on.
-  @spec run(t, binary) :: {:ok, places | nil} | :invalid
-  def run(%__MODULE__{} = pattern, subject) when is_binary(subject),
+  @spec run(Compiled.t(), binary) :: {:ok, places | nil} | :invalid
+  def run(%Compiled{} = pattern, subject) when is_binary(subject),
     do: run(pattern, subject, nil)
 
   defp run(pattern, subject, state) do
@@ -352,8 +385,8 @@ defmodule Ampule.Pattern do
 
   @doc false
   # All the matches, for a caller that does not pause.
-  @spec scan(t, binary) :: {:ok, [places]} | :invalid
-  def scan(%__MODULE__{} = pattern, subject) when is_binary(subject),
+  @spec scan(Compiled.t(), binary) :: {:ok, [places]} | :invalid
+  def scan(%Compiled{} = pattern, subject) when is_binary(subject),
     do: scan(pattern, subject, nil)
 
   defp scan(pattern, subject, progress) do

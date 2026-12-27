@@ -329,10 +329,17 @@ defmodule Ampule.Verifier do
   # and together they are within what one program can have. The count stops at
   # the first pattern that is over, so no more is compiled than a program can
   # hold.
+  #
+  # A pattern that is written twice is counted once, as the program keeps it
+  # once. Those are found by putting the patterns in order: whoever wrote the
+  # stored program chose their texts, and can choose them so that a map takes
+  # them all for the same until it has compared them one by one.
   defp regexes!(nodes) do
     most = Pattern.program_instructions()
 
-    for({:regex, _source, _modifiers} = node <- nodes, uniq: true, do: node)
+    for({:regex, _source, _modifiers} = node <- nodes, do: node)
+    |> Enum.sort()
+    |> Enum.dedup()
     |> Enum.reduce(0, fn {:regex, source, modifiers}, total ->
       total = total + regex!(source, modifiers)
       if total > most, do: wrong("its patterns are too large together"), else: total

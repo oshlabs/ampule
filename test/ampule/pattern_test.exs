@@ -3,13 +3,14 @@ defmodule Ampule.PatternTest do
   use ExUnitProperties
 
   alias Ampule.Pattern
+  alias Ampule.Pattern.Compiled
   alias Ampule.Pattern.Matcher
   alias Ampule.Test.Patterns
 
   doctest Ampule.Test.Patterns
 
   defp pattern(source, modifiers \\ "") do
-    assert {:ok, %Pattern{} = pattern} = Pattern.compile(source, modifiers)
+    assert {:ok, %Compiled{} = pattern} = Pattern.compile(source, modifiers)
     pattern
   end
 
@@ -340,7 +341,7 @@ defmodule Ampule.PatternTest do
 
       # With an end, or around something that takes a character, it is a pattern.
       for source <- ["(?:a?){3}", "(a*){0,5}", "(a+)*", "(a|b)+", "(?:a*b)*"] do
-        assert %Pattern{} = pattern(source)
+        assert %Compiled{} = pattern(source)
       end
     end
 
@@ -394,7 +395,7 @@ defmodule Ampule.PatternTest do
 
       assert problem("a", "ii") == {nil, "the modifier i is written twice"}
       assert problem("a", "mxm") == {nil, "the modifier m is written twice"}
-      assert %Pattern{modifiers: "xmsiu"} = pattern("a", "xmsiu")
+      assert %Compiled{modifiers: "xmsiu"} = pattern("a", "xmsiu")
     end
   end
 
@@ -421,7 +422,7 @@ defmodule Ampule.PatternTest do
   describe "the limits of a pattern" do
     test "its text" do
       assert Pattern.source_bytes() == 256
-      assert %Pattern{} = pattern(String.duplicate("a", 256))
+      assert %Compiled{} = pattern(String.duplicate("a", 256))
 
       assert problem(String.duplicate("a", 257)) ==
                {nil, "a pattern is 256 bytes long at the most, and this one has 257"}
@@ -447,7 +448,7 @@ defmodule Ampule.PatternTest do
                {nil,
                 "this pattern has 60 groups and needs 1,183 instructions, which is too much together"}
 
-      assert %Pattern{groups: 60} = pattern(String.duplicate("(a)", 60) <> "a{100}")
+      assert %Compiled{groups: 60} = pattern(String.duplicate("(a)", 60) <> "a{100}")
     end
 
     test "all the patterns of a program together" do

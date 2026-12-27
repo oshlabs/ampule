@@ -7,6 +7,7 @@ defmodule Ampule.Library.Regex do
   alias Ampule.Library.Tools
   alias Ampule.Limits
   alias Ampule.Pattern
+  alias Ampule.Pattern.Compiled
   alias Ampule.Pattern.Matcher
   alias Ampule.Walk
 
@@ -281,29 +282,53 @@ defmodule Ampule.Library.Regex do
   @spec __internal__() :: keyword(pos_integer)
   def __internal__, do: @internal
 
-  @doc false
-  @spec call(atom, [term], Limits.t()) :: Tools.result()
-  def call(:source, [%Pattern{source: source}], _limits), do: {:ok, source}
-
-  def call(:names, [%Pattern{names: names}], _limits),
-    do: {:ok, names |> Enum.map(&elem(&1, 0)) |> Enum.sort(), length(names)}
-
-  def call(function, arguments, _limits), do: Library.refuse("Regex", function, arguments)
+  @internal_names Map.new(@internal, fn {name, _arity} -> {name, true} end)
 
   @doc false
+  # What the machine calls: the functions of the table that are written in
+  # Elixir, and those that the script of this module calls as
+  # Ampule.regex_first and so on.
+  #
+  # `patterns` are the patterns of the program, as Ampule.Pattern.table/1 made
+  # them. A regular expression among the arguments says how one of them is
+  # written, and what the matcher walks is taken from the program.
+  @spec call(atom, [term], Limits.t(), tuple) :: Tools.result()
+  def call(:source, [%Pattern{source: source}], _limits, _patterns), do: {:ok, source}
+
+  def call(:names, [%Pattern{} = regex], _limits, patterns) do
+    case Pattern.find(patterns, regex) do
+      %Compiled{names: names} ->
+        {:ok, names |> Enum.map(&elem(&1, 0)) |> Enum.sort(), length(names)}
+
+      nil ->
+        foreign("Regex.names", regex)
+    end
+  end
+
+  def call(function, arguments, limits, patterns) when is_map_key(@internal_names, function),
+    do: internal(function, arguments, limits, patterns)
+
+  def call(function, arguments, _limits, _patterns),
+    do: Library.refuse("Regex", function, arguments)
+
+  # The error for a regular expression that the program does not have. A run
+  # holds no such value: only ~r makes one, and what ~r writes is in the
+  # program.
+  defp foreign(name, regex),
+    do: {:error, :bad_argument, [name, "a regular expression that this script writes", regex]}
+
   # The functions that the script of this module calls as Ampule.regex_first
   # and so on. A stored program can call them with anything, so each looks at
   # all that it is given: a match that the script hands back is checked against
   # the text before a piece is taken out of it.
-  @spec internal(atom, [term], Limits.t()) :: Tools.result()
-  def internal(:regex?, [value], _limits), do: {:ok, is_struct(value, Pattern)}
+  defp internal(:regex?, [value], _limits, _patterns), do: {:ok, is_struct(value, Pattern)}
 
   # The first match, in pieces of work: the places of the match, nil, or the
   # state to call again with, in a tuple of its own.
-  def internal(:regex_first, [regex, text, name, state] = arguments, _limits)
-      when is_binary(name) do
-    with {:ok, extra} <- start(regex, text, name, state) do
-      case Pattern.first(regex, text, state, @chunk) do
+  defp internal(:regex_first, [regex, text, name, state] = arguments, _limits, patterns)
+       when is_binary(name) do
+    with {:ok, compiled, extra} <- start(regex, text, name, state, patterns) do
+      case Pattern.first(compiled, text, state, @chunk) do
         {:match, places, work} -> {:ok, places, work + extra}
         {:nomatch, work} -> {:ok, nil, work + extra}
         {:more, state, work} -> {:ok, {state}, work + extra}
@@ -314,15 +339,15 @@ defmodule Ampule.Library.Regex do
 
   # All the matches, in pieces of work: the list of their places, or what to
   # call again with, in a tuple of its own.
-  def internal(:regex_all, [regex, text, name, progress] = arguments, limits)
-      when is_binary(name) do
-    with {:ok, extra} <- start(regex, text, name, progress) do
+  defp internal(:regex_all, [regex, text, name, progress] = arguments, limits, patterns)
+       when is_binary(name) do
+    with {:ok, compiled, extra} <- start(regex, text, name, progress, patterns) do
       # A match keeps two places for the whole of it and two for each group of
       # the pattern, until the search is done. So what counts as the elements
       # that one call makes are the matches times the groups.
-      most = div(Tools.most(limits), regex.groups + 1)
+      most = div(Tools.most(limits), compiled.groups + 1)
 
-      case Pattern.all(regex, text, progress, @chunk, most) do
+      case Pattern.all(compiled, text, progress, @chunk, most) do
         {:done, matches, work} -> {:ok, matches, work + extra}
         {:more, progress, work} -> {:ok, {progress}, work + extra}
         {:over, work} -> {:error, :list_too_large, [Tools.most(limits), name], work + extra}
@@ -331,50 +356,10 @@ defmodule Ampule.Library.Regex do
     end
   end
 
-  # What Regex.run/2 gives for a match.
-  def internal(:regex_captures, [%Pattern{} = regex, text, places, name] = arguments, limits)
-      when is_binary(text) and is_binary(name) do
-    if Matcher.valid?(places, slots(regex), byte_size(text)) do
-      count = shown(places)
-
-      with :ok <- held(sum(places, count, 0), name, limits),
-           do: {:ok, texts(text, places, 0, count), count}
-    else
-      damaged(:regex_captures, arguments, 0)
-    end
-  end
-
-  # What Regex.named_captures/2 gives for a match.
-  def internal(
-        :regex_named,
-        [%Pattern{names: names} = regex, text, places, name] = arguments,
-        limits
-      )
-      when is_binary(text) and is_binary(name) do
-    if Matcher.valid?(places, slots(regex), byte_size(text)) do
-      pairs = for {group, index} <- names, do: {group, piece(text, places, index)}
-      size = pairs |> Enum.map(&byte_size(elem(&1, 1))) |> Enum.sum()
-      with :ok <- held(size, name, limits), do: {:ok, Map.new(pairs), length(names)}
-    else
-      damaged(:regex_named, arguments, 0)
-    end
-  end
-
-  # What Regex.scan/2 gives for the matches.
-  def internal(:regex_scan, [%Pattern{} = regex, text, matches, name] = arguments, limits)
-      when is_binary(text) and is_binary(name) do
-    with {:ok, count, cost} <- found(regex, text, matches, name, limits, :regex_scan, arguments),
-         pieces = matches |> Enum.map(&shown/1) |> Enum.sum(),
-         :ok <- Tools.room(count + pieces, name, limits),
-         size = matches |> Enum.map(&sum(&1, shown(&1), 0)) |> Enum.sum(),
-         :ok <- held(size, name, limits) do
-      {:ok, Enum.map(matches, &texts(text, &1, 0, shown(&1))), cost}
-    end
-  end
-
   # The options of Regex.split/3 as the function works with them: the number
   # of pieces, with 0 for any number, and whether empty pieces are left out.
-  def internal(:regex_split_options, [options, name], _limits) when is_binary(name) do
+  defp internal(:regex_split_options, [options, name], _limits, _patterns)
+       when is_binary(name) do
     with {:ok, count} when count <= 8 <- Walk.count(options, 8),
          {:ok, parts, trim} <- split_options(:lists.reverse(options), 0, false) do
       {:ok, {parts, trim}}
@@ -385,33 +370,10 @@ defmodule Ampule.Library.Regex do
     end
   end
 
-  # What Regex.split/3 gives for the matches.
-  def internal(
-        :regex_split,
-        [%Pattern{} = regex, text, matches, {parts, trim}, name] = arguments,
-        limits
-      )
-      when is_binary(text) and is_binary(name) and is_integer(parts) and parts >= 0 and
-             is_boolean(trim) do
-    with {:ok, count, cost} <- found(regex, text, matches, name, limits, :regex_split, arguments),
-         # There is one piece more than there are matches.
-         :ok <- Tools.room(count + 1, name, limits) do
-      # An empty text is one empty piece, whatever the pattern finds in it.
-      pieces =
-        cond do
-          text != "" -> split(matches, text, 0, parts, trim)
-          trim -> []
-          true -> [""]
-        end
-
-      {:ok, pieces, cost}
-    end
-  end
-
   # Whether Regex.replace/4 replaces every match, after a look at what it is
   # to put there.
-  def internal(:regex_replace_options, [options, replacement, name], _limits)
-      when is_binary(name) do
+  defp internal(:regex_replace_options, [options, replacement, name], _limits, _patterns)
+       when is_binary(name) do
     with true <- replacement?(replacement),
          {:ok, count} when count <= 8 <- Walk.count(options, 8),
          {:ok, global?} <- replace_options(:lists.reverse(options), true) do
@@ -426,13 +388,93 @@ defmodule Ampule.Library.Regex do
     end
   end
 
+  # What is made of the matches of a search works with the pattern of the
+  # program that its first argument names.
+  defp internal(function, [%Pattern{} = regex | _rest] = arguments, limits, patterns) do
+    case Pattern.find(patterns, regex) do
+      nil -> damaged(function, arguments, 0)
+      compiled -> made(function, compiled, arguments, limits)
+    end
+  end
+
+  defp internal(function, arguments, _limits, _patterns), do: damaged(function, arguments, 0)
+
+  # What Regex.run/2 gives for a match.
+  defp made(:regex_captures, compiled, [_regex, text, places, name] = arguments, limits)
+       when is_binary(text) and is_binary(name) do
+    if Matcher.valid?(places, slots(compiled), byte_size(text)) do
+      count = shown(places)
+
+      with :ok <- held(sum(places, count, 0), name, limits),
+           do: {:ok, texts(text, places, 0, count), count}
+    else
+      damaged(:regex_captures, arguments, 0)
+    end
+  end
+
+  # What Regex.named_captures/2 gives for a match.
+  defp made(
+         :regex_named,
+         %Compiled{names: names} = compiled,
+         [_regex, text, places, name] = arguments,
+         limits
+       )
+       when is_binary(text) and is_binary(name) do
+    if Matcher.valid?(places, slots(compiled), byte_size(text)) do
+      pairs = for {group, index} <- names, do: {group, piece(text, places, index)}
+      size = pairs |> Enum.map(&byte_size(elem(&1, 1))) |> Enum.sum()
+      with :ok <- held(size, name, limits), do: {:ok, Map.new(pairs), length(names)}
+    else
+      damaged(:regex_named, arguments, 0)
+    end
+  end
+
+  # What Regex.scan/2 gives for the matches.
+  defp made(:regex_scan, compiled, [_regex, text, matches, name] = arguments, limits)
+       when is_binary(text) and is_binary(name) do
+    with {:ok, count, cost} <-
+           found(compiled, text, matches, name, limits, :regex_scan, arguments),
+         pieces = matches |> Enum.map(&shown/1) |> Enum.sum(),
+         :ok <- Tools.room(count + pieces, name, limits),
+         size = matches |> Enum.map(&sum(&1, shown(&1), 0)) |> Enum.sum(),
+         :ok <- held(size, name, limits) do
+      {:ok, Enum.map(matches, &texts(text, &1, 0, shown(&1))), cost}
+    end
+  end
+
+  # What Regex.split/3 gives for the matches.
+  defp made(
+         :regex_split,
+         compiled,
+         [_regex, text, matches, {parts, trim}, name] = arguments,
+         limits
+       )
+       when is_binary(text) and is_binary(name) and is_integer(parts) and parts >= 0 and
+              is_boolean(trim) do
+    with {:ok, count, cost} <-
+           found(compiled, text, matches, name, limits, :regex_split, arguments),
+         # There is one piece more than there are matches.
+         :ok <- Tools.room(count + 1, name, limits) do
+      # An empty text is one empty piece, whatever the pattern finds in it.
+      pieces =
+        cond do
+          text != "" -> split(matches, text, 0, parts, trim)
+          trim -> []
+          true -> [""]
+        end
+
+      {:ok, pieces, cost}
+    end
+  end
+
   # What Regex.replace/4 gives for the matches and a replacement that is a text.
-  def internal(
-        :regex_replace,
-        [%Pattern{} = regex, text, matches, replacement, name] = arguments,
-        limits
-      )
-      when is_binary(text) and is_binary(replacement) and is_binary(name) do
+  defp made(
+         :regex_replace,
+         compiled,
+         [_regex, text, matches, replacement, name] = arguments,
+         limits
+       )
+       when is_binary(text) and is_binary(replacement) and is_binary(name) do
     # Reading the replacement is work for every byte of it, so that is asked
     # for before it is read.
     reading = bsr(byte_size(replacement), 1)
@@ -440,7 +482,10 @@ defmodule Ampule.Library.Regex do
     with :ok <- Tools.work(name, reading, limits),
          {:ok, parts} <- read(template(replacement, name, limits), reading),
          {:ok, count, cost} <-
-           read(found(regex, text, matches, name, limits, :regex_replace, arguments), reading),
+           read(
+             found(compiled, text, matches, name, limits, :regex_replace, arguments),
+             reading
+           ),
          work = cost + count * (length(parts) + 1) + reading,
          :ok <- Tools.charged(Tools.work(name, work, limits), reading + cost),
          size = byte_size(text) - taken(matches, 0) + filled(matches, parts, 0),
@@ -452,14 +497,15 @@ defmodule Ampule.Library.Regex do
   # What a function that replaces is called with for each of the matches: what
   # the whole of it matched and what the groups matched, as many as the
   # function has parameters.
-  def internal(
-        :regex_arguments,
-        [%Pattern{} = regex, text, matches, %Function{arity: arity}, name] = arguments,
-        limits
-      )
-      when is_binary(text) and is_binary(name) and arity in 1..8 do
+  defp made(
+         :regex_arguments,
+         compiled,
+         [_regex, text, matches, %Function{arity: arity}, name] = arguments,
+         limits
+       )
+       when is_binary(text) and is_binary(name) and arity in 1..8 do
     with {:ok, count, cost} <-
-           found(regex, text, matches, name, limits, :regex_arguments, arguments),
+           found(compiled, text, matches, name, limits, :regex_arguments, arguments),
          :ok <- Tools.room(count * (arity + 1), name, limits),
          size = matches |> Enum.map(&sum(&1, min(arity, shown(&1)), 0)) |> Enum.sum(),
          :ok <- held(size, name, limits) do
@@ -469,13 +515,15 @@ defmodule Ampule.Library.Regex do
 
   # What Regex.replace/4 gives for the matches and what a function made for
   # each of them, the last one first.
-  def internal(
-        :regex_put,
-        [%Pattern{} = regex, text, matches, made, name] = arguments,
-        limits
-      )
-      when is_binary(text) and is_binary(name) do
-    with {:ok, count, cost} <- found(regex, text, matches, name, limits, :regex_put, arguments),
+  defp made(
+         :regex_put,
+         compiled,
+         [_regex, text, matches, made, name] = arguments,
+         limits
+       )
+       when is_binary(text) and is_binary(name) do
+    with {:ok, count, cost} <-
+           found(compiled, text, matches, name, limits, :regex_put, arguments),
          {:ok, bytes} <- texts?(made, count, 0, name, arguments),
          size = byte_size(text) - taken(matches, 0) + bytes,
          :ok <- Tools.fits(size, limits) do
@@ -483,7 +531,7 @@ defmodule Ampule.Library.Regex do
     end
   end
 
-  def internal(function, arguments, _limits), do: damaged(function, arguments, 0)
+  defp made(function, _compiled, arguments, _limits), do: damaged(function, arguments, 0)
 
   # The error for what only a stored program that was changed can ask for.
   defp damaged(function, arguments, cost),
@@ -496,34 +544,44 @@ defmodule Ampule.Library.Regex do
   # What a search starts with: a regular expression and a text. A pattern with
   # the modifier u works on characters, so its text has to be made of them.
   # That is looked at once, when the search starts.
-  defp start(%Pattern{utf: utf?}, text, name, state) when is_binary(text) do
-    cost = bsr(byte_size(text), 3)
+  #
+  # Gives the pattern of the program that the regular expression names, which
+  # is what the matcher walks, and what the look at the text cost.
+  defp start(%Pattern{} = regex, text, name, state, patterns) when is_binary(text) do
+    case Pattern.find(patterns, regex) do
+      %Compiled{utf: utf?} = compiled ->
+        cost = bsr(byte_size(text), 3)
 
-    cond do
-      state != nil or not utf? ->
-        {:ok, 0}
+        cond do
+          state != nil or not utf? ->
+            {:ok, compiled, 0}
 
-      String.valid?(text) ->
-        {:ok, cost}
+          String.valid?(text) ->
+            {:ok, compiled, cost}
 
-      true ->
-        needs = "a text of valid UTF-8 for a regular expression with the modifier u"
-        {:error, :bad_argument, [name, needs, text], cost}
+          true ->
+            needs = "a text of valid UTF-8 for a regular expression with the modifier u"
+            {:error, :bad_argument, [name, needs, text], cost}
+        end
+
+      nil ->
+        foreign(name, regex)
     end
   end
 
-  defp start(regex, text, name, _state), do: Tools.refuse(name, ["regex", "text"], [regex, text])
+  defp start(regex, text, name, _state, _patterns),
+    do: Tools.refuse(name, ["regex", "text"], [regex, text])
 
-  defp slots(%Pattern{groups: groups}), do: 2 * (groups + 1)
+  defp slots(%Compiled{groups: groups}), do: 2 * (groups + 1)
 
   # The matches that a search found, as the script hands them back: no more
   # than one call can work on, each with places inside the text, and each
   # behind the one before it. Gives their number and what looking at them cost.
-  defp found(regex, text, matches, name, limits, function, arguments) do
+  defp found(compiled, text, matches, name, limits, function, arguments) do
     with {:ok, count} <- Tools.count(matches, name, limits),
-         cost = count * (regex.groups + 2),
+         cost = count * (compiled.groups + 2),
          :ok <- Tools.work(name, cost, limits) do
-      if in_order?(matches, slots(regex), byte_size(text), 0),
+      if in_order?(matches, slots(compiled), byte_size(text), 0),
         do: {:ok, count, cost},
         else: damaged(function, arguments, cost)
     end

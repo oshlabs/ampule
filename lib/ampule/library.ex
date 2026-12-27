@@ -135,9 +135,16 @@ defmodule Ampule.Library do
               {{module <> "." <> entry.name, arity}, {implementation, String.to_atom(entry.name)}}
             end)
            |> Map.merge(
+             # What the search for a regular expression calls is in the module of
+             # the regular expressions, which the machine calls with the patterns
+             # of the program.
              for {name, arity} <- Ampule.Library.Internal.__library__().functions, into: %{} do
-               {{@internal <> "." <> name, arity},
-                {Ampule.Library.Internal, String.to_atom(name)}}
+               module =
+                 if {String.to_atom(name), arity} in Ampule.Library.Regex.__internal__(),
+                   do: Ampule.Library.Regex,
+                   else: Ampule.Library.Internal
+
+               {{@internal <> "." <> name, arity}, {module, String.to_atom(name)}}
              end
            )
 

@@ -169,7 +169,7 @@ defmodule Ampule.RegularExpressionsTest do
     end
 
     test "cannot come into a script" do
-      {:ok, pattern} = Pattern.compile("a", "")
+      pattern = %Pattern{source: "a", modifiers: ""}
       dialect = %{@regex | context: [given: :any]}
       program = compile!("is_binary(@given)", dialect: dialect)
       assert {:error, error, _run} = Ampule.run(program, context: %{given: pattern})
@@ -182,8 +182,10 @@ defmodule Ampule.RegularExpressionsTest do
     test "is shown as it is written" do
       assert value(~S'inspect([~r/a\nb/x, ~r/é/u])') == ~S'[~r/a\nb/x, ~r/é/u]'
       assert message(~S'raise ~r/a/') == "raise needs a text, but this is ~r/a/"
-      {:ok, pattern} = Pattern.compile("a/b", "i")
+      pattern = %Pattern{source: "a/b", modifiers: "i"}
       assert inspect(pattern) == ~S'#Ampule.Pattern<~r/a\/b/i>'
+      {:ok, compiled} = Pattern.compile("a/b", "i")
+      assert inspect(compiled) == ~S'#Ampule.Pattern.Compiled<~r/a\/b/i>'
     end
   end
 
@@ -531,7 +533,7 @@ defmodule Ampule.RegularExpressionsTest do
 
     test "a program with a pattern that is none is refused" do
       program = compile!(~S'Regex.run(~r/(a|b)*c/, "abc")', dialect: @regex)
-      {:ok, pattern} = Pattern.compile("a", "")
+      pattern = %Pattern{source: "a", modifiers: ""}
 
       for {node, message} <- [
             {{:regex, "(", ""}, "it has a pattern that Ampule cannot work with"},

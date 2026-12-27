@@ -30,12 +30,13 @@ defmodule Ampule.Library.Internal do
   ]
 
   # The search for a regular expression in pieces, and what is made of what it
-  # finds: Ampule.Library.Regex has them.
-  @regex Library.Regex.__internal__()
-
-  @functions @functions ++ for({name, arity} <- @regex, do: {Atom.to_string(name), arity})
-
-  @regex_names Map.new(@regex, fn {name, _arity} -> {name, true} end)
+  # finds. A script cannot call these either. Ampule.Library.Regex has them,
+  # and the machine calls them there, with the patterns of the program.
+  @functions @functions ++
+               for(
+                 {name, arity} <- Library.Regex.__internal__(),
+                 do: {Atom.to_string(name), arity}
+               )
 
   @doc false
   @spec __library__() :: %{functions: [{String.t(), non_neg_integer}]}
@@ -139,9 +140,6 @@ defmodule Ampule.Library.Internal do
     do: Library.String.call(:replace, arguments, limits)
 
   def call(:string_split, arguments, limits), do: Library.String.call(:split, arguments, limits)
-
-  def call(name, arguments, limits) when is_map_key(@regex_names, name),
-    do: Library.Regex.internal(name, arguments, limits)
 
   def call(name, arguments, _limits),
     do: {:error, :bad_argument, ["Ampule.#{name}", "other arguments than these", arguments]}

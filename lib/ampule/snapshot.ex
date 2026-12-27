@@ -66,6 +66,7 @@ defmodule Ampule.Snapshot do
   alias Ampule.Function
   alias Ampule.Limits
   alias Ampule.Pattern
+  alias Ampule.Pattern.Compiled
   alias Ampule.Program
   alias Ampule.Request
   alias Ampule.Run
@@ -513,7 +514,7 @@ defmodule Ampule.Snapshot do
   defp checked(body, program, most) do
     {limits, steps, debt, effects, quotas, context, machine} = shape(decode(body))
     limits = within(limits(limits), most)
-    {nodes, _functions, layout, names} = Program.code(program)
+    {nodes, _functions, layout, names, {patterns, _commands, asks}} = Program.code(program)
     {_script_nodes, _script_functions, _names, blocks, handlers, _modules} = layout
 
     # A run holds what its script writes out, which is within the limits that
@@ -537,7 +538,8 @@ defmodule Ampule.Snapshot do
       blocks: for({_name, _key, index} <- blocks, into: %{}, do: {index, true}),
       handlers: for({_event, index} <- handlers, into: %{}, do: {index, true}),
       made: made(nodes),
-      patterns: patterns(nodes),
+      patterns: patterns,
+      asks: asks,
       bytes: max(limits.value_bytes, written.value_bytes),
       whole: bsl(1, max(limits.integer_bits, written.integer_bits)),
       depth: limits.call_depth
@@ -637,14 +639,6 @@ defmodule Ampule.Snapshot do
   # their arguments.
   defp made(nodes) do
     for {:fn, index, arity, _kept} <- Tuple.to_list(nodes), into: %{}, do: {index, arity}
-  end
-
-  # The regular expressions that the program has, by the way they are written.
-  # A run holds no others: only ~r makes one.
-  defp patterns(nodes) do
-    for {:lit, %Pattern{source: source, modifiers: modifiers} = pattern} <- Tuple.to_list(nodes),
-        into: %{},
-        do: {{source, modifiers}, pattern}
   end
 
   # The values of the context that the dialect still declares, each checked
@@ -764,7 +758,7 @@ defmodule Ampule.Snapshot do
 
   defp effect!(id, d) do
     case node!(id, d) do
-      {:effect, effect, ids} -> {effect, ids}
+      {:effect, number, ids} -> {elem(d.asks, number), ids}
       _other -> damaged("it names a node that is not a call of an effect")
     end
   end
@@ -1008,9 +1002,15 @@ defmodule Ampule.Snapshot do
   defp get({:x, source, modifiers}, left, d) do
     if d.plain, do: damaged("a struct holds a regular expression")
 
-    case d.patterns do
-      %{{^source, ^modifiers} => pattern} -> {pattern, left - 1 - bsr(byte_size(source), 3)}
-      _none -> damaged("a regular expression is not one that the program has")
+    # A run holds no other regular expressions than those of its program: only
+    # ~r makes one. The value is made of the text that the program has, so that
+    # all the values of one pattern share it.
+    case Pattern.find(d.patterns, %Pattern{source: source, modifiers: modifiers}) do
+      %Compiled{source: source, modifiers: modifiers} ->
+        {%Pattern{source: source, modifiers: modifiers}, left - 1 - bsr(byte_size(source), 3)}
+
+      nil ->
+        damaged("a regular expression is not one that the program has")
     end
   end
 

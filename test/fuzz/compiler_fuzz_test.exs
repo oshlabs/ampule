@@ -9,6 +9,8 @@ defmodule Ampule.CompilerFuzzTest do
   #     text, and nothing of the inner workings shows in it;
   #   - the same text gives the same program;
   #   - a program that it lets through runs under the rules of the interpreter;
+  #   - that program is about as large as a copy as it is in memory, so it can
+  #     be sent to another process;
   #   - and that program comes back as it was when it is stored and loaded.
   #
   # The text of a script module is text of the same sort: it comes from where
@@ -23,6 +25,7 @@ defmodule Ampule.CompilerFuzzTest do
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
   alias Ampule.Test.Host
+  alias Ampule.Test.Script
   alias Ampule.Test.Toolbox
 
   @moduletag :fuzz
@@ -95,6 +98,8 @@ defmodule Ampule.CompilerFuzzTest do
       {"the same text gave another program", fn -> again.hash != program.hash end},
       {"the same text gave other code", fn -> again.code != program.code end},
       {"the program does not run by the rules", fn -> not runs?(program) end},
+      {"the program is far larger as a copy than it is in memory",
+       fn -> not Script.light?(program) end},
       {"the program came back as another program after it was stored",
        fn -> Program.load(Program.dump(program), Toolbox) != {:ok, program} end}
     ])

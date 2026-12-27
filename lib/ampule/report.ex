@@ -384,7 +384,7 @@ defmodule Ampule.Report do
     debug = Program.debug(program)
     files = Program.texts(program)
 
-    {_nodes, _functions, layout, shared} = Program.code(program)
+    {_nodes, _functions, layout, shared, _tables} = Program.code(program)
     script_nodes = elem(layout, 0)
 
     case outside(place, script_nodes) do

@@ -29,7 +29,7 @@ defmodule Ampule.Pattern.Matcher do
 
   import Bitwise
 
-  alias Ampule.Pattern
+  alias Ampule.Pattern.Compiled
   alias Ampule.Pattern.Parser
 
   @typedoc "The places that the groups have noted: a start and an end for each, -1 for none."
@@ -51,12 +51,12 @@ defmodule Ampule.Pattern.Matcher do
   # Gives the places of the match, :nomatch, the state to go on with, or
   # :invalid for a state or a text that the matcher cannot work on. Each comes
   # with the work that was done.
-  @spec find(Pattern.t(), binary, non_neg_integer, boolean, state | nil, pos_integer) ::
+  @spec find(Compiled.t(), binary, non_neg_integer, boolean, state | nil, pos_integer) ::
           {:match, places, non_neg_integer}
           | {:nomatch, non_neg_integer}
           | {:more, state, non_neg_integer}
           | {:invalid, non_neg_integer}
-  def find(%Pattern{code: code, utf: utf?} = pattern, subject, from, retry?, state, budget)
+  def find(%Compiled{code: code, utf: utf?} = pattern, subject, from, retry?, state, budget)
       when is_binary(subject) and is_integer(from) and from >= 0 and from <= byte_size(subject) and
              is_boolean(retry?) and is_integer(budget) do
     size = byte_size(subject)

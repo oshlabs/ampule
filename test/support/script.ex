@@ -253,6 +253,84 @@ defmodule Ampule.Test.Script do
   end
 
   @doc """
+  What a term takes in bytes: in memory, and as a copy.
+
+  In memory a part that is used in several places is there once. A copy has it
+  every time: a copy is what another process gets that the term is sent to, what
+  a process is started with, and what a table keeps. So a term can be small in
+  memory and very large as a copy, and a test that has to show that something can
+  be sent looks at both. A text of more than 64 bytes is kept outside the term,
+  and is in neither number. A constant of a module takes nothing in memory, and
+  a copy has it.
+
+  ## Examples
+
+      iex> pair = List.to_tuple(Enum.to_list(1..2))
+      iex> Ampule.Test.Script.weight([pair, pair, pair])
+      {72, 120}
+
+  """
+  @spec weight(term) :: {memory :: non_neg_integer, copy :: non_neg_integer}
+  def weight(term) do
+    word = :erlang.system_info(:wordsize)
+    {:erts_debug.size_shared(term) * word, :erts_debug.flat_size(term) * word}
+  end
+
+  @doc """
+  Whether a program is about as large as a copy as it is in memory, without its
+  dialect.
+
+  The dialect is a constant of its module, which takes nothing in memory and
+  which a copy has once. The rest may be twice as large as a copy, and five
+  words more for every instruction of the patterns of the program: a pattern
+  with a count has one instruction in memory for all the times that the count
+  repeats it, and a copy has each of them. The patterns of a program have
+  20,000 instructions at the most, so that is 0.8 MB and no more.
+
+  ## Examples
+
+      iex> program = Ampule.Test.Script.compile!("x = [1, 2, 3]\\nx ++ x")
+      iex> Ampule.Test.Script.light?(program)
+      true
+
+  """
+  @spec light?(Ampule.Program.t()) :: boolean
+  def light?(%Ampule.Program{} = program) do
+    {_nodes, _functions, _library, _names, {patterns, _commands, _effects}} =
+      Ampule.Program.code(program)
+
+    instructions =
+      patterns |> Tuple.to_list() |> Enum.map(&tuple_size(&1.code)) |> Enum.sum()
+
+    {memory, copy} = weight(%{program | dialect: nil})
+    copy <= 2 * memory + 5 * :erlang.system_info(:wordsize) * instructions
+  end
+
+  @doc """
+  What a run that waits holds where it stands: the parts that were counted when
+  it came to wait, and the words that a copy of it takes.
+
+  A run that waits can be sent to another process, so a copy of what it holds
+  must be no more than a few words for each part that was counted: 16 words is
+  twice what the heaviest value takes, which is a function value in a list.
+
+  ## Examples
+
+      iex> program = Ampule.Test.Script.compile!(~S|{[1, 2, 3], ask("?")}|, dialect: Ampule.Test.Toolbox)
+      iex> {:waiting, _request, run} = Ampule.run(program, context: Ampule.Test.Toolbox.context())
+      iex> {parts, words} = Ampule.Test.Script.held(run)
+      iex> parts > 5 and words <= 16 * parts
+      true
+
+  """
+  @spec held(Ampule.Run.t()) :: {parts :: non_neg_integer, words :: non_neg_integer}
+  def held(%Ampule.Run{status: :waiting} = run) do
+    {{:wait, _id, variables, frames, _depth}, _debt} = kept = Ampule.Run.kept(run)
+    {:ok, parts} = Ampule.Snapshot.measure(variables, frames, 1_000_000_000)
+    {parts, :erts_debug.flat_size(kept)}
+  end
+
+  @doc """
   What a step of a script takes on this machine now, in nanoseconds: the best of
   a few runs of a loop that counts down. A test that holds something to the time
   that its steps stand for measures against this.

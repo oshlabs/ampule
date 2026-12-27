@@ -13,12 +13,14 @@ defmodule Ampule.MachineFuzzTest do
   #   - a run never takes many more steps than its budget;
   #   - a run that is written out and read back at its stops is the same run,
   #     and ends where the others end;
+  #   - a run that waits is small as a copy, so it can be sent to another
+  #     process;
   #   - a result is no larger than its limits let out;
   #   - no single call takes long.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  import Ampule.Test.Script, only: [compile!: 2, summary: 1, in_slices: 3, go_on: 4]
+  import Ampule.Test.Script, only: [compile!: 2, summary: 1, in_slices: 3, go_on: 4, held: 1]
 
   alias Ampule.Door
   alias Ampule.Limits
@@ -189,12 +191,25 @@ defmodule Ampule.MachineFuzzTest do
     do: stored(Ampule.continue(reloaded(run, left), steps: steps), rest, slices, left - 1)
 
   defp stored({:waiting, _request, run}, [steps | rest], slices, left) do
-    loaded = reloaded(run, left)
+    loaded = reloaded(light!(run), left)
     answer = Host.answer(loaded.request)
     stored(Ampule.resume(loaded, answer, steps: steps), rest, slices, left - 1)
   end
 
   defp stored(outcome, _rest, _slices, _left), do: outcome
+
+  # A run that waits has been measured, so it can be sent: a copy of what it
+  # holds has no more than 16 words for each part that was counted. In version
+  # 0.1.0 a value that was a pattern was counted as two parts and was megabytes
+  # as a copy.
+  defp light!(run) do
+    {parts, words} = held(run)
+
+    if words > 16 * parts,
+      do: throw({:broken, "it waits with #{parts} parts, and a copy of it has #{words} words"})
+
+    run
+  end
 
   defp reloaded(run, left) when left <= 0, do: run
 
@@ -271,6 +286,9 @@ defmodule Ampule.MachineFuzzTest do
     written = "large = 1_000_000_000_000\n[ask(\"a text of twenty bytes\"), large]"
     assert rules_of_storing(written, [integer_bits: 16, value_bytes: 8], [3, 50]) == :kept
     assert rules_of_storing("1 +", [], [3]) == :kept
+
+    assert {:waiting, _request, waits} = Ampule.run(asks, context: @context)
+    assert light!(waits) == waits
 
     assert stored_differs?({:broken, "it came back as another run"}, whole)
     assert stored_brief({:broken, "it came back as another run"}) == "it came back as another run"

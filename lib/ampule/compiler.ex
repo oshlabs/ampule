@@ -11,7 +11,10 @@ defmodule Ampule.Compiler do
   # ## Nodes
   #
   #     {:lit, value}
-  #     {:regex, source, modifiers}        ~r, becomes {:lit, pattern} when the program is linked
+  #     {:regex, source, modifiers}        ~r. When the program is linked it becomes
+  #                                        {:lit, pattern}, with the pattern as a
+  #                                        run holds it, and what the matcher walks
+  #                                        goes into the patterns of the program
   #     {:atom, name}                      becomes {:lit, atom} when the program is linked
   #     {:var, slot}
   #     {:tuple, nodes}, {:list, nodes}
@@ -35,10 +38,14 @@ defmodule Ampule.Compiler do
   #     {:call, function, arguments, tail?}
   #     {:command, name, arguments}        a call of a command of the dialect. When
   #                                        the program is linked, the name becomes
-  #                                        what the machine needs to make the call
+  #                                        the number of the command in the commands
+  #                                        of the program, which have what the
+  #                                        machine needs to make the call
   #     {:effect, name, arguments}         a call of an effect of the dialect. When
   #                                        the program is linked, the name becomes
-  #                                        what a run needs to make the request
+  #                                        the number of the effect in the effects
+  #                                        of the program, which have what a run
+  #                                        needs to make the request
   #     {:lib, name, arguments}            a call of a function of the library that
   #                                        is written in Elixir. When the program
   #                                        is linked, the name becomes the module
@@ -147,9 +154,9 @@ defmodule Ampule.Compiler do
             commands: %{},
             effects: %{},
             vocabulary: nil,
-            # the patterns that the script has written with ~r, each once,
-            # with the number of instructions that it takes
-            patterns: %{},
+            # the patterns that the script has written with ~r, each once, with
+            # the number of instructions that they take together
+            patterns: {%{}, 0},
             # more of the dialect: the features that are switched on, the
             # modules of the library that it has, the names of its context,
             # its entries and its events by name, each with the type of its
@@ -319,11 +326,22 @@ defmodule Ampule.Compiler do
   @doc ~S"""
   Makes the code ready to run in one dialect.
 
-  Every atom gets its form, from the names of the vocabulary, every call of a
-  command gets what the machine needs to make it, every call of an effect what
-  a run needs to make the request, and every name of a struct becomes its
-  module. What the dialect shares comes along with the code, for the values
-  that the host hands to the script.
+  Every atom gets its form, from the names of the vocabulary, and every name of
+  a struct becomes its module. What the dialect shares comes along with the
+  code, for the values that the host hands to the script.
+
+  Three tables come along as well, as the last part of the code: the patterns
+  that the script writes with `~r`, as the matcher walks them, what the machine
+  needs to call each command that the script calls, and what a run needs to
+  make the request of each effect. Each of them is there once. The node of a
+  call has the number of its command or its effect, and the node of a pattern
+  has the pattern as a run holds it, which is how it is written.
+
+  The tables are why a program weighs about the same in a copy as it does in
+  memory. In version 0.1.0 every node held what it called, and all the nodes
+  of one pattern held the one term of it. The BEAM copies a term without its
+  sharing: a script of 253 KB that wrote one pattern 11,000 times was a program
+  of 0.9 MB in memory and of 2.7 GB the moment it was sent to another process.
   """
   @spec link(
           tuple,
@@ -333,6 +351,11 @@ defmodule Ampule.Compiler do
         ) :: tuple
   def link({nodes, functions, library}, names, commands, effects)
       when is_map(names) and is_map(commands) and is_map(effects) do
+    list = Tuple.to_list(nodes)
+    {command_numbers, commands} = called(list, :command, commands, &Command.spec/1)
+    {effect_numbers, effects} = called(list, :effect, effects, & &1)
+    patterns = Pattern.table(for {:regex, source, modifiers} <- list, do: {source, modifiers})
+
     # While the code is linked, the structs are found by the names that the
     # code has for them.
     shared = names
@@ -342,17 +365,9 @@ defmodule Ampule.Compiler do
         {{:struct, name}, module}
       end
 
-    # Every pattern is compiled once, however often the code has it.
-    names =
-      for {:regex, source, modifiers} = node <- Tuple.to_list(nodes), uniq: true, into: names do
-        {:ok, pattern} = Pattern.compile(source, modifiers)
-        {node, pattern}
-      end
-
     nodes =
-      nodes
-      |> Tuple.to_list()
-      |> Enum.map(&(&1 |> link_call(commands, effects) |> link_node(names)))
+      list
+      |> Enum.map(&(&1 |> link_call(command_numbers, effect_numbers) |> link_node(names)))
       |> List.to_tuple()
 
     functions =
@@ -361,16 +376,27 @@ defmodule Ampule.Compiler do
       |> Enum.map(fn {arity, clauses} -> {arity, Enum.map(clauses, &link_clause(&1, names))} end)
       |> List.to_tuple()
 
-    {nodes, functions, library, shared}
+    {nodes, functions, library, shared, {patterns, commands, effects}}
+  end
+
+  # What the calls of one kind call, each once and in the order of the names:
+  # the number of each, by its name and its number of arguments, and the table
+  # of what each is described by. The names are those of the dialect.
+  defp called(nodes, kind, known, described) do
+    keys =
+      for({^kind, name, arguments} <- nodes, do: {name, length(arguments)})
+      |> Enum.sort()
+      |> Enum.dedup()
+
+    table = keys |> Enum.map(&described.(Map.fetch!(known, &1))) |> List.to_tuple()
+    {keys |> Enum.with_index() |> Map.new(), table}
   end
 
   defp link_call({:lib, name, arguments}, _commands, _effects),
     do: {:lib, Library.native(name, length(arguments)), arguments}
 
-  defp link_call({:command, name, arguments}, commands, _effects) do
-    command = Map.fetch!(commands, {name, length(arguments)})
-    {:command, Command.spec(command), arguments}
-  end
+  defp link_call({:command, name, arguments}, commands, _effects),
+    do: {:command, Map.fetch!(commands, {name, length(arguments)}), arguments}
 
   defp link_call({:effect, name, arguments}, _commands, effects),
     do: {:effect, Map.fetch!(effects, {name, length(arguments)}), arguments}
@@ -378,7 +404,10 @@ defmodule Ampule.Compiler do
   defp link_call(node, _commands, _effects), do: node
 
   defp link_node({:atom, name}, names), do: {:lit, atom(name, names)}
-  defp link_node({:regex, _source, _modifiers} = node, names), do: {:lit, Map.fetch!(names, node)}
+
+  defp link_node({:regex, source, modifiers}, _names),
+    do: {:lit, %Pattern{source: source, modifiers: modifiers}}
+
   defp link_node({:field, node, name}, names), do: {:field, node, atom(name, names)}
 
   defp link_node({kind, ids, {name, fields}}, names) when kind in [:struct, :restruct] do
@@ -479,8 +508,12 @@ defmodule Ampule.Compiler do
   command and effect as its name. This is the form in which a program is stored.
   """
   @spec unlink(tuple) :: tuple
-  def unlink({nodes, functions, library, _names}) do
-    nodes = nodes |> Tuple.to_list() |> Enum.map(&unlink_node/1) |> List.to_tuple()
+  def unlink({nodes, functions, library, _names, {_patterns, commands, effects}}) do
+    nodes =
+      nodes
+      |> Tuple.to_list()
+      |> Enum.map(&unlink_node(&1, commands, effects))
+      |> List.to_tuple()
 
     functions =
       functions
@@ -494,6 +527,18 @@ defmodule Ampule.Compiler do
   # nil, true and false are written out in the code as they are, so every other
   # atom in it was a name.
   defguardp is_named(atom) when is_atom(atom) and atom not in [nil, true, false]
+
+  defp unlink_node({:command, number, arguments}, commands, _effects) do
+    {_module, function, _params, _result, _cost, _label} = elem(commands, number)
+    {:command, Atom.to_string(function), arguments}
+  end
+
+  defp unlink_node({:effect, number, arguments}, _commands, effects) do
+    {name, _params, _defaults, _type, _savepoint, _label} = elem(effects, number)
+    {:effect, Atom.to_string(name), arguments}
+  end
+
+  defp unlink_node(node, _commands, _effects), do: unlink_node(node)
 
   defp unlink_node({:lit, atom}) when is_named(atom), do: {:atom, Atom.to_string(atom)}
   defp unlink_node({:lit, %Symbol{name: name}}), do: {:atom, name}
@@ -518,12 +563,6 @@ defmodule Ampule.Compiler do
     steps = steps |> Tuple.to_list() |> Enum.map(&unlink_clause/1) |> List.to_tuple()
     {:with, steps, body, clauses && Enum.map(clauses, &unlink_clause/1)}
   end
-
-  defp unlink_node({:command, {_module, function, _params, _result, _cost, _label}, arguments}),
-    do: {:command, Atom.to_string(function), arguments}
-
-  defp unlink_node({:effect, {name, _params, _defaults, _type, _savepoint, _label}, arguments}),
-    do: {:effect, Atom.to_string(name), arguments}
 
   defp unlink_node({:lib, called, arguments}), do: {:lib, Library.name(called), arguments}
 
@@ -1765,12 +1804,18 @@ defmodule Ampule.Compiler do
   # ~r/pattern/modifiers
   defp expr({:regex, at, source, modifiers, origin}, _tail?, _statement?, st) do
     feature(:regex, "~r", at, st)
-    key = {source, modifiers}
+    # A script chooses the text of its patterns as it chooses its names: see
+    # key/1.
+    key = key(<<byte_size(modifiers)::32, modifiers::binary, source::binary>>)
+
+    {written, instructions} = st.patterns
 
     st =
-      case st.patterns do
-        %{^key => _count} -> st
-        patterns -> %{st | patterns: Map.put(patterns, key, sized(key, at, origin, patterns))}
+      if is_map_key(written, key) do
+        st
+      else
+        count = sized({source, modifiers}, at, origin, instructions)
+        %{st | patterns: {Map.put(written, key, true), instructions + count}}
       end
 
     emit({:regex, source, modifiers}, at, st)
@@ -2662,11 +2707,10 @@ defmodule Ampule.Compiler do
   # cannot work with is an error of the script, at the place in the pattern
   # where it goes wrong. So are more patterns than a program can have: each of
   # them is kept in the program as the matcher walks it.
-  defp sized({source, modifiers}, at, origin, patterns) do
+  defp sized({source, modifiers}, at, origin, total) do
     case Pattern.compile(source, modifiers) do
       {:ok, pattern} ->
         count = tuple_size(pattern.code)
-        total = patterns |> Map.values() |> Enum.sum()
 
         if total + count > Pattern.program_instructions() do
           fail(

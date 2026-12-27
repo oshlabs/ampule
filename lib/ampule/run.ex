@@ -142,7 +142,7 @@ defmodule Ampule.Run do
   # had a report without a place.
   @spec node(t) :: non_neg_integer | nil
   def node(%__MODULE__{program: program, state: {{machine, _debt}, _context}}) do
-    {_nodes, _functions, layout, _shared} = Program.code(program)
+    {_nodes, _functions, layout, _shared, _tables} = Program.code(program)
     standing(elem(machine, 1), elem(machine, tuple_size(machine) - 2), elem(layout, 0))
   end
 

@@ -75,10 +75,26 @@ defmodule Ampule.LibraryLoadTest do
   }
 
   # A regular expression of this file, as a script holds it.
-  defp regex(source, modifiers) do
-    {:ok, pattern} = Pattern.compile(source, modifiers)
-    pattern
+  defp regex(source, modifiers), do: %Pattern{source: source, modifiers: modifiers}
+
+  # The patterns of a program that writes the regular expressions among these
+  # values: what a function of the library that works with one is called with.
+  defp patterns(values) do
+    Pattern.table(
+      for %Pattern{source: source, modifiers: modifiers} <- values, do: {source, modifiers}
+    )
   end
+
+  # What the matcher walks for a regular expression.
+  defp compiled(regex), do: Pattern.find(patterns([regex]), regex)
+
+  # A call of a function of the library that is written in Elixir, as the
+  # machine makes it.
+  defp native(Library.Regex, function, arguments, limits, patterns),
+    do: Library.Regex.call(function, arguments, limits, patterns)
+
+  defp native(module, function, arguments, limits, _patterns),
+    do: module.call(function, arguments, limits)
 
   defp sets do
     [
@@ -441,12 +457,14 @@ defmodule Ampule.LibraryLoadTest do
         pattern = regex(source, modifiers),
         function <- [:regex_first, :regex_all],
         state <- [nil, later(function, pattern, text)],
-        do: {Internal, function, [pattern, text, "Regex.scan", state]}
+        do: {Library.Regex, function, [pattern, text, "Regex.scan", state]}
   end
 
   # Where a search stands after its first piece, or nil when that was all of it.
   defp later(function, pattern, text) do
-    case Internal.call(function, [pattern, text, "Regex.scan", nil], Limits.new()) do
+    arguments = [pattern, text, "Regex.scan", nil]
+
+    case Library.Regex.call(function, arguments, Limits.new(), patterns(arguments)) do
       {:ok, {state}, _cost} -> state
       _done -> nil
     end
@@ -457,35 +475,35 @@ defmodule Ampule.LibraryLoadTest do
   defp matches do
     commas = String.duplicate("a,", 32_768)
     comma = regex("(,)", "")
-    {:ok, found} = Pattern.scan(comma, commas)
+    {:ok, found} = Pattern.scan(compiled(comma), commas)
 
     nested = regex(String.duplicate("(", 60) <> "a*" <> String.duplicate(")", 60), "")
     letters = String.duplicate("a", 16_000) <> "b"
-    {:ok, runs} = Pattern.scan(nested, String.duplicate("ab", 4_000))
-    {:ok, [whole | _rest]} = Pattern.scan(nested, letters)
+    {:ok, runs} = Pattern.scan(compiled(nested), String.duplicate("ab", 4_000))
+    {:ok, [whole | _rest]} = Pattern.scan(compiled(nested), letters)
     function = %Ampule.Function{index: 1, arity: 8, env: %{}}
 
     [
-      {Internal, :regex_scan, [comma, commas, found, "Regex.scan"]},
-      {Internal, :regex_scan, [nested, String.duplicate("ab", 4_000), runs, "Regex.scan"]},
-      {Internal, :regex_split, [comma, commas, found, {0, false}, "Regex.split"]},
-      {Internal, :regex_split, [comma, commas, found, {0, true}, "Regex.split"]},
-      {Internal, :regex_replace, [comma, commas, found, "\\1\\1--\\0", "Regex.replace"]},
-      {Internal, :regex_replace,
+      {Library.Regex, :regex_scan, [comma, commas, found, "Regex.scan"]},
+      {Library.Regex, :regex_scan, [nested, String.duplicate("ab", 4_000), runs, "Regex.scan"]},
+      {Library.Regex, :regex_split, [comma, commas, found, {0, false}, "Regex.split"]},
+      {Library.Regex, :regex_split, [comma, commas, found, {0, true}, "Regex.split"]},
+      {Library.Regex, :regex_replace, [comma, commas, found, "\\1\\1--\\0", "Regex.replace"]},
+      {Library.Regex, :regex_replace,
        [comma, commas, found, String.duplicate("\\1", 5), "Regex.replace"]},
-      {Internal, :regex_replace,
+      {Library.Regex, :regex_replace,
        [comma, "a,", Enum.take(found, 1), String.duplicate("\\1x", 250_000), "Regex.replace"]},
-      {Internal, :regex_replace,
+      {Library.Regex, :regex_replace,
        [comma, "a,", Enum.take(found, 1), String.duplicate("\\", 1_000_000), "Regex.replace"]},
-      {Internal, :regex_arguments, [comma, commas, found, function, "Regex.replace"]},
-      {Internal, :regex_arguments,
+      {Library.Regex, :regex_arguments, [comma, commas, found, function, "Regex.replace"]},
+      {Library.Regex, :regex_arguments,
        [nested, String.duplicate("ab", 4_000), runs, function, "Regex.replace"]},
-      {Internal, :regex_put,
+      {Library.Regex, :regex_put,
        [comma, commas, found, List.duplicate("xyz", 32_768), "Regex.replace"]},
-      {Internal, :regex_captures, [nested, letters, whole, "Regex.run"]},
-      {Internal, :regex_named, [nested, letters, whole, "Regex.named_captures"]},
-      {Internal, :regex_split_options, [[trim: true, parts: 2], "Regex.split"]},
-      {Internal, :regex_replace_options, [[global: false], function, "Regex.replace"]}
+      {Library.Regex, :regex_captures, [nested, letters, whole, "Regex.run"]},
+      {Library.Regex, :regex_named, [nested, letters, whole, "Regex.named_captures"]},
+      {Library.Regex, :regex_split_options, [[trim: true, parts: 2], "Regex.split"]},
+      {Library.Regex, :regex_replace_options, [[global: false], function, "Regex.replace"]}
     ]
   end
 
@@ -565,8 +583,8 @@ defmodule Ampule.LibraryLoadTest do
       [
         {Internal, :string_split, [values.text, values.pattern, values.options]},
         {Internal, :string_replace, [values.text, values.pattern, values.joiner]},
-        {Internal, :regex_first, [values.regex, values.text, "Regex.run", nil]},
-        {Internal, :regex_all, [values.regex, values.text, "Regex.scan", nil]}
+        {Library.Regex, :regex_first, [values.regex, values.text, "Regex.run", nil]},
+        {Library.Regex, :regex_all, [values.regex, values.text, "Regex.scan", nil]}
       ]
   end
 
@@ -577,7 +595,11 @@ defmodule Ampule.LibraryLoadTest do
       Fuzz.guarded(
         fn ->
           arguments = if is_function(arguments, 0), do: arguments.(), else: arguments
-          {micros, result} = :timer.tc(fn -> module.call(function, arguments, limits) end)
+          patterns = patterns(arguments)
+
+          {micros, result} =
+            :timer.tc(fn -> native(module, function, arguments, limits, patterns) end)
+
           {micros, allowed(result, unit, most)}
         end,
         max_heap_bytes: @memory,
