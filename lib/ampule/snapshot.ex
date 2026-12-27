@@ -77,8 +77,9 @@ defmodule Ampule.Snapshot do
   @magic "AMPR"
   @format 1
 
-  # No counter and no limit of a stored run is larger than this.
-  @most bsl(1, 60)
+  # No counter and no limit of a stored run is as large as this: a counter of
+  # a run ends one below it.
+  @most Run.most() + 1
 
   @typedoc "Why a binary is not a run that can be loaded."
   @type refusal ::

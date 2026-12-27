@@ -72,6 +72,12 @@ defmodule Ampule.Run do
     the quotas of its dialect, and `Ampule.grant/2` raises them for one run.
   - `:limits`: its limits. `Ampule.grant/2` raises the steps of one run.
   - `:state`: what the interpreter keeps.
+
+  No counter of a run goes beyond 2^60 - 1. The steps stay at that number, and a run
+  that has asked for an effect that often pauses before the next request, as it does
+  at a quota. A run does not come near that number by itself: the limit `:run_steps`
+  is 10^15 at the most, and every request costs a step. A snapshot that somebody
+  changed can say such numbers.
   """
   @type t :: %__MODULE__{
           program: Program.t(),
@@ -87,6 +93,16 @@ defmodule Ampule.Run do
   # The state is opaque, so only this module makes a run and reads or changes
   # what the interpreter keeps in it. The rest of the library goes through the
   # functions below.
+
+  # No counter of a run is larger than this: not its steps, and not how often
+  # it has asked for an effect. Ampule.Snapshot takes no larger one either, so
+  # what is written of a run that was read can be read again.
+  @most Integer.pow(2, 60) - 1
+
+  @doc false
+  # The largest number that a counter of a run can be.
+  @spec most() :: pos_integer
+  def most, do: @most
 
   @doc false
   # A run that has not worked on its script yet. The context is what the host
@@ -159,14 +175,16 @@ defmodule Ampule.Run do
   def context(%__MODULE__{state: {_kept, context}}), do: context
 
   @doc false
+  # The steps stay at the largest number that a counter can be. A run that has
+  # used that many has used up its budget long before.
   @spec keep(t, status, kept, non_neg_integer) :: t
   def keep(%__MODULE__{state: {_kept, context}} = run, status, kept, steps)
       when is_integer(steps),
-      do: %{run | status: status, state: {kept, context}, steps: steps, request: nil}
+      do: %{run | status: status, state: {kept, context}, steps: min(steps, @most), request: nil}
 
   @doc false
   # The run asks for an effect and waits. The request gets the next number of
-  # the run.
+  # the run. The caller has seen to it that the run can ask once more.
   @spec wait(t, kept, non_neg_integer, atom, [term], boolean) :: t
   def wait(%__MODULE__{state: {_kept, context}} = run, kept, steps, effect, args, savepoint)
       when is_integer(steps) and is_atom(effect) and is_list(args) do
@@ -183,7 +201,7 @@ defmodule Ampule.Run do
       run
       | status: :waiting,
         state: {kept, context},
-        steps: steps,
+        steps: min(steps, @most),
         effects: effects,
         request: request
     }

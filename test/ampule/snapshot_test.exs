@@ -1004,6 +1004,38 @@ defmodule Ampule.SnapshotTest do
       assert {:done, ["ada", 3, {1, :gold}], _run} = List.last(outcomes)
     end
 
+    test "takes again what dump/2 writes of a run whose counters are at their end" do
+      {:waiting, _request, run} = start(~S|[ask("one"), ask("two")]|)
+      {:ok, snapshot} = Ampule.dump(run)
+      most = Integer.pow(2, 60) - 1
+
+      # A run that has asked as often as a run can count. It cannot ask once
+      # more, and pauses there as at a quota.
+      asked = forge(snapshot, &put_elem(&1, 3, [{"ask", most}]))
+      assert {:ok, loaded} = Ampule.load(asked, run.program)
+      assert loaded.request.id == most
+
+      assert {:paused, {:quota, :ask}, paused} = Ampule.resume(loaded, "re: one")
+      assert paused.effects == %{ask: most}
+      assert Ampule.where(paused).message == "the quota of ask/1 is used up"
+      assert {:paused, {:quota, :ask}, ^paused} = Ampule.continue(stored!(paused))
+
+      # A run that has used as many steps as a run can count. The answer costs
+      # a step more, and the steps stay where they are.
+      used = forge(snapshot, &put_elem(&1, 1, most))
+      assert {:ok, loaded} = Ampule.load(used, run.program)
+
+      assert {:paused, :budget, paused} = Ampule.resume(loaded, "re: one")
+      assert paused.steps == most
+      assert {:paused, :budget, ^paused} = Ampule.continue(stored!(paused))
+
+      # One more than that is no count.
+      for {place, more} <- [{1, most + 1}, {3, [{"ask", most + 1}]}] do
+        assert {:error, {:damaged, _why}} =
+                 Ampule.load(forge(snapshot, &put_elem(&1, place, more)), run.program)
+      end
+    end
+
     test "takes a run whose limits are smaller than those of its program" do
       source = ~S"""
       large = 1_000_000_000_000

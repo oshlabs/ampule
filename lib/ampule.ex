@@ -1658,12 +1658,10 @@ defmodule Ampule do
     {name, label}
   end
 
-  defp used_up?(run, name) do
-    case run.quotas do
-      %{^name => quota} -> Map.get(run.effects, name, 0) >= quota
-      _no_quota -> false
-    end
-  end
+  # Whether a run has asked for an effect as often as it can. Without a quota
+  # that is as often as a run can count, which no run comes to by itself.
+  defp used_up?(run, name),
+    do: Map.get(run.effects, name, 0) >= Map.get(run.quotas, name, Run.most())
 
   # Two counts bound a call. The steps of the call say when the host gets its
   # process back, and what the last call took beyond them is paid first. The
