@@ -65,7 +65,11 @@ defmodule Ampule.Pattern.Matcher do
     # engine said about the letters next to an edge of a word.
     seen = :atomics.new(tuple_size(code) + 2, [])
     blank = :erlang.make_tuple(slots, -1)
-    m = {code, subject, size, utf?, seen, from, retry?, pattern.skip, pattern.anchored, blank}
+
+    m =
+      {code, subject, size, utf?, seen, from, retry?, pattern.skip, pattern.anchored, blank,
+       pattern.sets}
+
     # What every call makes before it looks at the text: a mark for each
     # instruction and a place for each group.
     setup = bsr(tuple_size(code), 7) + bsr(slots, 6)
@@ -81,7 +85,7 @@ defmodule Ampule.Pattern.Matcher do
 
   # The search from its start, or from where an earlier call left it.
   defp started(nil, budget, _slots, m) do
-    {_code, subject, size, utf?, _seen, from, _retry?, _skip?, _anchored?, blank} = m
+    {_code, subject, size, utf?, _seen, from, _retry?, _skip?, _anchored?, blank, _sets} = m
     next = char_at(subject, from, size, utf?)
     prev = char_before(subject, from, utf?)
     {threads, work} = add(0, blank, {from, prev, next, 1}, [], 0, m)
@@ -90,7 +94,7 @@ defmodule Ampule.Pattern.Matcher do
 
   defp started({pos, best, threads}, budget, slots, m)
        when is_integer(pos) and pos >= elem(m, 5) and pos <= elem(m, 2) do
-    {code, subject, size, utf?, _seen, _from, _retry?, _skip?, _anchored?, _blank} = m
+    {code, subject, size, utf?, _seen, _from, _retry?, _skip?, _anchored?, _blank, _sets} = m
     checked = sound(threads, best, slots, tuple_size(code))
     next = char_at(subject, pos, size, utf?)
 
@@ -182,7 +186,7 @@ defmodule Ampule.Pattern.Matcher do
   end
 
   defp search(threads, pos, c, best, gen, work, budget, m) do
-    {_code, subject, size, utf?, _seen, _from, retry?, skip?, _anchored?, blank} = m
+    {_code, subject, size, utf?, _seen, _from, retry?, skip?, _anchored?, blank, _sets} = m
     behind = pos + width(c, utf?)
     next = char_at(subject, behind, size, utf?)
     gen = gen + 1
@@ -237,7 +241,7 @@ defmodule Ampule.Pattern.Matcher do
           else: step(rest, c, at, threads, work + 1, m, asked)
 
       instruction ->
-        {takes?, work, asked} = looked(instruction, c, work, asked)
+        {takes?, work, asked} = looked(instruction, c, work, asked, m)
 
         {threads, work} =
           if takes?, do: add(pc + 1, places, at, threads, work, m), else: {threads, work}
@@ -250,7 +254,14 @@ defmodule Ampule.Pattern.Matcher do
   # out: one, what going through the ranges of a set costs, or what a question
   # to the engine costs. A question that was asked about this character before
   # costs what finding the answer costs, which grows with its length.
-  defp looked({:set, _mask, {:ask, question, caseless?, price} = wide}, c, work, asked)
+  #
+  # A set is in the sets of the pattern, by the number that the instruction has.
+  defp looked({:set, number}, c, work, asked, m),
+    do: in_set(:erlang.element(number + 1, :erlang.element(11, m)), c, work, asked)
+
+  defp looked(instruction, c, work, asked, _m), do: {accepts?(instruction, c), work + 1, asked}
+
+  defp in_set({_mask, {:ask, question, caseless?, price} = wide}, c, work, asked)
        when c >= 128 do
     case asked do
       %{^wide => answer} ->
@@ -262,14 +273,13 @@ defmodule Ampule.Pattern.Matcher do
     end
   end
 
-  defp looked({:set, _mask, {:ranges, negated?, ranges, price}}, c, work, asked) when c >= 128,
+  defp in_set({_mask, {:ranges, negated?, ranges, price}}, c, work, asked) when c >= 128,
     do: {within?(c, ranges) != negated?, work + price, asked}
 
-  defp looked(instruction, c, work, asked), do: {accepts?(instruction, c), work + 1, asked}
-
   # A byte, and a character of ASCII, has a bit in the mask of a set.
+  defp in_set({mask, _wide}, c, work, asked), do: {band(bsr(mask, c), 1) == 1, work + 1, asked}
+
   defp accepts?({:char, char}, c), do: char == c
-  defp accepts?({:set, mask, _wide}, c), do: band(bsr(mask, c), 1) == 1
   defp accepts?(:any, c), do: c != ?\n
   defp accepts?(:all, _c), do: true
   defp accepts?(_other, _c), do: false
@@ -345,7 +355,7 @@ defmodule Ampule.Pattern.Matcher do
   defp holds?(:eol_any, _pos, _prev, next, _m), do: next == :end or next == ?\n or next == ?\r
 
   defp holds?(:eosz_any, pos, _prev, next, m) do
-    {_code, subject, size, _utf?, _seen, _from, _retry?, _skip?, _anchored?, _blank} = m
+    {_code, subject, size, _utf?, _seen, _from, _retry?, _skip?, _anchored?, _blank, _sets} = m
 
     next == :end or (pos + 1 == size and (next == ?\n or next == ?\r)) or
       (pos + 2 == size and next == ?\r and :binary.at(subject, pos + 1) == ?\n)

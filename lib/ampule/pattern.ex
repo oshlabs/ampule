@@ -19,21 +19,34 @@ defmodule Ampule.Pattern do
   alias Ampule.Pattern.Matcher
   alias Ampule.Pattern.Parser
 
-  @enforce_keys [:source, :modifiers, :code, :groups, :names, :utf, :crlf, :skip, :anchored]
-  defstruct [:source, :modifiers, :code, :groups, :names, :utf, :crlf, :skip, :anchored]
+  @enforce_keys [
+    :source,
+    :modifiers,
+    :code,
+    :sets,
+    :groups,
+    :names,
+    :utf,
+    :crlf,
+    :skip,
+    :anchored
+  ]
+  defstruct [:source, :modifiers, :code, :sets, :groups, :names, :utf, :crlf, :skip, :anchored]
 
   @typedoc ~S"""
   A compiled pattern: the text between the delimiters of `~r`, the modifiers
-  behind it, the instructions of the matcher, the number of groups that
-  capture, the names of the groups that have one, whether it works on
-  characters, whether a carriage return and a line feed together are one end of
-  a line in it, whether a search skips the place between those two, and whether
-  it can match at the start of the text only.
+  behind it, the instructions of the matcher, the sets of characters that those
+  instructions name, the number of groups that capture, the names of the groups
+  that have one, whether it works on characters, whether a carriage return and
+  a line feed together are one end of a line in it, whether a search skips the
+  place between those two, and whether it can match at the start of the text
+  only.
   """
   @type t :: %__MODULE__{
           source: binary,
           modifiers: binary,
           code: tuple,
+          sets: tuple,
           groups: non_neg_integer,
           names: [{String.t(), pos_integer}],
           utf: boolean,
@@ -89,7 +102,8 @@ defmodule Ampule.Pattern do
          {:ok, flags} <- flags(modifiers),
          {:ok, tree, groups, names, breaks?} <- Parser.parse(source, flags),
          :ok <- fits(tree, groups) do
-      {body, _next} = emit(tree, 1, [{:save, 0}])
+      {numbered, {_count, sets}} = numbered(tree, {0, []})
+      {body, _next} = emit(numbered, 1, [{:save, 0}])
       code = [:match, {:save, 1} | body] |> :lists.reverse() |> List.to_tuple()
 
       {:ok,
@@ -97,6 +111,7 @@ defmodule Ampule.Pattern do
          source: source,
          modifiers: modifiers,
          code: code,
+         sets: sets |> :lists.reverse() |> List.to_tuple(),
          groups: groups,
          names: names,
          utf: flags.utf,
@@ -354,13 +369,22 @@ defmodule Ampule.Pattern do
   # ------------------------------------------------------------ instructions
   #
   #     {:char, c}          this character
-  #     {:set, mask, wide}  one of a set of characters
+  #     {:set, number}      one of a set of characters, by its number in the sets
   #     :any, :all          any character but a newline, any character
   #     {:assert, kind}     a place: the start, the end, the edge of a word
   #     {:split, a, b}      go on at a, and at b as well, a first
   #     {:jmp, a}           go on at a
   #     {:save, n}          note the place in slot n
   #     :match              the pattern has matched
+  #
+  # A set of characters is in the sets of the pattern, as its mask and what it
+  # takes beyond ASCII, and an instruction has its number there. A count writes
+  # an instruction for every time that it repeats a set, and a set can be large:
+  # one that names 60 letters beyond ASCII weighs 2.4 KB. In memory all those
+  # instructions were one term, and in a copy of the pattern each had a set of
+  # its own, so that a pattern of 140 bytes was 11.8 MB when it was sent to
+  # another process. With the number, an instruction weighs the same wherever
+  # it is.
   #
   # The number of instructions that a tree compiles to. It is worked out before
   # anything is made, so a pattern that is too large costs nothing.
@@ -426,6 +450,28 @@ defmodule Ampule.Pattern do
       do: {code, pc},
       else: Enum.reduce(1..count//1, {code, pc}, fn _one, {code, pc} -> emit(tree, pc, code) end)
   end
+
+  # The tree with a number in the place of every set, and the sets in the
+  # order of their numbers, the last one first.
+  defp numbered({:set, mask, wide}, {count, sets}),
+    do: {{:set, count}, {count + 1, [{mask, wide} | sets]}}
+
+  defp numbered({kind, trees}, sets) when kind in [:cat, :alt] do
+    {trees, sets} = Enum.map_reduce(trees, sets, &numbered/2)
+    {{kind, trees}, sets}
+  end
+
+  defp numbered({:group, index, tree}, sets) do
+    {tree, sets} = numbered(tree, sets)
+    {{:group, index, tree}, sets}
+  end
+
+  defp numbered({:repeat, min, max, greedy?, tree}, sets) do
+    {tree, sets} = numbered(tree, sets)
+    {{:repeat, min, max, greedy?, tree}, sets}
+  end
+
+  defp numbered(other, sets), do: {other, sets}
 
   # Going on is tried first by a count that takes all it can get, and last by
   # one that takes as little as it can.

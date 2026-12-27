@@ -455,6 +455,57 @@ defmodule Ampule.PatternTest do
     end
   end
 
+  describe "a copy of a pattern" do
+    # What a copy weighs at the most, in words: five for an instruction, eight
+    # for a byte of the text, which covers the sets and the names of the
+    # groups, and the struct itself.
+    defp light?(compiled) do
+      :erts_debug.flat_size(compiled) <=
+        5 * tuple_size(compiled.code) + 8 * byte_size(compiled.source) + 64
+    end
+
+    # The attack on version 0.1.0: a count made an instruction for every time
+    # that it repeated a set, and each of them held the set. In memory they
+    # were one term, and in a copy 5,000 of them: a pattern of 140 bytes weighed
+    # 11.8 MB when it was sent to another process, and one of 255 bytes 19.5 MB.
+    test "weighs what its instructions and its sets weigh, each set once" do
+      letters = fn count -> Enum.map_join(1..count, &<<0x100 + &1::utf8>>) end
+
+      heavy = [
+        {"(?:[a-z]{1000}){4}", ""},
+        {"(?:[" <> letters.(60) <> "]{999}){5}", "u"},
+        {"(?:[" <> letters.(120) <> "]{999}){5}", "u"},
+        {"(?:(?:[" <> letters.(110) <> "]?){624}){4}", "iu"},
+        {"(?:(?:()?){550}a?){3}", "u"},
+        {String.duplicate("\\d", 128), "u"},
+        {String.duplicate("[é]", 64), "iu"},
+        {String.duplicate("a", 256), "i"},
+        {String.duplicate("é", 128), "iu"},
+        {Enum.map_join(1..30, &"(?<a#{&1}>)"), ""},
+        {"", ""}
+      ]
+
+      for {source, modifiers} <- heavy do
+        compiled = pattern(source, modifiers)
+        assert light?(compiled), source
+      end
+
+      most = pattern("(?:[" <> letters.(120) <> "]{999}){5}", "u")
+      assert tuple_size(most.code) > 4_990
+      assert tuple_size(most.sets) == 1
+      assert :erts_debug.flat_size(most) * 8 < 200_000
+    end
+
+    test "weighs that whatever the pattern is" do
+      check all(source <- Patterns.source(), modifiers <- Patterns.modifiers()) do
+        case Pattern.compile(source, modifiers) do
+          {:ok, compiled} -> assert light?(compiled), source
+          {:error, _problem} -> :ok
+        end
+      end
+    end
+  end
+
   describe "a pattern as a script writes it" do
     test "has its delimiters, its modifiers, and a backslash in front of every /" do
       assert Pattern.written(pattern("a+b", "i")) == "~r/a+b/i"
@@ -759,9 +810,7 @@ defmodule Ampule.PatternTest do
     # the price of one, and took the engine 145 µs each time.
     test "a letter such as \\w in a set is asked about once, and each one after the first costs" do
       price = fn source, modifiers ->
-        {:set, _mask, {:ask, question, _caseless?, price}} =
-          Enum.find(Tuple.to_list(pattern(source, modifiers).code), &match?({:set, _, _}, &1))
-
+        {_mask, {:ask, question, _caseless?, price}} = elem(pattern(source, modifiers).sets, 0)
         {question, price}
       end
 
@@ -809,9 +858,8 @@ defmodule Ampule.PatternTest do
       sets = Enum.map_join(0..9, fn n -> "[" <> <<0x100 + n::utf8>> <> "-ῼ]?" end)
       compiled = pattern(sets, "iu")
 
-      {:set, _mask, {:ask, _question, true, price}} =
-        Enum.find(Tuple.to_list(compiled.code), &match?({:set, _, _}, &1))
-
+      assert tuple_size(compiled.sets) == 10
+      {_mask, {:ask, _question, true, price}} = elem(compiled.sets, 0)
       assert one_character(compiled, "é") > 10 * price
     end
 
