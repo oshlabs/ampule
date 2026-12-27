@@ -121,6 +121,8 @@ defmodule Ampule.Machine do
     request has not been made.
   - `:wait`: the request has been made, and the answer of the host is awaited.
   - `:cont`: the answer is there, as the value of the call at this node.
+  - `:back`: a value of the script is there for this node, which has work to do with
+    it, and the run had used more than its steps before that work began.
   """
   @type state ::
           {:eval, node :: non_neg_integer, env :: map, continuation :: list,
@@ -130,6 +132,8 @@ defmodule Ampule.Machine do
           | {:wait, node :: non_neg_integer, env :: map, continuation :: list,
              depth :: non_neg_integer}
           | {:cont, node :: non_neg_integer, value :: term, env :: map, continuation :: list,
+             depth :: non_neg_integer}
+          | {:back, node :: non_neg_integer, value :: term, env :: map, continuation :: list,
              depth :: non_neg_integer}
 
   @typedoc "Where an error happened: the node, the variables and the continuation."
@@ -198,6 +202,7 @@ defmodule Ampule.Machine do
     case state do
       {:eval, id, env, k, depth} -> eval(id, env, k, steps, depth, m)
       {:cont, _id, value, env, k, depth} -> cont(value, env, k, steps, depth, m)
+      {:back, _id, value, env, k, depth} -> cont(value, env, k, steps, depth, m)
       {:effect, id, values, env, k, depth} -> {:effect, id, values, env, k, depth, steps}
     end
   rescue
@@ -340,6 +345,28 @@ defmodule Ampule.Machine do
   # ------------------------------------------------------------ a value
   #
   # cont hands a value to the frame that waits for it.
+  #
+  # Some frames do no work with the value: the run is over, a call returns, or
+  # the next part of a node is started on, and that is where the steps are
+  # looked at. The others work with the value, and what they do is charged.
+  # Those have "when gas >= 0": no such work is started by a run that has used
+  # more than its steps. It pauses with the value in its hand, {:back, ...},
+  # which is the last clause. A run that has used exactly its steps goes on,
+  # since handing a value on costs nothing: the work is either free, as 1 + 2
+  # is, or it is the one operation that takes the run past its steps, as any
+  # operation can.
+  #
+  # Once, only a node looked at the steps. Frames that work with a value and
+  # follow each other have no node between them, and took a run as far past its
+  # steps as they went. In
+  #
+  #     def f(n, a), do: (if n == 0, do: a, else: echo(f(n - 1, a)))
+  #
+  # the calls of the command come back one after the other. With a list of
+  # 49,000 elements, 5,000 calls deep, a script of 95 bytes came back from
+  # Ampule.run/2 after 24 seconds and 980,077,265 steps, with 1,000,000 as its
+  # limit. With ++ in the place of the command, the list that it made was as
+  # long as the steps that nobody counted.
 
   defp cont(value, _env, [], gas, _depth, _m), do: {:done, value, gas}
 
@@ -353,7 +380,7 @@ defmodule Ampule.Machine do
     eval(right, env, [{:op2r, id, value} | k], gas, depth, m)
   end
 
-  defp cont(value, env, [{:op2r, id, left} | k], gas, depth, m) do
+  defp cont(value, env, [{:op2r, id, left} | k], gas, depth, m) when gas >= 0 do
     {:op2, operator, _left, _right} = node_at(m, id)
 
     case op2(operator, left, value, m) do
@@ -365,7 +392,7 @@ defmodule Ampule.Machine do
     end
   end
 
-  defp cont(value, env, [{:args, id, [], values} | k], gas, depth, m) do
+  defp cont(value, env, [{:args, id, [], values} | k], gas, depth, m) when gas >= 0 do
     {:call, function, _args, _tail?} = node_at(m, id)
     call(function, env, k, gas, depth, m, id, :lists.reverse(values, [value]))
   end
@@ -376,7 +403,7 @@ defmodule Ampule.Machine do
   defp cont(value, _env, [{:ret, caller_env, _call} | k], gas, depth, m),
     do: cont(value, caller_env, k, gas, depth - 1, m)
 
-  defp cont(value, env, [{:cargs, id, [], values} | k], gas, depth, m) do
+  defp cont(value, env, [{:cargs, id, [], values} | k], gas, depth, m) when gas >= 0 do
     {:command, number, _args} = node_at(m, id)
     command(number, :lists.reverse(values, [value]), env, k, gas, depth, m, id)
   end
@@ -384,7 +411,7 @@ defmodule Ampule.Machine do
   defp cont(value, env, [{:cargs, id, [next | rest], values} | k], gas, depth, m),
     do: eval(next, env, [{:cargs, id, rest, [value | values]} | k], gas, depth, m)
 
-  defp cont(value, env, [{:largs, id, [], values} | k], gas, depth, m) do
+  defp cont(value, env, [{:largs, id, [], values} | k], gas, depth, m) when gas >= 0 do
     {:lib, called, _args} = node_at(m, id)
     library(called, :lists.reverse(values, [value]), env, k, gas, depth, m, id)
   end
@@ -417,7 +444,7 @@ defmodule Ampule.Machine do
       else: eval(then, env, k, gas, depth, m)
   end
 
-  defp cont(value, env, [{:match, id} | k], gas, depth, m) do
+  defp cont(value, env, [{:match, id} | k], gas, depth, m) when gas >= 0 do
     {:match, pattern, _value} = node_at(m, id)
 
     most = choice(m)
@@ -434,7 +461,7 @@ defmodule Ampule.Machine do
     end
   end
 
-  defp cont(value, env, [{:case, id} | k], gas, depth, m) do
+  defp cont(value, env, [{:case, id} | k], gas, depth, m) when gas >= 0 do
     {:case, _subject, clauses} = node_at(m, id)
 
     most = choice(m)
@@ -451,13 +478,13 @@ defmodule Ampule.Machine do
     end
   end
 
-  defp cont(value, env, [{:build, id, [], values} | k], gas, depth, m),
+  defp cont(value, env, [{:build, id, [], values} | k], gas, depth, m) when gas >= 0,
     do: built(build(node_at(m, id), [value | values], m), id, env, k, gas, depth, m)
 
   defp cont(value, env, [{:build, id, [next | rest], values} | k], gas, depth, m),
     do: eval(next, env, [{:build, id, rest, [value | values]} | k], gas, depth, m)
 
-  defp cont(value, env, [{:field, id} | k], gas, depth, m) do
+  defp cont(value, env, [{:field, id} | k], gas, depth, m) when gas >= 0 do
     {:field, _map, key} = node_at(m, id)
 
     case field(value, key, m) do
@@ -467,7 +494,7 @@ defmodule Ampule.Machine do
     end
   end
 
-  defp cont(value, env, [{:op1, id} | k], gas, depth, m) do
+  defp cont(value, env, [{:op1, id} | k], gas, depth, m) when gas >= 0 do
     {:op1, operator, _operand} = node_at(m, id)
 
     case unary(operator, value, m) do
@@ -481,7 +508,7 @@ defmodule Ampule.Machine do
   # The value of a step of with is there. One that matches goes on to the next
   # step, and after the last one to the body. One that does not match goes to
   # the clauses of else, or is the value of the whole with.
-  defp cont(value, env, [{:with, id, index} | k], gas, depth, m) do
+  defp cont(value, env, [{:with, id, index} | k], gas, depth, m) when gas >= 0 do
     {:with, steps, body, clauses} = node_at(m, id)
     {pattern, guard, _value} = :erlang.element(index, steps)
 
@@ -519,7 +546,7 @@ defmodule Ampule.Machine do
   defp cont(value, env, [{:logic, id} | k], gas, depth, m),
     do: logic(value, env, k, gas, depth, m, id, node_at(m, id))
 
-  defp cont(value, env, [{:applyf, id} | k], gas, depth, m) do
+  defp cont(value, env, [{:applyf, id} | k], gas, depth, m) when gas >= 0 do
     case node_at(m, id) do
       {:apply, _function, [], _tail?} ->
         apply_value(value, env, k, gas, depth, m, id, [])
@@ -529,7 +556,7 @@ defmodule Ampule.Machine do
     end
   end
 
-  defp cont(value, env, [{:applya, id, function, [], values} | k], gas, depth, m),
+  defp cont(value, env, [{:applya, id, function, [], values} | k], gas, depth, m) when gas >= 0,
     do: apply_value(function, env, k, gas, depth, m, id, :lists.reverse(values, [value]))
 
   defp cont(value, env, [{:applya, id, function, [next | rest], values} | k], gas, depth, m),
@@ -537,7 +564,7 @@ defmodule Ampule.Machine do
 
   # The pieces of a text with values in it are joined when the last one is
   # there. Their size is checked before that, piece by piece.
-  defp cont(value, env, [{:interp, id, rest, parts, size} | k], gas, depth, m) do
+  defp cont(value, env, [{:interp, id, rest, parts, size} | k], gas, depth, m) when gas >= 0 do
     case as_text(value, m) do
       {:ok, text, cost} when size + byte_size(text) > value_bytes(m) ->
         {:error, :value_too_large, [size + byte_size(text), value_bytes(m)], {id, env, k},
@@ -559,6 +586,11 @@ defmodule Ampule.Machine do
         {:error, reason, values, {id, env, k}, gas - cost}
     end
   end
+
+  # A frame that works with the value, in a run that has used more than its
+  # steps. The frame has its node as its second part.
+  defp cont(value, env, [frame | _rest] = k, gas, depth, _m) when gas < 0,
+    do: {:paused, {:back, :erlang.element(2, frame), value, env, k, depth}, gas}
 
   # What making a value of parts gave.
   defp built(result, id, env, k, gas, depth, m) do

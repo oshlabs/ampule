@@ -1614,7 +1614,7 @@ defmodule Ampule do
     report(run.program, :paused, message, nil, {id, env, k})
   end
 
-  defp where(run, {{:cont, id, _value, env, k, _depth}, _debt}) do
+  defp where(run, {{state, id, _value, env, k, _depth}, _debt}) when state in [:cont, :back] do
     message =
       if run.steps >= run.limits.run_steps,
         do: "the steps of this run are used up",
@@ -1864,5 +1864,7 @@ defmodule Ampule do
   defp continuation({{:eval, _id, _env, k, _depth}, _debt}), do: k
   defp continuation({{:wait, _id, _env, k, _depth}, _debt}), do: k
   defp continuation({{:effect, _id, _values, _env, k, _depth}, _debt}), do: k
-  defp continuation({{:cont, _id, _value, _env, k, _depth}, _debt}), do: k
+
+  defp continuation({{state, _id, _value, _env, k, _depth}, _debt}) when state in [:cont, :back],
+    do: k
 end

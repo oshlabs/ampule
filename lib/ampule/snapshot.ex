@@ -252,7 +252,7 @@ defmodule Ampule.Snapshot do
   defp storable?({:effect, _id, values, env, k, _depth}, cap),
     do: storable?(all(values, cap), env, k)
 
-  defp storable?({:cont, _id, value, env, k, _depth}, cap),
+  defp storable?({state, _id, value, env, k, _depth}, cap) when state in [:cont, :back],
     do: storable?(held(value, cap), env, k)
 
   defp storable?(:over, _env, _k), do: false
@@ -309,12 +309,13 @@ defmodule Ampule.Snapshot do
     {:effect, id, values, env, k}
   end
 
-  defp put_machine({:cont, id, value, env, k, _depth}, _request, cap) do
+  defp put_machine({state, id, value, env, k, _depth}, _request, cap)
+       when state in [:cont, :back] do
     {value, left} = put(value, cap)
     {env, left} = put_env(env, left)
     {k, left} = put_frames(k, left)
     whole!(left)
-    {:cont, id, value, env, k}
+    {state, id, value, env, k}
   end
 
   # The arguments of the request were measured apart from what the run holds,
@@ -738,6 +739,24 @@ defmodule Ampule.Snapshot do
     {k, depth, left} = get_frames(k, left, d)
     full!(left)
     {{:cont, id, value, env, k, depth}, nil}
+  end
+
+  # A value of the script that is there for a node. The node is the one of the
+  # frame that waits for the value.
+  defp machine({:back, id, value, env, k}, d, cap) do
+    _node = node!(id, d)
+    {value, left} = get(value, cap, d)
+    {env, left} = get_env(env, left, d)
+    {k, depth, left} = get_frames(k, left, d)
+    full!(left)
+
+    case k do
+      [frame | _rest] when is_tuple(frame) and elem(frame, 1) == id ->
+        {{:back, id, value, env, k, depth}, nil}
+
+      _other ->
+        damaged("a value is there for a node that does not wait for one")
+    end
   end
 
   defp machine({:wait, id, args, env, k}, d, cap) do

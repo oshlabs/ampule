@@ -6,6 +6,7 @@ defmodule Ampule.StepsTest do
   import Ampule.Test.Script
 
   alias Ampule.Report
+  alias Ampule.Test.Toolbox
 
   @count_to """
   def count(n, limit) do
@@ -237,6 +238,116 @@ defmodule Ampule.StepsTest do
 
       assert {:paused, :budget, more} = same |> Ampule.grant(steps: 1) |> Ampule.continue()
       assert more.steps == same.steps + 1
+    end
+  end
+
+  # Only a piece of the script looked at the steps, and not a value that comes
+  # back to a piece that waits for it. Operations that follow each other in that
+  # way, with no piece between them, took a run as far past its steps as they
+  # went: 980,077,265 steps for a script of 95 bytes with a limit of 1,000,000.
+  describe "operations that follow each other, each with the value of the last" do
+    @grow "def grow(list, n), do: (if n == 0, do: list, else: grow(list ++ list, n - 1))\n"
+
+    # A function that calls itself, and does one operation with what comes
+    # back, at every one of its calls.
+    defp back(operation, deep, made) do
+      source =
+        @grow <>
+          "def back(n, x), do: (if n == 0, do: x, else: #{operation})\n" <>
+          "back(#{deep}, #{made})\n0"
+
+      compile!(source, dialect: Toolbox)
+    end
+
+    defp run_of(program, opts),
+      do: Ampule.run(program, [context: Toolbox.context()] ++ opts)
+
+    defp stands(run), do: run |> Ampule.Run.kept() |> elem(0) |> elem(0)
+    defp owes(run), do: run |> Ampule.Run.kept() |> elem(1)
+
+    @operations [
+      {"a command", "keep(back(n - 1, x))", 200, "grow([1], 11)"},
+      {"++", "x ++ back(n - 1, x)", 100, "grow([1], 14)"},
+      {"a function of the library", "Enum.reverse(back(n - 1, x))", 200, "grow([1], 14)"},
+      {"a text with a value in it", ~S|"#{back(n - 1, x)}"|, 200,
+       ~S|String.duplicate("a", 65_536)|},
+      {"a match", "^x = back(n - 1, x)", 200, "grow([1], 12)"}
+    ]
+
+    for {name, operation, deep, made} <- @operations do
+      test "stop when the steps are used up: #{name}" do
+        program = back(unquote(operation), unquote(deep), unquote(made))
+        {:done, 0, whole} = run_of(program, limits: [run_steps: 100_000_000])
+
+        # All of them together cost far more than the limit, and one costs less
+        # than 20,000.
+        assert whole.steps > 300_000
+        limit = div(whole.steps, 10)
+
+        assert {:paused, :budget, run} = run_of(program, limits: [run_steps: limit])
+        assert run.steps in limit..(limit + 20_000)
+        assert stands(run) == :back
+        assert owes(run) == run.steps - limit
+
+        # The run says where it stands, and goes on from there to the same end.
+        assert %Report{kind: :paused, at: %{line: 2, in: "back/2"}} = Ampule.where(run)
+
+        assert {:done, 0, later} =
+                 run |> Ampule.grant(steps: 100_000_000) |> Ampule.continue()
+
+        assert later.steps == whole.steps
+      end
+
+      test "stop when the steps of a call are used up: #{name}" do
+        program = back(unquote(operation), unquote(deep), unquote(made))
+        opts = [context: Toolbox.context(), limits: [run_steps: 100_000_000]]
+        {:done, 0, whole} = Ampule.run(program, opts)
+
+        # No call takes the run further than one operation past its steps. Only
+        # where the run stands and what it owes is kept of every pause: the runs
+        # share what they hold, and a list of them is huge when it is copied.
+        pauses =
+          program
+          |> Ampule.run([steps: 5_000] ++ opts)
+          |> Stream.iterate(fn
+            {:paused, :slice, run} -> Ampule.continue(run, steps: 5_000)
+            outcome -> outcome
+          end)
+          |> Stream.take_while(&match?({:paused, :slice, _run}, &1))
+          |> Enum.map(fn {:paused, :slice, run} -> {stands(run), owes(run)} end)
+
+        assert length(pauses) > 50
+        assert pauses |> Enum.map(&elem(&1, 1)) |> Enum.max() < 20_000
+        assert :back in Enum.map(pauses, &elem(&1, 0))
+
+        assert {:done, 0, pieces} = in_slices(program, [5_000], opts)
+        assert pieces.steps == whole.steps
+      end
+    end
+
+    test "leave a run that can be stored where it stands, and read again" do
+      program = back("keep(back(n - 1, x))", 20, "grow([1], 8)")
+      {:done, 0, whole} = run_of(program, [])
+
+      assert {:paused, :slice, run} = run_of(program, steps: div(whole.steps, 2))
+      assert stands(run) == :back
+
+      assert {:ok, snapshot} = Ampule.dump(run)
+      assert {:ok, loaded} = Ampule.load(snapshot, program)
+      assert stands(loaded) == :back
+      assert Report.format(Ampule.where(loaded)) == Report.format(Ampule.where(run))
+      assert {:done, 0, later} = Ampule.continue(loaded)
+      assert later.steps == whole.steps
+    end
+
+    test "a script that ends with the operation that takes it past its steps is done" do
+      program = compile!(@grow <> "keep(grow([1], 11))", dialect: Toolbox)
+      {:done, list, whole} = run_of(program, [])
+      assert length(list) == 2_048
+
+      # The command costs more than 8,000, and it starts with 5,000 left.
+      assert {:done, ^list, same} = run_of(program, limits: [run_steps: whole.steps - 5_000])
+      assert same.steps == whole.steps
     end
   end
 

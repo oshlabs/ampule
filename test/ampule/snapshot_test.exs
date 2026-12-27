@@ -709,6 +709,50 @@ defmodule Ampule.SnapshotTest do
       end
     end
 
+    test "says what is wrong with a value that is there for a node that does not wait for it" do
+      program =
+        program("""
+        def back(n, x), do: (if n == 0, do: x, else: keep(back(n - 1, x)))
+        back(3, Enum.to_list(1..200))
+        """)
+
+      {:done, _list, whole} = Ampule.run(program, context: @context)
+
+      # The run has used more than its steps with the list that it made, and
+      # holds the list for the call that waits for it.
+      run =
+        Enum.find_value(1..whole.steps, fn steps ->
+          with {:paused, :slice, run} <- Ampule.run(program, context: @context, steps: steps),
+               {{:back, _id, _value, _env, _k, _depth}, _debt} <- Run.kept(run),
+               do: run,
+               else: (_other -> nil)
+        end)
+
+      {:ok, snapshot} = Ampule.dump(run)
+      assert {:ok, ^run} = Ampule.load(snapshot, program)
+      assert {:back, id, [_ | _], _variables, [frame | _]} = elem(state(snapshot), 6)
+      assert elem(frame, 1) == id
+
+      machine = fn change -> fn state -> put_elem(state, 6, change.(elem(state, 6))) end end
+      nobody = "a value is there for a node that does not wait for one"
+
+      for {change, why} <- [
+            {machine.(&put_elem(&1, 1, id - 1)), nobody},
+            {machine.(&put_elem(&1, 1, 0)), nobody},
+            {machine.(&put_elem(&1, 4, [])), nobody},
+            {machine.(&put_elem(&1, 4, tl(elem(&1, 4)))), nobody},
+            {machine.(&put_elem(&1, 1, 9_999)), "it names a node that the program does not have"},
+            {machine.(&put_elem(&1, 1, :here)), "it names a node that the program does not have"},
+            {machine.(&put_elem(&1, 2, self())), "it holds something that a script cannot hold"},
+            {machine.(&put_elem(&1, 2, List.duplicate(1, 120_000))),
+             "the run holds more parts than its limit"},
+            {machine.(&Tuple.delete_at(&1, 2)), "it does not say where the run stands"}
+          ] do
+        assert {why, Ampule.load(forge(snapshot, change), program)} ==
+                 {why, {:error, {:damaged, why}}}
+      end
+    end
+
     test "says what is wrong with a frame of with that does not fit" do
       program = program(~S|with a <- 1, b <- ask("x"), c <- 2, do: {a, b, c}|)
       {:waiting, _request, run} = Ampule.run(program, context: @context)
