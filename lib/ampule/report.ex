@@ -22,9 +22,9 @@ defmodule Ampule.Report do
       iex> {:ok, program} = Ampule.compile(source, %Ampule.Dialect{}, file: "count.amp")
       iex> {:error, error, _run} = Ampule.run(program)
       iex> error.report.at
-      %{file: "count.amp", line: 2, column: 15, in: "count/1"}
+      %{file: "count.amp", module: nil, line: 2, column: 15, in: "count/1"}
       iex> error.report.stack
-      [%{in: "the main flow", file: "count.amp", line: 5, times: 1, through: nil}]
+      [%{in: "the main flow", file: "count.amp", module: nil, line: 5, times: 1, through: nil}]
       iex> error.report.variables
       [{"n", ~S("one")}]
 
@@ -39,6 +39,28 @@ defmodule Ampule.Report do
       called from the main flow, count.amp:5
       variables there: n = "one"
   ```
+
+  ## Places in script modules
+
+  A place can be in a script module that the script was built from. It then has the
+  name of that module, and its file is the one that the loader named for the module:
+
+      iex> loader = fn "Shop" ->
+      ...>   {:ok, "defmodule Shop do\n  def total(price, count), do: price * count\nend", file: "shop.amp"}
+      ...> end
+      iex> {:ok, program} = Ampule.compile(~S|Shop.total("ten", 3)|, %Ampule.Dialect{}, loader: loader)
+      iex> {:error, error, _run} = Ampule.run(program)
+      iex> error.report.at
+      %{file: "shop.amp", module: "Shop", line: 2, column: 38, in: "Shop.total/2"}
+      iex> error.report |> Ampule.Report.format(loader: loader) |> String.split("\n") |> Enum.take(5)
+      [
+        ~S|** (script error) arithmetic needs numbers, but this is "ten" and 3|,
+        "    shop.amp:2:38: in Shop.total/2",
+        "      |",
+        "    2 |   def total(price, count), do: price * count",
+        "      |                                      ^"
+      ]
+
   """
 
   import Ampule.Walk, only: [is_exposed: 1]
@@ -65,9 +87,15 @@ defmodule Ampule.Report do
   @typedoc ~S"""
   A place in a script: the file, the line and the column, and the function it is in,
   such as `"count/1"` or `"the main flow"`.
+
+  `:module` is the name of the script module that the place is in, and `nil` for a
+  place in the script itself. The file is then the one that the loader named for
+  that module, or `nil`, and the function has the name of the module in front, as in
+  `"Routing.weight/2"`.
   """
   @type place :: %{
           file: String.t() | nil,
+          module: String.t() | nil,
           line: pos_integer | nil,
           column: pos_integer | nil,
           in: String.t()
@@ -84,6 +112,7 @@ defmodule Ampule.Report do
   @type call :: %{
           in: String.t(),
           file: String.t() | nil,
+          module: String.t() | nil,
           line: pos_integer | nil,
           times: pos_integer,
           through: String.t() | nil
@@ -152,6 +181,11 @@ defmodule Ampule.Report do
 
   - `:source`: the text of the script. With it, the text shows the line of the script
     with a marker under the place.
+  - `:loader`: the function that gives the text of a script module, as
+    `Ampule.compile/3` takes it. With it, the text shows the line for a place in a
+    module as well. It is asked for the one module that the place is in, and it
+    gives the text as it is today: the line is the right one for as long as the
+    module has not been edited since the script was compiled.
   - `:host`: `true` to show the part for the host developer as well.
 
   ## Examples
@@ -180,7 +214,7 @@ defmodule Ampule.Report do
   """
   @spec format(t, keyword) :: String.t()
   def format(%__MODULE__{} = report, opts \\ []) when is_list(opts) do
-    opts = Keyword.validate!(opts, source: nil, host: false)
+    opts = Keyword.validate!(opts, source: nil, loader: nil, host: false)
 
     head =
       case report.kind do
@@ -193,7 +227,7 @@ defmodule Ampule.Report do
 
     lines =
       [head] ++
-        at_lines(report.at, opts[:source]) ++
+        at_lines(report.at, opts) ++
         Enum.map(report.stack, &call_line/1) ++
         more_lines(report.more_calls) ++
         waiting_lines(report.waiting) ++
@@ -203,16 +237,34 @@ defmodule Ampule.Report do
     Enum.join(lines, "\n")
   end
 
-  defp at_lines(nil, _source), do: []
+  defp at_lines(nil, _opts), do: []
 
-  defp at_lines(at, source) do
+  defp at_lines(at, opts) do
+    source = text_of(at.module, opts)
     excerpt = if is_binary(source) and at.line, do: excerpt(source, at.line)
-    place_lines(at.file, at.line, at.column, at.in, excerpt)
+    place_lines(shown(at), at.line, at.column, at.in, excerpt)
   end
+
+  # The text that a place is in: that of the script, or that of a module as the
+  # loader has it.
+  defp text_of(nil, opts), do: opts[:source]
+
+  defp text_of(module, opts) do
+    loader = opts[:loader]
+
+    case is_function(loader, 1) && loader.(module) do
+      {:ok, source} -> source
+      {:ok, source, _more} -> source
+      _none -> nil
+    end
+  end
+
+  # What the text of a place is called: its file, or else its module.
+  defp shown(%{file: file, module: module}), do: file || module || "script"
 
   defp call_line(call) do
     times = if call.times > 1, do: " (#{call.times} times)", else: ""
-    place = if call.line, do: ", #{call.file || "script"}:#{call.line}", else: ""
+    place = if call.line, do: ", #{shown(call)}:#{call.line}", else: ""
     through = if call.through, do: ", through #{call.through}", else: ""
     "    called from #{call.in}#{place}#{through}#{times}"
   end
@@ -226,7 +278,7 @@ defmodule Ampule.Report do
   defp waiting_lines(%{at: at, stack: stack, more_calls: more}) do
     [
       "    which handles an event that arrived",
-      "    while the script was waiting at #{at.file || "script"}:#{at.line}, in #{at.in}"
+      "    while the script was waiting at #{shown(at)}:#{at.line}, in #{at.in}"
     ] ++ Enum.map(stack, &call_line/1) ++ more_lines(more)
   end
 
@@ -328,8 +380,9 @@ defmodule Ampule.Report do
     %__MODULE__{kind: kind, message: message, hint: hint}
   end
 
-  def build(%Program{file: file} = program, kind, message, hint, place) do
+  def build(%Program{} = program, kind, message, hint, place) do
     debug = Program.debug(program)
+    files = Program.texts(program)
 
     {_nodes, _functions, layout, shared} = Program.code(program)
     script_nodes = elem(layout, 0)
@@ -339,17 +392,17 @@ defmodule Ampule.Report do
         %__MODULE__{kind: kind, message: message, hint: hint}
 
       {id, env, k} ->
-        {calls, more} = stack(k, debug, file, script_nodes, nil, 0, [])
+        {calls, more} = stack(k, debug, files, script_nodes, nil, 0, [])
 
         %__MODULE__{
           kind: kind,
           message: message,
           hint: hint,
-          at: place(id, debug, file),
+          at: place(id, debug, files),
           stack: calls,
           more_calls: more,
           variables: variables(id, env, debug, shared),
-          waiting: waiting(List.last(k), debug, file)
+          waiting: waiting(List.last(k), debug, files)
         }
     end
   end
@@ -367,17 +420,17 @@ defmodule Ampule.Report do
     {:took, handler, wait, kept, length(more)}
   end
 
-  defp waiting({:took, _handler, wait, calls, more}, debug, file) do
+  defp waiting({:took, _handler, wait, calls, more}, debug, files) do
     stack =
       for call <- calls do
-        at = place(call, debug, file)
-        %{in: at.in, file: at.file, line: at.line, times: 1, through: nil}
+        at = place(call, debug, files)
+        %{in: at.in, file: at.file, module: at.module, line: at.line, times: 1, through: nil}
       end
 
-    %{at: place(wait, debug, file), stack: fold(stack), more_calls: more}
+    %{at: place(wait, debug, files), stack: fold(stack), more_calls: more}
   end
 
-  defp waiting(_frame, _debug, _file), do: nil
+  defp waiting(_frame, _debug, _files), do: nil
 
   # A place inside a function of the library is shown as the place of the call
   # that led into the library: that is where the script stands. The code of the
@@ -389,9 +442,13 @@ defmodule Ampule.Report do
   defp caller([_frame | k], first), do: caller(k, first)
   defp caller([], _first), do: nil
 
-  defp place(id, debug, file) do
+  # The text that a node is written in is that of the function it is in: the
+  # script, or one of its modules.
+  defp place(id, debug, files) do
     {line, column} = elem(debug.places, id)
-    %{file: file, line: line, column: column, in: elem(debug.labels, elem(debug.owners, id))}
+    owner = elem(debug.owners, id)
+    {file, module} = elem(files, elem(debug.units, owner))
+    %{file: file, module: module, line: line, column: column, in: elem(debug.labels, owner)}
   end
 
   # The calls are read off the continuation: a frame that returns to a caller
@@ -402,25 +459,25 @@ defmodule Ampule.Report do
   # The calls inside the library are not entries. The call of the script that
   # went into the library says which function of the library it went through:
   # the one that made the outermost of those calls.
-  defp stack([], _debug, _file, _first, _inside, count, calls),
+  defp stack([], _debug, _files, _first, _inside, count, calls),
     do: {fold(Enum.reverse(calls)), max(count - @max_calls, 0)}
 
-  defp stack([{:ret, _env, call} | k], debug, file, first, _inside, count, calls)
+  defp stack([{:ret, _env, call} | k], debug, files, first, _inside, count, calls)
        when call >= first,
-       do: stack(k, debug, file, first, library(call, debug), count, calls)
+       do: stack(k, debug, files, first, library(call, debug), count, calls)
 
-  defp stack([{:ret, _env, call} | k], debug, file, first, inside, count, calls)
+  defp stack([{:ret, _env, call} | k], debug, files, first, inside, count, calls)
        when count < @max_calls do
-    at = place(call, debug, file)
-    entry = %{in: at.in, file: at.file, line: at.line, times: 1, through: inside}
-    stack(k, debug, file, first, nil, count + 1, [entry | calls])
+    at = place(call, debug, files)
+    entry = Map.merge(Map.delete(at, :column), %{times: 1, through: inside})
+    stack(k, debug, files, first, nil, count + 1, [entry | calls])
   end
 
-  defp stack([{:ret, _env, _call} | k], debug, file, first, _inside, count, calls),
-    do: stack(k, debug, file, first, nil, count + 1, calls)
+  defp stack([{:ret, _env, _call} | k], debug, files, first, _inside, count, calls),
+    do: stack(k, debug, files, first, nil, count + 1, calls)
 
-  defp stack([_frame | k], debug, file, first, inside, count, calls),
-    do: stack(k, debug, file, first, inside, count, calls)
+  defp stack([_frame | k], debug, files, first, inside, count, calls),
+    do: stack(k, debug, files, first, inside, count, calls)
 
   # The function of the library that a call is written in, as a script calls
   # it: without the number of its arguments, which can be that of a helper.

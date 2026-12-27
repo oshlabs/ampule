@@ -227,7 +227,7 @@ defmodule AmpuleTest do
 
       assert %Report{kind: :paused} = report = Ampule.where(run)
       assert report.message == "the steps of this call are used up"
-      assert report.at == %{file: "w.amp", line: 2, column: 7, in: "the main flow"}
+      assert report.at == %{file: "w.amp", module: nil, line: 2, column: 7, in: "the main flow"}
       assert report.stack == []
       assert report.variables == [{"x", "1"}]
     end

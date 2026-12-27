@@ -71,6 +71,7 @@ defmodule Ampule.Program do
   alias Ampule.Diagnostic
   alias Ampule.Dialect
   alias Ampule.Limits
+  alias Ampule.Modules
   alias Ampule.Verifier
 
   # The version of the form of the code, which is part of what the hash covers,
@@ -80,7 +81,17 @@ defmodule Ampule.Program do
   @magic "AMPP"
 
   @enforce_keys [:hash, :dialect, :code, :debug, :needs]
-  defstruct [:hash, :dialect, :file, :code, :debug, :needs, warnings: [], format: @format]
+  defstruct [
+    :hash,
+    :dialect,
+    :file,
+    :code,
+    :debug,
+    :needs,
+    modules: [],
+    warnings: [],
+    format: @format
+  ]
 
   @typedoc "The code of a program. A host must not rely on what is inside."
   @opaque code :: {nodes :: tuple, functions :: tuple, library :: tuple, names :: map}
@@ -148,6 +159,17 @@ defmodule Ampule.Program do
           | {:missing, [missing, ...]}
 
   @typedoc ~S"""
+  A script module as a program was built from it: its name, the name that the loader
+  gave for its file, or `nil`, and the SHA-256 digest of its text.
+
+  A program holds the code of its modules, and a run of it never asks for a module
+  again. The digest is there for the host: a module whose text has another digest
+  today has been edited since, and the scripts that were built from it can be
+  compiled again.
+  """
+  @type module_version :: %{name: String.t(), file: String.t() | nil, digest: <<_::256>>}
+
+  @typedoc ~S"""
   A compiled script.
 
   - `:hash`: the identity of the program, 32 bytes. It covers what the program does,
@@ -156,6 +178,8 @@ defmodule Ampule.Program do
     the runs of this program, unless a run is given others.
   - `:file`: the name that diagnostics and reports show for the script.
   - `:code` and `:debug`: the compiled script and what error reports need.
+  - `:modules`: the script modules that the program was built from, in the order in
+    which they were fetched, see `t:module_version/0`.
   - `:needs`: what the program uses of its dialect, see `t:needs/0`.
   - `:warnings`: findings that did not stop the compilation. Always empty for now.
   - `:format`: the version of the form of this struct.
@@ -166,6 +190,7 @@ defmodule Ampule.Program do
           file: String.t() | nil,
           code: code,
           debug: debug,
+          modules: [module_version],
           needs: needs,
           warnings: [Diagnostic.t()],
           format: pos_integer
@@ -176,8 +201,9 @@ defmodule Ampule.Program do
   # functions below.
 
   @doc false
-  @spec new(Dialect.t(), String.t() | nil, tuple, map) :: t
-  def new(%Dialect{} = dialect, file, code, debug) when is_tuple(code) and is_map(debug) do
+  @spec new(Dialect.t(), String.t() | nil, tuple, map, [module_version]) :: t
+  def new(%Dialect{} = dialect, file, code, debug, modules \\ [])
+      when is_tuple(code) and is_map(debug) and is_list(modules) do
     # The compiler gives the code with every atom of the script as its name, and
     # every command as its name. That is what the hash covers, so a program is the
     # same program in every dialect that has what it uses. What runs has each
@@ -191,6 +217,7 @@ defmodule Ampule.Program do
       file: file,
       code: linked,
       debug: debug,
+      modules: modules,
       needs: needs(code)
     }
   end
@@ -200,8 +227,10 @@ defmodule Ampule.Program do
   # The features and the modules of the library are those that the code of the
   # script uses. The functions of the library that a program brings along are
   # code of Ampule's own: they are written with every feature, whatever the
-  # dialect has.
-  defp needs({nodes, functions, {script_nodes, script_functions, names, blocks, handlers}}) do
+  # dialect has. A script module is made of functions, so its functions are no
+  # use of def: what a program with modules needs is import.
+  defp needs({nodes, functions, layout}) do
+    {script_nodes, script_functions, names, blocks, handlers, modules} = layout
     all = Tuple.to_list(nodes)
     nodes = Enum.take(all, script_nodes)
     functions = functions |> Tuple.to_list() |> Enum.take(script_functions)
@@ -213,12 +242,15 @@ defmodule Ampule.Program do
         for {patterns, _guard, _body} <- clauses, pattern <- List.wrap(patterns), do: pattern
 
     # Function 0 is the main flow. The others are those of def and of fn, the
-    # blocks and the handlers.
-    defined = length(functions) - 1 - length(blocks) - length(handlers) - length(made)
+    # blocks, the handlers and the functions of the modules.
+    in_modules = modules |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+    starts = 1 + length(blocks) + length(handlers)
+    defined = length(functions) - starts - length(made) - in_modules
     in_guards = for {_patterns, guard, _body} <- clauses, name <- read_by(guard), do: name
 
     %{
-      features: features(nodes, patterns, made != [], defined > 0),
+      features:
+        features(nodes, patterns, %{fn: made != [], def: defined > 0, import: modules != []}),
       library: modules(nodes, script_functions, names),
       commands: called(all, :command),
       effects: called(all, :effect),
@@ -231,13 +263,14 @@ defmodule Ampule.Program do
 
   # The features that the code of the script uses, in the order of the list of
   # all of them.
-  defp features(nodes, patterns, fn?, def?) do
+  defp features(nodes, patterns, functions) do
     for {feature, true} <- [
           if: Enum.any?(nodes, &match?({:if, _condition, _then, _otherwise}, &1)),
           case: Enum.any?(nodes, &match?({:case, _subject, _clauses}, &1)),
           with: Enum.any?(nodes, &match?({:with, _steps, _body, _clauses}, &1)),
-          fn: fn?,
-          def: def?,
+          fn: functions.fn,
+          def: functions.def,
+          import: functions.import,
           raise: Enum.any?(nodes, &match?({:op1, :raise, _text}, &1)),
           bits:
             Enum.any?(nodes, &match?({:bits, _nodes, _segments}, &1)) or
@@ -375,8 +408,9 @@ defmodule Ampule.Program do
   @doc ~S"""
   Turns a program into a binary, which `load/3` turns back into the program.
 
-  The binary holds the compiled script and what error reports need, and it starts
-  with the hash of the program. It does not hold the dialect or the limits.
+  The binary holds the compiled script and what error reports need, with the code of
+  the script modules that the script was built from, and it starts with the hash of
+  the program. It does not hold the dialect or the limits.
 
   ## Examples
 
@@ -391,7 +425,11 @@ defmodule Ampule.Program do
     code = Compiler.unlink(program.code)
     # The names are put back exactly, so this is the code that the hash was made of.
     ^hash = hash(code)
-    body = :erlang.term_to_binary({program.file, code, program.debug}, minor_version: 2)
+    modules = for module <- program.modules, do: {module.name, module.file, module.digest}
+
+    body =
+      :erlang.term_to_binary({program.file, code, program.debug, modules}, minor_version: 2)
+
     <<@magic, @format, hash::binary, body::binary>>
   end
 
@@ -442,10 +480,11 @@ defmodule Ampule.Program do
   # A stored program never makes load/3 raise: whatever fails in here in a way
   # that nobody thought of is a refusal as well.
   defp read(body, hash, dialect) do
-    with {:ok, {file, code, debug}} <- decode(body),
+    with {:ok, {file, code, debug, modules}} <- decode(body),
          :ok <- verified(code, debug, hash, dialect.limits),
+         {:ok, modules} <- versions(modules, code),
          :ok <- complete(code, dialect) do
-      {:ok, new(dialect, file, code, debug)}
+      {:ok, new(dialect, file, code, debug, modules)}
     end
   rescue
     _exception -> {:error, {:damaged, "it is not a program that Ampule wrote"}}
@@ -456,9 +495,9 @@ defmodule Ampule.Program do
   # The verifier reads the binary: see Ampule.Verifier.decode/1 for why.
   defp decode(body) do
     case Verifier.decode(body) do
-      {:ok, {file, code, debug}} ->
-        if is_nil(file) or (is_binary(file) and String.valid?(file)),
-          do: {:ok, {file, code, debug}},
+      {:ok, {file, code, debug, modules}} ->
+        if file?(file),
+          do: {:ok, {file, code, debug, modules}},
           else: {:error, {:damaged, "the name of its file is not text"}}
 
       {:ok, _other} ->
@@ -468,6 +507,28 @@ defmodule Ampule.Program do
         {:error, {:damaged, why}}
     end
   end
+
+  defp file?(file),
+    do: is_nil(file) or (is_binary(file) and byte_size(file) <= 4096 and String.valid?(file))
+
+  # The modules that the program was built from, one for every module that its
+  # code has functions of. The code has passed the verifier.
+  defp versions(modules, {_nodes, _functions, layout}) when is_list(modules) do
+    versions =
+      for {name, file, <<_::256>> = digest} <- modules,
+          Modules.name?(name) and file?(file),
+          do: %{name: name, file: file, digest: digest}
+
+    names = Enum.map(versions, & &1.name)
+
+    if length(versions) == length(modules) and length(modules) == length(elem(layout, 5)) and
+         names == Enum.uniq(names),
+       do: {:ok, versions},
+       else: {:error, {:damaged, "its script modules are not those of its code"}}
+  end
+
+  defp versions(_other, _code),
+    do: {:error, {:damaged, "its script modules are not those of its code"}}
 
   defp verified(code, debug, hash, limits) do
     case Verifier.check(code, debug, limits) do
@@ -582,7 +643,7 @@ defmodule Ampule.Program do
   """
   @spec entries(t) :: [atom | {atom, String.t() | integer | atom | Ampule.Symbol.t()}]
   def entries(%__MODULE__{code: {_nodes, _functions, layout, shared}, dialect: dialect}) do
-    {_script_nodes, _script_functions, _names, blocks, _handlers} = layout
+    blocks = elem(layout, 3)
     known = Map.new(dialect.entries, &{Atom.to_string(&1.name), &1.name})
 
     for {name, key, _index} <- blocks do
@@ -605,7 +666,7 @@ defmodule Ampule.Program do
   # program does not have.
   @spec start(t, term) :: {:ok, non_neg_integer} | :error
   def start(%__MODULE__{code: {_nodes, _functions, layout, _shared}}, entry) do
-    {_script_nodes, _script_functions, _names, blocks, _handlers} = layout
+    blocks = elem(layout, 3)
 
     wanted =
       case entry do
@@ -630,9 +691,7 @@ defmodule Ampule.Program do
   @spec handler(t, String.t()) :: non_neg_integer | nil
   def handler(%__MODULE__{code: {_nodes, _functions, layout, _shared}}, event)
       when is_binary(event) do
-    {_script_nodes, _script_functions, _names, _blocks, handlers} = layout
-
-    case List.keyfind(handlers, event, 0) do
+    case layout |> elem(4) |> List.keyfind(event, 0) do
       {_event, index} -> index
       nil -> nil
     end
@@ -645,4 +704,12 @@ defmodule Ampule.Program do
   @doc false
   @spec debug(t) :: map
   def debug(%__MODULE__{debug: debug}), do: debug
+
+  @doc false
+  # The texts that the program was built from, in the order of their numbers:
+  # the script, and then its modules. Each is the name of its file and the name
+  # of its module, which is nil for the script.
+  @spec texts(t) :: tuple
+  def texts(%__MODULE__{file: file, modules: modules}),
+    do: List.to_tuple([{file, nil} | for(module <- modules, do: {module.file, module.name})])
 end

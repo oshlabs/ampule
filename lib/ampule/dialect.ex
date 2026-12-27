@@ -172,7 +172,12 @@ defmodule Ampule.Dialect do
   `tuple_size`, `map_size`, `byte_size`, `is_map_key`, and the tests `is_integer`,
   `is_float`, `is_number`, `is_binary`, `is_atom`, `is_boolean`, `is_nil`, `is_list`,
   `is_tuple`, `is_map`, `is_struct` and `is_function`. A command cannot have one of their names. Of
-  the features in the table, `:import` and `:regex` have nothing behind them yet.
+  the features in the table, `:regex` has nothing behind it yet.
+
+  `:import` is for script modules, which `Ampule.compile/3` describes. Without it a
+  script cannot use one, and the loader of the host is not asked. A module can define
+  functions in a dialect that has `:def` switched off: such a dialect gives its script
+  authors the functions of its modules, and lets them write none of their own.
 
   The bit syntax is for dialects whose scripts take bytes apart, such as the frames of
   a protocol. It is off unless a dialect asks for it, because most scripts have no use

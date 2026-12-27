@@ -5,7 +5,8 @@ defmodule Ampule.StorageFuzzTest do
   # stored, and what was stored is changed: single bits, and whole parts of what
   # it holds, with a hash that fits the change. Half of the runs are told of an
   # event before they are stored, so that they are stored inside a handler, and
-  # the scripts of the second half of the properties are made of blocks.
+  # the scripts of the second half of the properties are made of blocks. One
+  # script in two is built from script modules, which its program holds.
   # Loading is a border. Whatever it is given:
   #
   #   - it gives a run or a program, or one of its refusals, and never raises,
@@ -53,7 +54,7 @@ defmodule Ampule.StorageFuzzTest do
 
   for seed <- Fuzz.seeds(), {words, scripts, dialect} <- @kinds do
     property "a stored run#{words} that was changed is refused or is a run (seed #{seed})" do
-      check all source <- apply(Generators, unquote(scripts), []),
+      check all script <- Generators.built(unquote(scripts)),
                 limits <- Generators.limits(),
                 steps <- integer(1..3_000),
                 answers <- integer(0..3),
@@ -66,7 +67,7 @@ defmodule Ampule.StorageFuzzTest do
         start = {dialect(unquote(dialect)), pick, limits, steps, answers, event}
 
         outcome =
-          Fuzz.guarded(fn -> rules_of_a_run(source, start, changes, flips) end,
+          Fuzz.guarded(fn -> rules_of_a_run(script, start, changes, flips) end,
             max_heap_bytes: 64 * 1024 * 1024,
             timeout: 20_000
           )
@@ -75,12 +76,12 @@ defmodule Ampule.StorageFuzzTest do
                "with limits #{inspect(limits)}, block #{pick}, a first call of #{steps} steps, " <>
                  "#{answers} answers, the event #{inspect(event, limit: 20, printable_limit: 100)}, " <>
                  "the changes #{inspect(changes, limit: 30)} and the bits #{inspect(flips)}, " <>
-                 "this script:\n\n#{source}"
+                 "this script:\n\n" <> shown(script)
       end
     end
 
     property "a stored program#{words} that was changed is refused or is a program (seed #{seed})" do
-      check all source <- apply(Generators, unquote(scripts), []),
+      check all script <- Generators.built(unquote(scripts)),
                 changes <- Mutate.changes(),
                 flips <- flips(),
                 initial_seed: unquote(seed),
@@ -88,17 +89,26 @@ defmodule Ampule.StorageFuzzTest do
         dialect = dialect(unquote(dialect))
 
         outcome =
-          Fuzz.guarded(fn -> rules_of_a_program(source, dialect, changes, flips) end,
+          Fuzz.guarded(fn -> rules_of_a_program(script, dialect, changes, flips) end,
             max_heap_bytes: 64 * 1024 * 1024,
             timeout: 20_000
           )
 
         assert {:ok, :kept, _micros} = outcome,
                "with the changes #{inspect(changes, limit: 30)} and the bits #{inspect(flips)}, " <>
-                 "this script:\n\n#{source}"
+                 "this script:\n\n" <> shown(script)
       end
     end
   end
+
+  # A script is a text, or a text with the modules that it is built from.
+  defp compiled({source, modules}, dialect),
+    do: Ampule.compile(source, dialect, file: "fuzz.amp", loader: &Map.fetch(modules, &1))
+
+  defp compiled(source, dialect), do: compiled({source, %{}}, dialect)
+
+  defp shown({source, modules}),
+    do: Enum.join([source | modules |> Enum.sort() |> Enum.map(&elem(&1, 1))], "\n")
 
   # The dialect of the scripts: the toolbox, or the toolbox with entries.
   defp dialect(Toolbox), do: Toolbox.__dialect__()
@@ -108,12 +118,12 @@ defmodule Ampule.StorageFuzzTest do
 
   # Runs in the guarded process, and gives :kept or which rule was broken.
   defp rules_of_a_run(
-         source,
+         script,
          {dialect, _pick, _limits, _steps, _answers, _event} = start,
          changes,
          flips
        ) do
-    with {:ok, program} <- Ampule.compile(source, dialect, file: "fuzz.amp"),
+    with {:ok, program} <- compiled(script, dialect),
          {kind, _what, run} when kind in [:waiting, :paused] <- stop(program, start),
          {:ok, snapshot} <- Ampule.dump(run) do
       Fuzz.first_broken([
@@ -258,8 +268,8 @@ defmodule Ampule.StorageFuzzTest do
 
   @limits [run_steps: 3_000, call_depth: 100, value_bytes: 10_000]
 
-  defp rules_of_a_program(source, dialect, changes, flips) do
-    case Ampule.compile(source, dialect, file: "fuzz.amp") do
+  defp rules_of_a_program(script, dialect, changes, flips) do
+    case compiled(script, dialect) do
       {:error, [_diagnostic]} ->
         :kept
 
@@ -284,7 +294,7 @@ defmodule Ampule.StorageFuzzTest do
 
     code =
       case content do
-        {_file, code, _debug} -> code
+        {_file, code, _debug, _modules} -> code
         _other -> nil
       end
 
@@ -428,6 +438,21 @@ defmodule Ampule.StorageFuzzTest do
     assert runs?(program)
     assert a_program(program, Blocks.dialect()) == :kept
     assert rules_of_a_program(blocks, Blocks.dialect(), [{:add, 5, 1}], [{60, 3}]) == :kept
+
+    # A script that is built from a module, stored where it waits in there.
+    module = %{"Alpha" => "defmodule Alpha do\n  def asked(t), do: [ask(t), t]\nend\n"}
+    built = {"import Alpha\nx = asked(\"a\")\nx", module}
+    assert {:ok, %Program{modules: [%{name: "Alpha"}]}} = compiled(built, Toolbox)
+
+    toolbox = Toolbox.__dialect__()
+    {:ok, program} = compiled(built, toolbox)
+    assert {:waiting, %Request{args: ["a"]}, _run} = stop(program, {toolbox, 0, [], 100, 0, nil})
+
+    for change <- [[{:add, 0, 1}], [{:add, 5, 1}], [{:put, 3, []}], [{:drop, 2}, {:twice, 9}]] do
+      assert rules_of_a_run(built, {toolbox, 0, [], 100, 0, nil}, change, [{60, 3}]) == :kept
+      assert rules_of_a_program(built, toolbox, change, [{700, 3}]) == :kept
+    end
+
     # A script of blocks without a block has nothing to start.
     assert {:ok, empty} = Ampule.compile("def f(), do: 1", Blocks.dialect())
     assert runs?(empty)

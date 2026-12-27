@@ -104,6 +104,9 @@ defmodule Ampule.Test.Mutate do
         {:lit, 1},
         {:var, 0},
         {:atom, "nil"},
+        {1, 1},
+        {"Alpha", nil, ""},
+        "Alpha",
         Integer.pow(2, 80),
         -1
       ]),

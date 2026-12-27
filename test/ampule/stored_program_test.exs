@@ -46,15 +46,15 @@ defmodule Ampule.StoredProgramTest do
   defp content(<<"AMPP", 1, _hash::binary-size(32), body::binary>>),
     do: :erlang.binary_to_term(body)
 
-  defp stored({_file, code, _debug} = content, hash \\ nil) do
+  defp stored({_file, code, _debug, _modules} = content, hash \\ nil) do
     hash = hash || :crypto.hash(:sha256, :erlang.term_to_binary({1, code}, minor_version: 2))
     <<"AMPP", 1, hash::binary, :erlang.term_to_binary(content, minor_version: 2)::binary>>
   end
 
   # Changes the code of a stored program, and gives it the hash of the new code.
   defp forge(binary, change) do
-    {file, code, debug} = content(binary)
-    stored({file, change.(code), debug})
+    {file, code, debug, modules} = content(binary)
+    stored({file, change.(code), debug, modules})
   end
 
   defp node_at({nodes, _functions, _main}, kind),
@@ -201,7 +201,7 @@ defmodule Ampule.StoredProgramTest do
 
       {:error, error, _run} = Ampule.run(loaded)
 
-      assert error.report.at == %{file: "wrong.amp", line: 3, column: 5, in: "f/1"}
+      assert error.report.at == %{file: "wrong.amp", module: nil, line: 3, column: 5, in: "f/1"}
       assert error.report.variables == [{"x", "1"}, {"y", "2"}]
       assert summary(Ampule.run(loaded)) == summary(Ampule.run(program))
     end
@@ -377,7 +377,7 @@ defmodule Ampule.StoredProgramTest do
   # The atoms that a stored program has and a dialect does not, in the order in
   # which load/3 names them.
   defp missing_atoms(stored, dialect) do
-    {_file, code, _debug} = content(stored)
+    {_file, code, _debug, _modules} = content(stored)
     names = Dialect.names(dialect)
     for name <- Verifier.atoms(code), not is_map_key(names, name), do: name
   end
@@ -419,7 +419,11 @@ defmodule Ampule.StoredProgramTest do
              "it is compressed"},
             {<<head::binary, 131, 119, byte_size(name), name::binary>>, "it cannot be decoded"},
             {<<head::binary, :erlang.term_to_binary(:nope)::binary>>, "it is not a program"},
-            {<<head::binary, :erlang.term_to_binary({1, 2})::binary>>, "it is not a program"}
+            {<<head::binary, :erlang.term_to_binary({1, 2})::binary>>, "it is not a program"},
+            # The form of a stored program before it had script modules.
+            {<<head::binary,
+               :erlang.term_to_binary(Tuple.delete_at(content(stored), 3))::binary>>,
+             "it is not a program"}
           ] do
         assert Program.load(changed, Toolbox) == {:error, {:damaged, why}}
       end
@@ -428,27 +432,28 @@ defmodule Ampule.StoredProgramTest do
     end
 
     test "refuses code that is not the code of its hash", %{stored: stored} do
-      {file, code, debug} = content(stored)
+      {file, code, debug, modules} = content(stored)
       changed = with_node(code, :lit, fn {:lit, _value} -> {:lit, 12_345} end)
       <<"AMPP", 1, hash::binary-size(32), _body::binary>> = stored
 
-      assert Program.load(stored({file, changed, debug}, hash), Toolbox) ==
+      assert Program.load(stored({file, changed, debug, modules}, hash), Toolbox) ==
                {:error, {:damaged, "its code is not the code that its hash was made of"}}
 
       # With the hash of the new code it is another program, and a program.
-      assert {:ok, other} = Program.load(stored({file, changed, debug}), Toolbox)
+      assert {:ok, other} = Program.load(stored({file, changed, debug, modules}), Toolbox)
       assert other.hash != hash
     end
 
     test "refuses a name of the file that is no text", %{stored: stored} do
-      {_file, code, debug} = content(stored)
+      {_file, code, debug, modules} = content(stored)
 
-      for file <- [:file, 5, <<255>>, ["a"]] do
-        assert Program.load(stored({file, code, debug}), Toolbox) ==
+      for file <- [:file, 5, <<255>>, ["a"], String.duplicate("a", 4097)] do
+        assert Program.load(stored({file, code, debug, modules}), Toolbox) ==
                  {:error, {:damaged, "the name of its file is not text"}}
       end
 
-      assert {:ok, %Program{file: nil}} = Program.load(stored({nil, code, debug}), Toolbox)
+      assert {:ok, %Program{file: nil}} =
+               Program.load(stored({nil, code, debug, modules}), Toolbox)
     end
 
     test "says what is wrong with code that the compiler could not have made", %{stored: stored} do
@@ -488,7 +493,7 @@ defmodule Ampule.StoredProgramTest do
             {fn {nodes, functions, layout} ->
                {nodes, functions, put_elem(layout, 2, ["Enum.map/2"])}
              end, "the functions of the library do not have a name each"},
-            {fn {nodes, functions, {count, script, names, _blocks, _handlers}} ->
+            {fn {nodes, functions, {count, script, names, _blocks, _handlers, _modules}} ->
                {nodes, functions, {count, script, names}}
              end, "it does not say where the code of the script ends"},
             {fn {nodes, functions, layout} -> {nodes, functions, put_elem(layout, 3, :nope)} end,
@@ -745,11 +750,19 @@ defmodule Ampule.StoredProgramTest do
     end
 
     test "says what is wrong with what error reports need", %{stored: stored} do
-      {file, code, debug} = content(stored)
+      {file, code, debug, modules} = content(stored)
       {nodes, functions, _main} = code
 
       for {change, why} <- [
             {fn _debug -> :nope end, "it has not what error reports need"},
+            {&Map.delete(&1, :units), "it has not what error reports need"},
+            {&Map.put(&1, :units, Tuple.to_list(&1.units)), "it has not what error reports need"},
+            {&Map.put(&1, :units, Tuple.insert_at(&1.units, 0, 0)),
+             "what error reports need does not fit the code"},
+            {&Map.put(&1, :units, put_elem(&1.units, 1, 1)),
+             "a function is in a script module that is not there"},
+            {&Map.put(&1, :units, put_elem(&1.units, 1, :script)),
+             "a function is in a script module that is not there"},
             {&Map.delete(&1, :places), "it has not what error reports need"},
             {&Map.put(&1, :more, 1), "it has not what error reports need"},
             {&Map.put(&1, :places, Tuple.to_list(&1.places)),
@@ -776,7 +789,7 @@ defmodule Ampule.StoredProgramTest do
             {&Map.put(&1, :slots, %{0 => [{0, "x"}]}), "a variable has no name"},
             {&Map.put(&1, :slots, %{0 => [{0, :x, 0, 1}]}), "a name is not text"}
           ] do
-        assert {why, Program.load(stored({file, code, change.(debug)}), Toolbox)} ==
+        assert {why, Program.load(stored({file, code, change.(debug), modules}), Toolbox)} ==
                  {why, {:error, {:damaged, why}}}
       end
 

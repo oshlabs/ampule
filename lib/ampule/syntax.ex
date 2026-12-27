@@ -76,20 +76,21 @@ defmodule Ampule.Syntax do
   @block_atoms [:do, :else, :after, :rescue, :catch]
 
   @doc ~S"""
-  Parses the text of a script.
+  Parses the text of a script, or of a script module.
 
-  Gives the forms at the top level of the script, or the place, the message and
-  the hint of what is wrong with the text. It does not raise, whatever the text is.
+  Gives the forms at the top level of the text, or the place, the message and
+  the hint of what is wrong with it. It does not raise, whatever the text is.
+  `what` is the word that the messages have for the text: "script" or "module".
   """
-  @spec parse(binary, Limits.t()) ::
+  @spec parse(binary, Limits.t(), String.t()) ::
           {:ok, [form]} | {:error, {position | nil, String.t(), String.t() | nil}}
-  def parse(source, %Limits{} = limits) when is_binary(source) do
+  def parse(source, %Limits{} = limits, what \\ "script") when is_binary(source) do
     cond do
       byte_size(source) > limits.source_bytes ->
-        {:error, {nil, "the script is larger than #{limits.source_bytes} bytes", nil}}
+        {:error, {nil, "the #{what} is larger than #{limits.source_bytes} bytes", nil}}
 
       not String.valid?(source) ->
-        {:error, {first_invalid(source), "the script is not valid UTF-8 text", nil}}
+        {:error, {first_invalid(source), "the #{what} is not valid UTF-8 text", nil}}
 
       true ->
         with {:ok, quoted} <- quoted(source), do: {:ok, top(quoted)}

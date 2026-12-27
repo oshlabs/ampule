@@ -8,9 +8,13 @@ defmodule Ampule.Test.Generators do
     functions that call themselves, with values that grow, and now and then with a
     value of the wrong kind. It has handlers for events as well.
   - `blocks/0` gives such a script for a dialect whose scripts are made of blocks.
+  - `modular/1` gives a script of one of the two with its functions in script modules,
+    `built/1` gives a script that is built from modules one time in two, and `hidden/1`
+    one that calls a private function of a module.
   - `event/0` gives an event of the toolbox with a value, as a host might send it.
   - `noise/0` gives text made of pieces of Elixir in no order.
-  - `damaged/0` gives a script of `script/0` with changes at a few random places.
+  - `damaged/1` gives a script of `script/0` with changes at a few random places, and
+    `damaged_modules/0` a script with a module that has gone wrong.
   - `limits/0` and `slices/0` give limits for a run and the steps of its calls.
   - `host_term/0` gives a term as a host might hand it to a script.
   - `sample/3` gives the same values of a generator every time it is asked.
@@ -107,10 +111,14 @@ defmodule Ampule.Test.Generators do
     end)
   end
 
-  defp script(depth, context) do
+  defp script(depth, context),
+    do: map(script_parts(depth, context), fn {defs, rest} -> Enum.join(defs) <> rest end)
+
+  # The parts of a script: its functions, a text for each, and the rest.
+  defp script_parts(depth, context) do
     map(
       fixed_list([definitions(depth, context), main(depth, context), handlers(depth, context)]),
-      fn [defs, main, handlers] -> defs <> main <> handlers end
+      fn [defs, main, handlers] -> {defs, main <> handlers} end
     )
   end
 
@@ -132,15 +140,196 @@ defmodule Ampule.Test.Generators do
     end)
   end
 
-  defp blocks(depth, context) do
+  defp blocks(depth, context),
+    do: map(blocks_parts(depth, context), fn {defs, rest} -> Enum.join(defs) <> rest end)
+
+  defp blocks_parts(depth, context) do
     # A block that came twice is written once. Asking for blocks that all
     # differ would fail now and then: there are few of them to choose from.
     bind(list_of(block_start(), min_length: 1, max_length: 4), fn starts ->
       [definitions(depth, context), handlers(depth, context)]
       |> Enum.concat(starts |> Enum.uniq() |> Enum.map(&block(&1, depth, context)))
       |> fixed_list()
-      |> map(fn [defs, handlers | blocks] -> defs <> Enum.join(blocks) <> handlers end)
+      |> map(fn [defs, handlers | blocks] -> {defs, Enum.join(blocks) <> handlers} end)
     end)
+  end
+
+  # The script modules that the functions of a script are put in.
+  @modules ["Alpha", "Beta.Gamma", "Tools_2"]
+
+  @doc """
+  A script of `script/0`, or one of `blocks/0` for `:blocks`, with its functions in
+  script modules. It gives three things: the script as it is, with its functions; the
+  same script without them, which imports the modules; and those modules by name, as
+  a loader has them.
+
+  The two scripts do the same, step for step. Each function is in one of three
+  modules, and each module imports the other two. About half of the functions are
+  called by the name of their module wherever they are called, as in
+  `Alpha.loop(1, 2)`, and the others without it. A function that only its own
+  module names is written with `defp` there.
+
+      iex> [{script, split, modules}] = Ampule.Test.Generators.sample(Ampule.Test.Generators.modular(), 1, 1)
+      iex> {:ok, _program} = Ampule.compile(script, Ampule.Test.Toolbox)
+      iex> {:ok, program} = Ampule.compile(split, Ampule.Test.Toolbox, loader: &Map.fetch(modules, &1))
+      iex> for module <- program.modules, do: module.name
+      ["Alpha", "Beta.Gamma", "Tools_2"]
+  """
+  @spec modular(:script | :blocks) ::
+          StreamData.t({String.t(), String.t(), %{String.t() => String.t()}})
+  def modular(kind \\ :script) when kind in [:script, :blocks] do
+    bind(member_of([nil, 40, 12]), fn sloppy ->
+      context = %__MODULE__{calls: @calls, sloppy: sloppy}
+      sized(&modular(kind, depth(&1), context))
+    end)
+  end
+
+  defp modular(kind, depth, context) do
+    parts =
+      if kind == :script,
+        do: script_parts(depth, context),
+        else: blocks_parts(depth, context)
+
+    # For every function the module that it is put in, and whether it is
+    # called by the name of that module.
+    place = fixed_list([member_of(@modules), boolean()])
+
+    bind(parts, fn {defs, rest} ->
+      map(list_of(place, length: length(defs)), &split(defs, rest, &1))
+    end)
+  end
+
+  # The functions of a script, each in the module that is named for it.
+  defp split(defs, rest, places) do
+    functions =
+      for {text, [module, by_name?]} <- Enum.zip(defs, places) do
+        [_whole, name] = Regex.run(~r/\Adefp? (\w+)\(/, text)
+        %{name: name, module: module, by_name?: by_name?, text: text}
+      end
+
+    # Every function of a script can call its private functions. In a module
+    # they are for that module alone. So a function is written with defp in
+    # its module when nothing outside of that module names it, whatever it is
+    # in the script. One that is called by the name of its module is public,
+    # as in Elixir, even where only its own module calls it.
+    functions =
+      for function <- functions do
+        outside = for other <- functions, other.module != function.module, do: other.text
+        private? = not function.by_name? and not named?(function.name, [rest | outside])
+        Map.put(function, :private?, private?)
+      end
+
+    by_name = for %{by_name?: true} = function <- functions, do: {function.name, function.module}
+
+    modules =
+      Map.new(@modules, fn module ->
+        imports = for other <- @modules, other != module, do: "  import #{other}\n"
+
+        texts =
+          for %{module: ^module} = function <- functions,
+              do: function |> written() |> by_name(by_name)
+
+        {module, "defmodule #{module} do\n#{imports}\n#{texts}end\n"}
+      end)
+
+    imports = Enum.map_join(@modules, &"import #{&1}\n")
+    {Enum.join(defs) <> rest, imports <> "\n" <> by_name(rest, by_name), modules}
+  end
+
+  # The text of a function with def or with defp in front of each of its
+  # clauses.
+  defp written(%{name: name, text: text, private?: private?}) do
+    word = if private?, do: "defp", else: "def"
+    String.replace(text, ~r/^defp? #{name}\(/m, "#{word} #{name}(")
+  end
+
+  # Whether one of the texts calls the function of that name, or makes a
+  # function value of it. The texts are those of a script that has all of its
+  # functions in it, so no name of a module stands in front.
+  defp named?(name, texts),
+    do: Enum.any?(texts, &(&1 =~ ~r/(?<!\w)(?<!\w\.)#{name}\(|&#{name}\//))
+
+  # A text with the calls of some functions, and the function values of them,
+  # written with the name of the module. Where a function is defined its name
+  # stays as it is.
+  defp by_name(text, functions) do
+    Enum.reduce(functions, text, fn {function, module}, text ->
+      text
+      |> String.replace(
+        ~r/(?<![\w&:])(?<!\w\.)(?<!def )(?<!defp )#{function}\(/,
+        "#{module}.#{function}("
+      )
+      |> String.replace("&#{function}/", "&#{module}.#{function}/")
+    end)
+  end
+
+  @doc """
+  A script of `modular/1` with one mistake in its modules: a function that is
+  called from outside of its module is written with `defp` there.
+
+  Gives the script that imports its functions, the modules, and the module and
+  the name of that function. No such script compiles.
+
+      iex> [{_script, modules, {module, name}}] =
+      ...>   Ampule.Test.Generators.sample(Ampule.Test.Generators.hidden(), 1, 1)
+      iex> modules[module] =~ "defp " <> name <> "("
+      true
+  """
+  @spec hidden(:script | :blocks) ::
+          StreamData.t({String.t(), %{String.t() => String.t()}, {String.t(), String.t()}})
+  def hidden(kind \\ :script) do
+    kind
+    |> modular()
+    |> bind(fn {_script, split, modules} -> hidden(split, modules) end)
+    # A small script may call no function from outside of its module: about
+    # one in three of the smallest do not.
+    |> filter(&(&1 != nil), 100)
+  end
+
+  defp hidden(split, modules) do
+    case called_from_outside(split, modules) do
+      [] ->
+        constant(nil)
+
+      functions ->
+        map(member_of(functions), fn {module, name} ->
+          text = String.replace(modules[module], ~r/^def #{name}\(/m, "defp #{name}(")
+          {split, %{modules | module => text}, {module, name}}
+        end)
+    end
+  end
+
+  # The public functions of the modules that the script or another module
+  # names: with the name of the module or without it, in a call or as a
+  # function value.
+  defp called_from_outside(split, modules) do
+    prefix = "(?:" <> Enum.map_join(@modules, "|", &Regex.escape/1) <> ")\\."
+
+    for module <- @modules,
+        [_whole, name] <- Enum.uniq(Regex.scan(~r/^def (\w+)\(/m, modules[module])),
+        outside = [split | for(other <- @modules, other != module, do: modules[other])],
+        mention = ~r/(?<![\w&])(?<!\w\.)#{name}\(|#{prefix}#{name}\(|&(?:#{prefix})?#{name}\//,
+        Enum.any?(outside, &(&1 =~ mention)),
+        do: {module, name}
+  end
+
+  @doc """
+  A script with the modules that it is built from: one time in two a script of
+  `script/0`, or of `blocks/0` for `:blocks`, with no modules, and otherwise the script
+  of `modular/1` that imports its functions, with its modules.
+
+      iex> scripts = Ampule.Test.Generators.sample(Ampule.Test.Generators.built(), 20, 1)
+      iex> scripts |> Enum.map(fn {_script, modules} -> map_size(modules) end) |> Enum.uniq() |> Enum.sort()
+      [0, 3]
+  """
+  @spec built(:script | :blocks) :: StreamData.t({String.t(), %{String.t() => String.t()}})
+  def built(kind \\ :script) when kind in [:script, :blocks] do
+    whole = if kind == :script, do: script(), else: blocks()
+
+    one_of([
+      map(whole, &{&1, %{}}),
+      map(modular(kind), fn {_script, split, modules} -> {split, modules} end)
+    ])
   end
 
   # The name of a block with its key, as a script writes them.
@@ -199,10 +388,11 @@ defmodule Ampule.Test.Generators do
 
   @doc """
   A script of `script/0` after one to three changes: bytes taken out, put in, replaced
-  or repeated at random places, or the end cut off.
+  or repeated at random places, or the end cut off. With a generator of texts, it is
+  a text of that generator that is changed.
   """
-  @spec damaged() :: StreamData.t(binary)
-  def damaged do
+  @spec damaged(StreamData.t(binary)) :: StreamData.t(binary)
+  def damaged(texts \\ script()) do
     change =
       fixed_list([
         member_of([:delete, :insert, :replace, :repeat, :cut]),
@@ -211,8 +401,28 @@ defmodule Ampule.Test.Generators do
         one_of([member_of(pieces()), binary(max_length: 4)])
       ])
 
-    map(fixed_list([script(), list_of(change, min_length: 1, max_length: 3)]), fn [text, changes] ->
+    map(fixed_list([texts, list_of(change, min_length: 1, max_length: 3)]), fn [text, changes] ->
       Enum.reduce(changes, text, &damage/2)
+    end)
+  end
+
+  @doc """
+  A script of `modular/1` with its modules, one of which has gone wrong: its text is
+  changed at a few random places, or it holds pieces of Elixir in no order where its
+  functions were, or it is such pieces and nothing else.
+  """
+  @spec damaged_modules() :: StreamData.t({String.t(), %{String.t() => binary}})
+  def damaged_modules do
+    bind(fixed_list([modular(), member_of(@modules)]), fn [{_script, split, modules}, name] ->
+      wrong =
+        one_of([
+          damaged(constant(Map.fetch!(modules, name))),
+          damaged(constant(Map.fetch!(modules, name))),
+          map(noise(), &"defmodule #{name} do\n#{&1}\nend\n"),
+          noise()
+        ])
+
+      map(wrong, &{split, Map.put(modules, name, &1)})
     end)
   end
 
@@ -431,6 +641,7 @@ defmodule Ampule.Test.Generators do
     }
   end
 
+  # The functions that every script defines, a text for each.
   defp definitions(depth, context) do
     in_function = %{context | call_weight: 1}
     with_vars = fn vars -> %{in_function | vars: Map.new(vars)} end
@@ -511,7 +722,6 @@ defmodule Ampule.Test.Generators do
       end)
     ]
     |> fixed_list()
-    |> map(&Enum.join/1)
   end
 
   # The events of the toolbox that a script can have a handler for: how the
@@ -2692,6 +2902,12 @@ defmodule Ampule.Test.Generators do
         "é",
         "→",
         "é = ",
+        "import Foo",
+        "import Alpha",
+        "Alpha.loop(1, 2)",
+        "&Foo.bar/1",
+        "Beta.Gamma.",
+        "defmodule Foo do",
         "99999999999999999999999999999999999999999999",
         "1.0e308 * 10",
         String.duplicate("(", 30),

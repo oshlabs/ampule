@@ -912,7 +912,7 @@ defmodule Ampule.SnapshotTest do
                Report.format(Ampule.where(run), source: source)
 
       assert Ampule.where(loaded).stack == [
-               %{file: "t.amp", line: 6, in: "the main flow", times: 1, through: nil}
+               %{file: "t.amp", module: nil, line: 6, in: "the main flow", times: 1, through: nil}
              ]
     end
   end

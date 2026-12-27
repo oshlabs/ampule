@@ -22,6 +22,7 @@ defmodule Ampule.Verifier do
 
   alias Ampule.Library
   alias Ampule.Limits
+  alias Ampule.Modules
   alias Ampule.Symbol
 
   # The operators with one and with two operands. Those that a guard can use
@@ -76,7 +77,7 @@ defmodule Ampule.Verifier do
   cannot make up atoms. The code has passed `check/3`.
   """
   @spec atoms(tuple) :: [String.t()]
-  def atoms({nodes, functions, {_nodes, _functions, _names, blocks, _handlers}}) do
+  def atoms({nodes, functions, {_nodes, _functions, _names, blocks, _handlers, _modules}}) do
     # The key of a block can be an atom.
     in_keys = for {_name, {:atom, key}, _index} <- blocks, do: key
 
@@ -173,7 +174,9 @@ defmodule Ampule.Verifier do
       nodes: tuple_size(nodes),
       arities: arities,
       whole: bsl(1, limits.integer_bits),
-      bytes: limits.value_bytes
+      bytes: limits.value_bytes,
+      starts: %{0 => true},
+      modules: elem(library, 5)
     }
 
     # The main flow is one clause without parameters.
@@ -187,7 +190,8 @@ defmodule Ampule.Verifier do
       Enum.each(clauses, &clause!(&1, arity, v))
     end
 
-    starts!(library, functions, v)
+    v = %{v | starts: starts!(library, functions, v)}
+    modules!(v.modules, elem(library, 1), v.starts)
 
     nodes |> Tuple.to_list() |> Enum.each(&node!(&1, v))
     v
@@ -197,8 +201,12 @@ defmodule Ampule.Verifier do
 
   # Where the code of the script ends and the functions of the library that it
   # brings along begin, and the names of those functions.
-  defp library!({script_nodes, script_functions, names, blocks, handlers}, nodes, functions)
-       when is_list(names) and is_list(blocks) and is_list(handlers) do
+  defp library!(
+         {script_nodes, script_functions, names, blocks, handlers, modules},
+         nodes,
+         functions
+       )
+       when is_list(names) and is_list(blocks) and is_list(handlers) and is_list(modules) do
     if not (within?(script_nodes, 0, nodes) and within?(script_functions, 1, functions)),
       do: wrong("it does not say where the code of the script ends")
 
@@ -217,7 +225,10 @@ defmodule Ampule.Verifier do
   # The blocks and the handlers of a script. Each is a function of the script
   # that a run can start at: one clause, which takes nothing, or for a handler
   # the value of its event in a variable. No block and no handler is there twice.
-  defp starts!({_nodes, script_functions, _names, blocks, handlers}, functions, v) do
+  #
+  # Gives the functions that a run starts at, the main flow among them. No call
+  # and no function value names one of them.
+  defp starts!({_nodes, script_functions, _names, blocks, handlers, _modules}, functions, v) do
     Enum.each(blocks, fn
       {name, key, index} ->
         name!(name)
@@ -246,6 +257,33 @@ defmodule Ampule.Verifier do
     if keys != Enum.uniq(keys), do: wrong("a block is there twice")
     if events != Enum.uniq(events), do: wrong("an event has two handlers")
     if indexes != Enum.uniq(indexes), do: wrong("two blocks or handlers are one function")
+    Map.new([0 | indexes], &{&1, true})
+  end
+
+  # The functions of the script modules: for each module the first of its
+  # functions and their number. They are functions of the script, the modules
+  # follow each other, and no run starts at a function of a module.
+  defp modules!(modules, script_functions, starts) do
+    if length(modules) > Modules.most(), do: wrong("it has too many script modules")
+
+    last =
+      Enum.reduce(modules, 1, fn
+        {first, count}, least
+        when is_integer(first) and is_integer(count) and first >= least and count >= 0 and
+               first + count <= script_functions ->
+          first + count
+
+        _other, _least ->
+          wrong("the functions of a script module are not functions of the script")
+      end)
+
+    _ = last
+
+    for {first, count} <- modules, index <- first..(first + count - 1)//1 do
+      if is_map_key(starts, index), do: wrong("a block or a handler is in a script module")
+    end
+
+    :ok
   end
 
   defp start!(index, script_functions, functions, value?) do
@@ -317,9 +355,13 @@ defmodule Ampule.Verifier do
     if name in ["nil", "true", "false"], do: wrong("nil, true or false is written as a name")
   end
 
-  # A function that a call or a function value names. The main flow is not one.
+  # A function that a call or a function value names. The main flow is not one,
+  # and neither is a block or a handler: a run starts at those, and the calls
+  # of a report end there.
   defp function!(index, arity, v)
        when is_integer(index) and index > 0 and index < tuple_size(v.arities) do
+    if is_map_key(v.starts, index), do: wrong("a call names a block or a handler")
+
     if elem(v.arities, index) == arity,
       do: :ok,
       else: wrong("a call has the wrong number of arguments")
@@ -618,25 +660,45 @@ defmodule Ampule.Verifier do
   # ------------------------------------------------------------ for error reports
 
   # The place of every node and the function it is in, the name of every
-  # function and the function whose variables it sees, and the names of the
-  # variables.
+  # function, the function whose variables it sees and the module that it is
+  # written in, and the names of the variables.
   defp debug!(debug, v) do
-    with %{places: places, owners: owners, labels: labels, spaces: spaces, slots: slots}
-         when map_size(debug) == 5 <- debug,
-         true <- Enum.all?([places, owners, labels, spaces], &is_tuple/1) and is_map(slots) do
+    with %{places: _, owners: _, labels: _, spaces: _, units: _, slots: slots}
+         when map_size(debug) == 6 <- debug,
+         tuples = Enum.map([:places, :owners, :labels, :spaces, :units], &Map.fetch!(debug, &1)),
+         true <- Enum.all?(tuples, &is_tuple/1) and is_map(slots) do
+      [places, owners, labels, spaces, units] = tuples
       functions = tuple_size(v.arities)
-      sizes = Enum.map([places, owners, labels, spaces], &tuple_size/1)
 
-      if sizes != [v.nodes, v.nodes, functions, functions],
+      if Enum.map(tuples, &tuple_size/1) != [v.nodes, v.nodes, functions, functions, functions],
         do: wrong("what error reports need does not fit the code")
 
       Enum.each(Tuple.to_list(places), &place!/1)
       Enum.each(Tuple.to_list(owners) ++ Tuple.to_list(spaces), &function!(&1, functions))
       Enum.each(Tuple.to_list(labels), &text!/1)
       Enum.each(slots, &named!(&1, functions))
+      units!(units, v)
     else
       _other -> wrong("it has not what error reports need")
     end
+  end
+
+  # The module that every function is written in, by its number, with 0 for
+  # the script itself. The functions that a module defines are written in it.
+  defp units!(units, v) do
+    count = length(v.modules)
+
+    if not Enum.all?(Tuple.to_list(units), &(is_integer(&1) and &1 >= 0 and &1 <= count)),
+      do: wrong("a function is in a script module that is not there")
+
+    for {{first, size}, number} <- Enum.with_index(v.modules, 1),
+        index <- first..(first + size - 1)//1 do
+      if elem(units, index) != number,
+        do: wrong("a function of a script module is not written in that module")
+    end
+
+    if Enum.any?(v.starts, fn {index, true} -> elem(units, index) != 0 end),
+      do: wrong("a block or a handler is in a script module")
   end
 
   defp place!({line, column})

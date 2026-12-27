@@ -1,7 +1,9 @@
 defmodule Ampule.EventsFuzzTest do
   @moduledoc false
   # Random scripts with handlers, and random scripts that are made of blocks,
-  # run under random limits. A list of random moves says what the host does at
+  # run under random limits. One script in two has its functions in script
+  # modules, so that a run waits and is taken over inside a module as well.
+  # A list of random moves says what the host does at
   # each wait of a run: it answers, or it sends an event, with a value that the
   # event takes or with one that it does not. Whatever the script and the host
   # do, the rules for events hold:
@@ -61,26 +63,27 @@ defmodule Ampule.EventsFuzzTest do
 
   for seed <- Fuzz.seeds() do
     property "an event at a wait of a script keeps the rules (seed #{seed})" do
-      check all source <- Generators.script(),
+      check all script <- Generators.built(:script),
                 limits <- Generators.limits(),
                 slices <- Generators.slices(),
                 moves <- moves(),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(60) do
         outcome =
-          Fuzz.guarded(fn -> rules(source, limits, slices, moves) end,
+          Fuzz.guarded(fn -> rules(script, limits, slices, moves) end,
             max_heap_bytes: 64 * 1024 * 1024,
             timeout: 20_000
           )
 
         assert {:ok, :kept, _micros} = outcome,
                "with limits #{inspect(limits)}, calls of #{inspect(slices)} steps and the moves " <>
-                 "#{inspect(moves, limit: 40, printable_limit: 100)}, this script:\n\n#{source}"
+                 "#{inspect(moves, limit: 40, printable_limit: 100)}, this script:\n\n" <>
+                 shown(script)
       end
     end
 
     property "a run that starts at a block keeps the rules (seed #{seed})" do
-      check all source <- Generators.blocks(),
+      check all script <- Generators.built(:blocks),
                 limits <- Generators.limits(),
                 slices <- Generators.slices(),
                 moves <- moves(),
@@ -88,7 +91,7 @@ defmodule Ampule.EventsFuzzTest do
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(60) do
         outcome =
-          Fuzz.guarded(fn -> rules_of_blocks(source, pick, limits, slices, moves) end,
+          Fuzz.guarded(fn -> rules_of_blocks(script, pick, limits, slices, moves) end,
             max_heap_bytes: 64 * 1024 * 1024,
             timeout: 20_000
           )
@@ -96,29 +99,33 @@ defmodule Ampule.EventsFuzzTest do
         assert {:ok, :kept, _micros} = outcome,
                "with limits #{inspect(limits)}, calls of #{inspect(slices)} steps, block " <>
                  "#{pick} and the moves #{inspect(moves, limit: 40, printable_limit: 100)}, " <>
-                 "this script:\n\n#{source}"
+                 "this script:\n\n" <> shown(script)
       end
     end
   end
+
+  # A script and the modules that it is built from, as text.
+  defp shown({source, modules}),
+    do: Enum.join([source | modules |> Enum.sort() |> Enum.map(&elem(&1, 1))], "\n")
 
   # ------------------------------------------------------------ the rules
 
   # Runs in the guarded process. Gives :kept, or a short text that says which
   # rule was broken. It never gives a run: a run can hold a value that is huge
   # when it is copied to the test process.
-  defp rules(source, limits, slices, moves) do
-    case Ampule.compile(source, Toolbox, file: "fuzz.amp") do
-      {:error, [_diagnostic]} -> :kept
+  defp rules({source, modules}, limits, slices, moves) do
+    case Ampule.compile(source, Toolbox, file: "fuzz.amp", loader: &Map.fetch(modules, &1)) do
+      {:error, [diagnostic]} -> "the script does not compile: #{diagnostic.message}"
       {:ok, program} -> played(program, [limits: limits, context: @context], slices, moves)
     end
   end
 
-  defp rules_of_blocks(source, pick, limits, slices, moves) do
+  defp rules_of_blocks({source, modules}, pick, limits, slices, moves) do
     dialect = Blocks.dialect()
 
-    case Ampule.compile(source, dialect, file: "fuzz.amp") do
-      {:error, [_diagnostic]} ->
-        :kept
+    case Ampule.compile(source, dialect, file: "fuzz.amp", loader: &Map.fetch(modules, &1)) do
+      {:error, [diagnostic]} ->
+        "the script does not compile: #{diagnostic.message}"
 
       {:ok, program} ->
         entries = Program.entries(program)
@@ -425,8 +432,27 @@ defmodule Ampule.EventsFuzzTest do
 
     moves = [:answer, {:poke, [1]}, {:tick, 5}, :answer]
     assert played(program, opts, [3, 50], moves) == :kept
-    assert rules(@script, [], [3, 50], moves) == :kept
-    assert rules("1 +", [], [3], moves) == :kept
+    assert rules({@script, %{}}, [], [3, 50], moves) == :kept
+
+    # The same script with its function in a module, which waits in there.
+    functions = "def twice(n), do: n * 2\ndef asked(t), do: ask(t)\n"
+    module = %{"Alpha" => "defmodule Alpha do\n" <> functions <> "end\n"}
+    script = "import Alpha\n" <> String.replace(@script, "ask(", "asked(")
+
+    assert rules(
+             {functions <> String.replace(@script, "ask(", "asked("), %{}},
+             [],
+             [3, 50],
+             moves
+           ) == :kept
+
+    assert rules({script, module}, [], [3, 50], moves) == :kept
+
+    # The scripts of the generators compile, and one that does not is noticed.
+    assert rules({"1 +", %{}}, [], [3], moves) =~ "the script does not compile"
+
+    assert rules({script, %{}}, [], [3], moves) ==
+             "the script does not compile: module Alpha is not available"
   end
 
   test "the rules for blocks notice what breaks them" do
@@ -457,7 +483,7 @@ defmodule Ampule.EventsFuzzTest do
     for {entry, pick} <- Enum.with_index(Program.entries(program)) do
       opts = [entry: entry, limits: [], context: @context]
       assert rules_of_a_block(program, entry, opts, [3, 50]) == :kept
-      assert rules_of_blocks(source, pick, [], [3, 50], moves) == :kept
+      assert rules_of_blocks({source, %{}}, pick, [], [3, 50], moves) == :kept
     end
 
     assert Enum.map(Program.entries(program), &label/1) ==
@@ -465,6 +491,6 @@ defmodule Ampule.EventsFuzzTest do
 
     opts = [entry: :main, limits: [], context: @context]
     assert rules_of_a_block(program, {:route, "é→"}, opts, [3, 50]) =~ "stands in main"
-    assert rules_of_blocks("1 +", 0, [], [3], moves) == :kept
+    assert rules_of_blocks({"1 +", %{}}, 0, [], [3], moves) =~ "the script does not compile"
   end
 end

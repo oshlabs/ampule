@@ -431,7 +431,7 @@ defmodule Ampule.StepsTest do
       assert error.report.at.in == "g/1"
 
       assert error.report.stack == [
-               %{in: "the main flow", file: nil, line: 3, times: 1, through: nil}
+               %{in: "the main flow", file: nil, module: nil, line: 3, times: 1, through: nil}
              ]
     end
   end

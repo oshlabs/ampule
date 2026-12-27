@@ -244,6 +244,8 @@ A mistake that shows only while the script runs is reported with the place, the 
         load = 3
 ```
 
+**Built.** A function of a script module is shown with the name of its module, as in `in Routing.weight/2` and `called from Routing.better/3, routing.amp:13`. A place in a module is shown with the file that the loader named for the module, and with the name of the module when it named none. `Ampule.Report.format/2` shows the line of a module when it is given the loader (section 10.3). **(B105)**
+
 ## 5. The language
 
 ### 5.1 Syntax
@@ -485,15 +487,19 @@ defmodule Routing do
 end
 ```
 
-A script brings its functions in with `import Routing` and calls `target(number)`, or calls `Routing.target(number)` without importing.
+A script brings its functions in with `import Routing` and calls `target(number)`, or calls `Routing.target(number)` without importing. `&Routing.target/1` is that function as a value, and with the import `&target/1` is.
 
-- **Everything is fetched when the script is compiled.** The host passes a loader to `Ampule.compile/3` with the option `loader:`. It is a function from a module name to `{:ok, text}` or `:error`, so storage stays the host's business. The result is one program with one hash.
-- **A waiting run is pinned to the module versions it was compiled with.** Editing a module affects only scripts compiled afterwards. The program lists what it was built from, so the host can find what to compile again.
-- **A module holds functions only.** It has no statements, so importing does nothing by itself.
+- **Everything is fetched when the script is compiled.** The host passes a loader to `Ampule.compile/3` with the option `loader:`. It is a function from a module name to `{:ok, text}` or `:error`, so storage stays the host's business. It can give `{:ok, text, file: "routing.amp"}`, and diagnostics and reports then show that name for a place in the module. **(B100)** It is asked once for each module, in the order in which the names are first met: those of the script first, then those of each module. Modules can import each other in a circle. The result is one program with one hash.
+- **A waiting run is pinned to the module versions it was compiled with.** Editing a module affects only scripts compiled afterwards. The program lists what it was built from, in `modules`: each module with its name, its file and the SHA-256 digest of its text, so the host can find what to compile again.
+- **A module holds functions only.** Its text is one `defmodule` with the name that it is kept under, and in it `def`, `defp` and `import` and nothing else. It has no statements, so importing does nothing by itself. A function that is written with `defp` is for the module alone. A module can define functions in a dialect that has `:def` switched off: such a dialect gives its script authors the functions of its modules and lets them write none. **(B101)**
+- **An import is for the text that it stands in. (B102)** `import Routing` stands at the top level of a script or of a module, takes the name of a module and nothing else, and holds for the whole of that text, wherever it stands. What a module imports is not handed on to the script that imports the module. The modules of the library are not imported: their functions are called as `String.length(s)`.
+- **A name without a module means one function. (B103)** It is a function of the text that it stands in, or a public function of one module that the text imports. A name that two imported modules define, or that the text defines and an imported module as well, is a compile error where it is called, as in Elixir, and the message says how the call is written with the name of the module.
 - **There is no `use`.** In Elixir it runs a macro of the other module, and scripts have no macros.
-- **The loader is asked for any well-formed name a script mentions,** including `System` and `File`. It must treat the name as a lookup key and nothing more. It is also the place where the host decides who may import what.
+- **The loader is asked for any well-formed name a script mentions,** including `System` and `File`. It must treat the name as a lookup key and nothing more. It is also the place where the host decides who may import what. A name is well-formed when it is written as Elixir writes the name of a module, in 255 bytes at the most. It reaches the loader as text, and no name of a module becomes an atom. The loader is not asked for a module of the library, and not at all in a dialect that has `:import` switched off. A loader that gives something else than its three answers is a mistake of the host, and `Ampule.compile/3` raises an `ArgumentError` for it.
 
 **Measured.** A script that imports `Routing`, which imports `Numbers`, parked inside a function of `Routing` and finished later. After `Numbers` was edited the program had a new hash, and the snapshot from before finished on the old program. 16 modules with 960 functions in 85 KB compiled in 13 ms. 10,000 calls into a module cost the same 180,009 steps as calls to a local function. `import "../../etc/passwd"` was a compile error and the loader was never asked. The trial caps a script at 16 modules and 262,144 bytes in total.
+
+**Built.** The scenario is a test of the library, in `test/ampule/modules_test.exs`. A run that waits inside a function of a module is stored. The module is edited, the script that is compiled again has another hash, and that program refuses the stored run as the run of a program that it is not. The stored run finishes on the program that it was started with. 16 modules with 976 functions in 68,574 bytes compile in about 17 ms, and that program is 404,628 bytes when it is stored. 10,000 calls into a module cost 100,005 steps, with the import and by the name of the module, which is what 10,000 calls of a function of the script cost. A script is built from 16 modules at the most, and the script and its modules are within the limit for the size of a script together. **(B107)**
 
 Left for later: `import ... only:`, `alias`, and entry blocks or handlers that live in a module.
 
@@ -872,8 +878,8 @@ Ampule cannot see what host code does with a value. These points stay with the d
 
 1. **Limits first.** The text must be within the size limit (262,144 bytes in the trial, for a script and its modules together) and must be valid UTF-8. For invalid text the error gives the line and column of the first wrong byte.
 2. **Parsing, in a process of its own** with a memory limit and a time limit. Elixir's parser is the first thing that touches the untrusted text, and it needs far more memory than the text is long.
-3. **Script modules.** For every `import` and every call such as `Routing.target(x)`, the loader of the host is asked for the text, which goes through stages 1 and 2 as well. The size limit counts the script and its modules together, and the number of modules is limited (16 in the trial).
-4. **Compiling.** One walk over the syntax tree resolves every name: a variable becomes a numbered slot, a function an entry in the function table, a call becomes a command, an effect or a library function of the dialect, an atom takes its form (section 5.3). The same walk checks the features of the dialect, the fields of structs, the events and the context names, compiles regular expressions, marks calls in tail position, and notes the place in the text of every node it makes.
+3. **Script modules.** For every `import` and every call such as `Routing.target(x)`, the loader of the host is asked for the text, which goes through stages 1 and 2 as well, and then for the modules that this text names. The size limit counts the script and its modules together, and a script is built from 16 modules at the most. The text of a module must be one `defmodule` with the name that was asked for.
+4. **Compiling.** One walk over the syntax tree resolves every name: a variable becomes a numbered slot, a function an entry in the function table, a call becomes a command, an effect or a library function of the dialect, an atom takes its form (section 5.3). The same walk checks the features of the dialect, the fields of structs, the events and the context names, compiles regular expressions, marks calls in tail position, and notes the place in the text of every node it makes. The functions of the modules are compiled into the same table as those of the script, each with the imports of its own module, so a call into a module is a call like any other. **(B104)**
 5. **The result** is a program: a table of numbered nodes with everything resolved.
 
 Every stage is bounded and none of them fails by raising. Whatever the text, the caller gets a program or a list of diagnostics.
@@ -898,19 +904,21 @@ A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use 
 | `dialect` | the dialect module it was compiled for |
 | `file` | the name that diagnostics and reports show for the script |
 | nodes, functions, entries, handlers | the code. Opaque to the host. Behind the functions of the script come those of the library that it uses and that are written in the script language (section 5.10), and the code says where they begin and what they are called. |
-| `modules` | the script modules it was built from, each with a digest of its text |
+| `modules` | the script modules it was built from, in the order in which the loader was asked: each with its name, its file and the SHA-256 digest of its text |
 | `needs` | what it uses from the dialect (7.3) |
 | `debug` | for every node its place in the text, the names of variables, the names of functions |
 | `warnings` | diagnostics that did not stop the compilation |
 | `format` | the version of the stored form |
 
-What a program needs is read off its code: the features whose constructs are in it, among them `:with`, `:raise` and `:bits`, the commands and the effects that it calls, the modules of the library that it calls, the names of the context that it reads, the structs that it names, each with the fields that it uses and whether it builds or changes one, in its nodes, its patterns and its guards, the events that it has handlers for, and the entries that it has blocks of, each with whether those blocks have keys. `unless` and `cond` are code of `if`, and `&` is code of `fn`.
+What a program needs is read off its code: the features whose constructs are in it, among them `:with`, `:raise` and `:bits`, the commands and the effects that it calls, the modules of the library that it calls, the names of the context that it reads, the structs that it names, each with the fields that it uses and whether it builds or changes one, in its nodes, its patterns and its guards, the events that it has handlers for, and the entries that it has blocks of, each with whether those blocks have keys. `unless` and `cond` are code of `if`, and `&` is code of `fn`. A program that was built from script modules needs `:import`, and it needs `:def` only for the functions that the script itself defines. **(B101)**
 
 **The blocks and the handlers stand beside the code. (B85)** A block is a function without arguments, and a handler is one that takes the value of its event or nothing. The code lists each block with its name, its key and the number of its function, and each handler with its event. The list is part of what is hashed.
 
-**A stored program (B38)** holds the version of its form, the hash, the name of the file, the code with every atom as its name, and what error reports need. It does not hold the dialect or the limits. `Ampule.Program.load/3` is given the dialect, and links the code to it as compiling does. The functions of the library that are written in the script language are part of the stored code, as they were when the script was compiled. Those that are written in Elixir are named by the code, and a program that names one that is not there is refused.
+**The functions of script modules stand in the table of functions, behind those of the script. (B104)** The code says for each module which functions are its own, and that is part of what is hashed. The names of the modules are not: they are in `modules`, and in what reports need.
 
-Loading a program is a border, like loading a snapshot (section 8.6). The binary is decoded without making an atom. Every node, pattern, clause and function of the code is checked for its form and for what it refers to, and what is written out in it against the limits. The hash is made again from the code and compared. What the program needs is compared with the dialect. A program that is refused comes with a reason: `:not_a_program`, `{:format, version}`, `{:damaged, why}` or `{:missing, list}`. For a struct, the list has `{:struct, name}` when the dialect does not expose it, `{:field, name, field}` when a script cannot read that field of it, and `{:build, name}` when a script can no longer build it. **(B82)** It has `{:event, name}` for an event that the dialect no longer declares, and `{:entry, name}` for an entry that it no longer declares or whose blocks are now written with a key where the program has them without one, or the other way round. **(B85)** Nothing a stored program holds makes `load/3` raise.
+**A stored program (B38)** holds the version of its form, the hash, the name of the file, the code with every atom as its name, what error reports need, and the list of its script modules with their files and digests. It does not hold the dialect or the limits. `Ampule.Program.load/3` is given the dialect, and links the code to it as compiling does. The functions of the library that are written in the script language are part of the stored code, as they were when the script was compiled. Those that are written in Elixir are named by the code, and a program that names one that is not there is refused.
+
+Loading a program is a border, like loading a snapshot (section 8.6). The binary is decoded without making an atom. Every node, pattern, clause and function of the code is checked for its form and for what it refers to, and what is written out in it against the limits. The hash is made again from the code and compared. The functions of each script module must be functions of the script and no block or handler, and what reports need must name each function with the module that it is written in. A call or a function value that names a block, a handler or the main flow is refused: a run starts at those, and no script compiles to a call of one. **(B106)** What the program needs is compared with the dialect. A program that is refused comes with a reason: `:not_a_program`, `{:format, version}`, `{:damaged, why}` or `{:missing, list}`. For a struct, the list has `{:struct, name}` when the dialect does not expose it, `{:field, name, field}` when a script cannot read that field of it, and `{:build, name}` when a script can no longer build it. **(B82)** It has `{:event, name}` for an event that the dialect no longer declares, and `{:entry, name}` for an entry that it no longer declares or whose blocks are now written with a key where the program has them without one, or the other way round. **(B85)** Nothing a stored program holds makes `load/3` raise.
 
 **The hash is not a signature.** Whoever can change a stored program can make the hash of the changed code. What protects the host is the check of the code: code that passes it can do nothing that a script could not do, under the same limits. A host that must know that a program is the one it compiled keeps it where script authors cannot write, or keeps the text and compiles it again.
 
@@ -918,7 +926,7 @@ Loading a program is a border, like loading a snapshot (section 8.6). The binary
 
 ### 7.3 Identity
 
-- **The hash covers what the program does:** the nodes, the function table, the entries and handlers, and the names it needs from the dialect. It does not cover places in the text or names of variables. **(P11)** Formatting a script again or changing a comment gives the same hash, and any change of meaning gives another.
+- **The hash covers what the program does:** the nodes, the function table, the entries and handlers, and the names it needs from the dialect. It does not cover places in the text or names of variables. **(P11)** Formatting a script again or changing a comment gives the same hash, and any change of meaning gives another. The same holds for the text of a script module: its functions are code of the program.
 - **Compiling is repeatable.** The same text, the same modules, the same dialect and the same Ampule version give the same program.
 - **A program lists what it needs from its dialect:** the commands and effects it calls with their number of arguments, the events it handles, the entries whose blocks it has, the structs and fields it uses, the features, the context names, and its atoms when the dialect declares its atoms. When a stored program is loaded, the list is checked against the dialect as it is at that moment. **(P11)** A dialect can therefore grow while runs wait. Taking away or changing something that a stored program uses is reported when the program is loaded, with the list of what is missing.
 - **Atoms are stored as names.** A stored program and a stored run keep every atom as its name and give it its form again when loaded. The vocabulary can therefore change between storing and loading.
@@ -930,7 +938,7 @@ Loading a program is a border, like loading a snapshot (section 8.6). The binary
 A problem found while compiling is an `%Ampule.Diagnostic{}` with a severity, a message, a suggestion where there is one, the file, the line and the column. `Ampule.Diagnostic.format/1` gives the text with the line of the script and a marker under the place, as in section 4.6. The diagnostic carries that line itself, as `excerpt`, cut to 160 characters, so that it can be shown where the text of the script is not at hand. **(B6)**
 
 - **Suggestions.** For a name that does not exist, the compiler proposes the closest existing one: a variable, a function with its number of arguments, a field of a struct, an event, a context name. The trial uses the Jaro distance with a threshold of 0.8, over at most 500 candidates of at most 64 bytes each.
-- **A mistake in a script module** is reported with the file of the module.
+- **A mistake in a script module** is reported with the module. The diagnostic has the name of the module in `module`, the file that the loader named for it in `file`, and the line of the module in `excerpt`. For a mistake in the script itself `module` is `nil`. **(B105)**
 - **A message of Elixir's parser is put into the words of a script.** The parser words its errors for Elixir, some of them at length, and it shows a name in the form in which Ampule handed it over (section 5.3). Ampule keeps the first sentence, makes the parser's hint the hint of the diagnostic, shows names and atoms as the script has them, and gives `syntax error` in place of a message that would still show the inner form. A fuzz test fails when a diagnostic shows any of it. **(B7)**
 - **The first version stops at the first error.** `Ampule.compile/3` returns a list, so that a later version can report several errors, and warnings such as a variable that is never used. **(P12)**
 
@@ -1491,7 +1499,7 @@ Each limit is a field of `%Ampule.Limits{}`. A dialect sets the limits for its r
 | Limit | When it is reached | Trial value |
 |---|---|---|
 | Size of a script with its modules | compile error | 262,144 bytes |
-| Number of script modules | compile error | 16 |
+| Number of script modules | compile error | 16. As built this is a fixed number and no field of the limits. **(B107)** |
 | Regular expression: length, instructions, repeat count | compile error | 256 bytes; 5,000; 1,000 |
 | Memory and time of the compiling process | compile error | not in the trial |
 | Steps of one call | paused, `:slice` | 1,000 to 100,000 |
@@ -1563,6 +1571,13 @@ Section 4.6 shows the form. More messages of the trial:
 | The name of a module where a value stands | `SIP.URI is the name of a module, and a module is not a value`, with the hint `a struct is written with %, as in %SIP.URI{}` **(B83)** |
 | A module that the loader does not have | `module Billing is not available` |
 | A private function of a module | `Routing.weight/2 is not defined or is private` |
+| A name that two imported modules define | `target/1 is imported from Routing and from Desk`, with the hint `say which one is meant, as in Routing.target(...)` |
+| A name that the script defines and an imported module as well | `twice/1 is defined here and is imported from Numbers as well`, with the hint `the one of the module is called as Numbers.twice(...)` |
+| A module of the library after `import` | `import is for script modules, and String is a module of the library`, with the hint `its functions are called with the name of the module, as in String.name(...)` |
+| A text that is not a module | `a script module is one defmodule with its functions in it, as in defmodule Routing do ... end` |
+| A module under another name | `this is the module Routes, and it was fetched as Routing` |
+| A statement in a module | `a script module holds functions, and this is none`, with the hint `what is done when a script runs stands in the script, or in a function` |
+| One module too many | `a script is built from 16 script modules at the most, and Extra would be one more` |
 | A misspelt event | `event :hangpu is not part of this dialect, did you mean :hangup?` |
 | A second handler for an event | `there is a handler on :hangup already, at line 12` |
 | A pattern where a handler takes its value | `a handler takes the value of its event in a variable, as in on :hangup, value do ... end`, with the hint `what the value is can be looked at inside the handler, with case` |
@@ -1580,7 +1595,7 @@ A run that fails returns `{:error, %Ampule.Error{}, run}`. The error has a `reas
 |---|---|
 | `kind` | `:error` for a run that failed, `:paused` or `:done` for a report of `Ampule.where/1` (10.5) |
 | `message` | what happened, in one line |
-| `at` | file, line, column, and the function, handler or entry block |
+| `at` | file, module, line, column, and the function, handler or entry block. The module is `nil` for a place in the script itself, and each call of `stack` has it as well. |
 | `stack` | the calls that led there, nearest first. Repeated calls are folded, and at most 25 are kept. |
 | `more_calls` | how many calls there are beyond those 25 |
 | `variables` | the variables at that place, each as bounded text |
@@ -1588,7 +1603,7 @@ A run that fails returns `{:error, %Ampule.Error{}, run}`. The error has a `reas
 | `hint` | a suggestion, such as the closest key of a map |
 | `host` | for the host developer only (10.4) |
 
-`Ampule.Report.format/2` makes the text. A report does not hold the text of the script. `Ampule.Report.format(report, source: text)` shows the line of the script and the marker, and without the text the place alone is shown. A value is shown in at most 70 characters. A text that was cut is followed by its size, as in `"abcdefgh"... (40960 bytes)`, and a function value is shown as `#Function<fn/1>`. **(B10)**
+`Ampule.Report.format/2` makes the text. A report does not hold the text of the script. `Ampule.Report.format(report, source: text)` shows the line of the script and the marker, and without the text the place alone is shown. With `loader:` as well, the line of a place in a script module is shown: the loader is asked for the text of that module. A host whose modules are edited while runs wait gives a loader that has the texts of the program of the run, which `modules` of the program tells by their digests. **(B105)** A value is shown in at most 70 characters. A text that was cut is followed by its size, as in `"abcdefgh"... (40960 bytes)`, and a function value is shown as `#Function<fn/1>`. **(B10)**
 
 A list, a tuple or a map is shown as a script writes it: both forms of an atom as `:name`, a list of names with values as `[timeout: 20]`, a map as `%{name: "alice", "key" => 1}`. A map of up to 32 entries is shown in the order of its keys, so that the same map always looks the same. What does not fit is left out with `...`, and the walk that makes the text stops there, so a value that is huge to walk through costs no more than a small one. **(B20)**
 
@@ -1780,7 +1795,8 @@ Everything else is internal and has `@moduledoc false`: the reader of Elixir's s
 defmodule Ampule do
   @type dialect :: module | Ampule.Dialect.t()
   @type source :: String.t()
-  @type loader :: (name :: String.t() -> {:ok, source} | :error)
+  @type loader ::
+          (name :: String.t() -> {:ok, source} | {:ok, source, [file: String.t()]} | :error)
 
   @type outcome ::
           {:done, term, Ampule.Run.t()}
@@ -1852,6 +1868,8 @@ defmodule Ampule.Program do
           | {:damaged, String.t()}
           | {:missing, [missing, ...]}
 
+  @type module_version :: %{name: String.t(), file: String.t() | nil, digest: binary}
+
   @spec dump(t) :: binary
   @spec load(binary, Ampule.dialect(), keyword) :: {:ok, t} | {:error, load_error}
   @spec entries(t) :: [atom | {atom, String.t() | integer | atom | Ampule.Symbol.t()}]
@@ -1867,6 +1885,7 @@ defmodule Ampule.Diagnostic do
           message: String.t(),
           hint: String.t() | nil,
           file: String.t() | nil,
+          module: String.t() | nil,
           line: pos_integer | nil,
           column: pos_integer | nil,
           excerpt: String.t() | nil
@@ -1933,7 +1952,7 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   |---|---|
   | Random hostile scripts against the interpreter | 60,000 scripts, 10.5 billion steps |
   | Random and damaged texts against the compiler | 30,000 texts |
-  | Events and script modules | 20,000 scripts with handlers, events at random waits. As built for events: see below. |
+  | Events and script modules | 20,000 scripts with handlers, events at random waits. As built, for events and for script modules: see below. |
   | Atoms and structs | 200,000 random terms at the door; 40,000 scripts answered with random host values. As built: see below. |
   | Error reports | 40,000 scripts |
   | Stored runs and stored programs that somebody changed | not in the trial |
@@ -1951,6 +1970,10 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   **The fuzz test of events and blocks, as built. (B98, B99)** The dialect of the tests declares three events: one that takes any value, one that takes a number from 0 to 9, and one without a value. Most scripts of the generators have handlers, for one, two or all three of them, and a handler does what a main flow does: it computes, calls functions, asks the host and fails. One flow in four asks the host before it does anything else, so that an event finds a run with all of its steps left. For each script the host of the test has a list of moves: at each wait it answers, or it sends an event, with a value that the event takes most of the time. Each event is held to its rules. A value that the event does not take ends the run with `:bad_event` where it waits, and nothing else does. An event without a handler ends the run with `nil`. The steps only grow. The same event to the same run gives the same end. Calls of a few steps end where one call ends. A run that is stored inside the handler and loaded is the same run, and goes on to the same end. A report says where the script waited exactly when a handler took the run over, and its calls start at the handler that took it over last. A second property runs scripts of blocks from each of their blocks, in a dialect with an entry for each kind of key. Seven mistakes planted in Ampule one at a time were each found: an event whose value is not checked against its type, one whose value does not pass the door, a handler on top of the flow that it replaces, a handler that is not given its value, a handler that takes every event, a block that starts at the main flow, and a snapshot that does not take the frame of a handler.
 
   The fuzz test of stored runs sends an event to half of its runs before it stores them, so that runs are changed where they are stored inside a handler, and it runs scripts of blocks as well. The test of atoms has scripts with a name of their own choosing as the key of a block, as the event and as the variable of a handler, and a stored program whose blocks and handlers were given that name.
+
+  **The fuzz test of script modules, as built. (B108)** `Ampule.Test.Generators.modular/1` writes each script twice: once with its functions in it, and once with every function in one of three modules that import each other, where the script keeps its imports, its main flow, its blocks and its handlers. About half of the functions are called by the name of their module wherever they are called, and a function that only its own module names is written with `defp`. Both scripts run under the same random limits, and the one in modules is held to these rules. It compiles. The loader is asked once for each module and for nothing else. The program lists the modules with the digests of their texts, and needs `:import`. It does what the other script does: the same result after the same steps, the same request to the host, the same error with the same message, in the function of the same name and after the same calls. Every place of its reports names the module of the function that it is in, and none in the script itself. In calls of a few steps it ends where one call ends. Stored and loaded it is the same program, and a run of it that is written out and read back at its stops ends where the others end. A second property makes a function private that is called from outside of its module, and the script must be refused with a message that names that function.
+
+  Half of the scripts of the fuzz tests of events and of stored runs are built from modules, and a script of those tests that does not compile now breaks a rule. The compiler is given scripts with a module that has gone wrong, and must answer with a diagnostic that points into the text of that module. The test of atoms has a name of its own choosing as the name of a module, of a function in one, of a module that is not there and of one that is no module, and a stored program whose modules were given that name. Seven mistakes were planted in Ampule one at a time: a module that sees the imports of the script, a module that is fetched each time it is named, a call by the name of a module that leaves no frame behind in the main flow, a private function that can be called from outside, a program that does not need `:import`, a function value of a module that reports place in the script, and function values with a name that modules share. The fuzz tests found the first six. The seventh needs two modules with a function of the same name, which the generator does not write, and a unit test finds it. The first long run of these tests found a mistake that was not planted: a module with clauses where its functions stand, as in `defmodule M do x -> 1 end`, made `Ampule.compile/3` raise.
 - **Tests that no step is long.** Scripts write the same costly comparison a thousand times into one choice of a clause, and the same long key into one map. They run in calls of 1,000 steps, and a test fails when one call takes more steps than the limit for one step, or when the run ends at another step than it does in a single call.
 - **The library against Elixir.** A file of 381 calls is run as scripts and evaluated by Elixir, and both must give the same value or both an error. Every example on the pages of the library is a test. A property calls each function with random arguments of the kinds that it takes, and one time in ten with another kind, and gives Elixir the same text. Where a script gets a value, Elixir must give the same one. Where Elixir raises, the script must get an error. A script may get an error where Elixir gives a value for the reasons that section 5.13 names and for a limit, and no others. At least half of the calls must give a value in both, so that the test can tell. A second property does the same with texts of up to 60,000 bytes, made of the pieces that a cut at 4,096 bytes can go wrong on: letters whose other case is longer, characters of several code points, and a character of 4,081 bytes. Elixir's evaluator is given text that the tests made, and never text of a script author. It does what a call says with a number of any size, as in `List.duplicate(0, n)`, so it is asked in a process with a limit on its memory and its time, and never about a call that a script was refused for a limit. A long fuzz run found that out: it took 8 GB before the limit of the operating system stopped it.
 - **Tests of the time and the memory of the library.** Each function that is written in Elixir is called with six sets of the largest and most awkward values, and with the worst value that was found for it. Each call is made in a process of its own, limited to 32 MB. It may take 8 times as long as a script takes for the steps that the call charges, and 3 ms more. A call that is refused may take as long as the largest step.
@@ -2110,6 +2133,15 @@ Milestone 6, the rest of the language:
 97. **The main flow, a block and a handler keep the frame of a call that is their last statement** (section 5.7). Inside a function a call in tail position leaves no frame. In one of those three it leaves one, which is how a report knows the block or the handler that a run is in, and how the result of a run is checked at its last statement. A function value that is written in one of them is a function of its own, and loops in constant memory by calling itself in tail position. A first version of this milestone did not let it.
 98. **The dialect of the tests has events, and a second one has entries** (section 12.3). `Ampule.Test.Toolbox` declares three events, and `Ampule.Test.Blocks` is the toolbox with four entries: one without a key, and one for each kind of key. The generators write handlers into scripts of every kind, and scripts of blocks.
 99. **The fuzz test of events holds every event to rules that are stated apart from the code** (section 12.3), and was shown seven planted mistakes, each of which it found.
+100. **The loader can name the file of a module** (section 5.9). The designed loader gives `{:ok, text}` or `:error`. As built it can give `{:ok, text, file: "routing.amp"}` as well, and diagnostics and reports then show that name for a place in the module, as the option `file:` does for the script. Without it they show the name of the module. The alternative, a second function of the host for the names of files, is one more thing to hand over, and one that can disagree with the first.
+101. **A module defines functions whatever the dialect says about `:def`** (sections 5.9, 7.2). `:def` says whether a script author writes functions. A module is kept by the host, and the host decides at its loader who may write one. A program needs `:def` for the functions of the script itself and `:import` for its modules, so a stored program that was built from modules is refused by a dialect that has switched `:import` off since.
+102. **An import holds for the whole text that it stands in, and is not handed on** (section 5.9). In Elixir an import holds from its line on, to the end of the function or the module that it stands in. A script has one place for its imports, the top level, and there the order of the lines does not matter, as it does not for its functions. An `import` inside a function is a compile error. What a module imports is its own business: a script that imports `Routing` does not get the functions of `Numbers` with it, so a module can change what it is built from without changing what its users see.
+103. **A name without a module must mean one function** (section 5.9). A name that two imported modules define is refused where it is called, and so is one that the text defines itself and imports as well. Elixir does the same, and a reader never has to know which of two functions wins. The price: a module that gains a function can stop a script from compiling that has a function of the same name and imports the module. That is found when the script is compiled again, and never in a run that waits.
+104. **The functions of modules are functions of the program** (sections 7.1, 7.2). They stand in the same table as the functions of the script, behind them, and a call into a module is the same node as a call of a function of the script, at the same cost. The code says which functions belong to which module, and what reports need says the module of each function. The alternative, a program for each module and a link between them when a run starts, would make a run depend on several stored things, and that a run is pinned to its modules would be something to check and not something that holds by the way a program is made. The stored form of a program has one part more for it, the list of the modules, so a program that an earlier milestone stored is refused as no program.
+105. **A place names its module** (sections 4.6, 7.4, 10.3, 11.2). A diagnostic has the field `module`, and a place and a call of a report have the key `module`, which is `nil` in the script itself. A function of a module is named with the module in front, as in `Routing.weight/2`. `Ampule.Report.format/2` takes the option `loader:` and shows the line of a module with it. A report holds no text of a module, as it holds none of the script, so the line that is shown is a line of the text that the loader has at that moment.
+106. **A stored program cannot call a block, a handler or the main flow** (section 7.2). The check of a stored program took a call of any function of the script, and the functions of the blocks and the handlers are among those. No script compiles to such a call. No harm was shown with one, and it runs under the limits like any other call. But a report, and the check of the result at the last statement, count on a block being where a run starts, so the check now holds a stored program to it.
+107. **Sixteen modules is a fixed number** (sections 5.9, 9.7). The design has the number of modules among the limits. As built it is a constant of the library: a snapshot writes the limits of its run out as seven numbers, and an eighth would change the form of every stored run for a number that only compiling looks at. The size of the script and its modules together is under the limit `source_bytes`, which a dialect does set. Making the number a limit is in section 14.
+108. **The fuzz tests write their scripts a second time, in modules** (section 12.3). The plan asks for a fuzz test of events and script modules. A script in modules has to do what the same script does with its functions in it, step for step, and that rule needs no second opinion from outside: the script without modules is the second opinion. Seven mistakes were planted, six of which the fuzz tests found, and a long run found one that was not planted.
 
 ## 14. Later
 
@@ -2123,6 +2155,7 @@ Not in the first version, in no particular order:
 - **A shorter name for a struct in scripts,** with `expose SIP.URI, as: URI`.
 - **`for`, `alias`, `import ... only:`, default arguments, more sigils.**
 - **Entry blocks and handlers in script modules.**
+- **The number of script modules as a limit that a dialect sets.**
 - **Function values and regular expressions as arguments of commands.**
 - **Warnings and several errors in one compilation. Type checks from the types of the dialect.**
 - **A graceful limit on the total memory of a run** while it computes (section 9.3).

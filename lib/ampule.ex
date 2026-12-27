@@ -19,8 +19,8 @@ defmodule Ampule do
   > be stored and finished later, in another VM. A script has a library under the names
   > of Elixir, `String`, `Enum`, `Map` and others, which `Ampule.Library` describes.
   > A dialect can share structs of the host with its scripts, say that its scripts are
-  > made of blocks, and declare events that the host tells a waiting run. Script modules
-  > come with the next milestone.
+  > made of blocks, and declare events that the host tells a waiting run. A script can be
+  > built from script modules, which the host keeps under their names: see `compile/3`.
 
   ## Compiling and running
 
@@ -372,6 +372,7 @@ defmodule Ampule do
   alias Ampule.Library
   alias Ampule.Limits
   alias Ampule.Machine
+  alias Ampule.Modules
   alias Ampule.Program
   alias Ampule.Render
   alias Ampule.Report
@@ -386,6 +387,22 @@ defmodule Ampule do
 
   @typedoc "The text of a script."
   @type source :: String.t()
+
+  @typedoc ~S"""
+  The function of the host that gives the text of a script module by its name.
+
+  It gives `{:ok, text}`, or `:error` for a name that it does not have. With
+  `{:ok, text, file: "routing.amp"}` it also says what diagnostics and reports call
+  the text; without that they call it by the name of the module.
+
+  The name comes from the text of a script. It is written like the name of a module,
+  as `Routing` or `Billing.Rates` are, and it is 255 bytes long at the most, and
+  that is all that is known about it: a script can name `System` or `File` as well.
+  So a loader treats the name as a key to look up and as nothing else. It is also the
+  place where the host decides which script may use which module.
+  """
+  @type loader ::
+          (name :: String.t() -> {:ok, source} | {:ok, source, [file: String.t()]} | :error)
 
   @typedoc ~S"""
   What a call that runs a script returns. The run always comes along.
@@ -445,6 +462,8 @@ defmodule Ampule do
   ## Options
 
   - `:file`: the name that diagnostics and reports show for the script.
+  - `:loader`: the function that gives the text of a script module by its name, see
+    `t:loader/0`. Without it a script has no modules to use.
   - `:limits`: limits that differ from those of the dialect, as for `Ampule.Limits.new/1`.
     They become the limits of the program.
 
@@ -457,33 +476,113 @@ defmodule Ampule do
       iex> diagnostic.message
       "spawn is not part of the language: a script has one flow and no processes"
 
+  ## Script modules
+
+  A script module is a text of its own that holds functions, and the host keeps it
+  under its name. A script uses its functions with `import`, or calls them with the
+  name of the module. The loader is asked for every module that the script names, and
+  for those that they name, while the script is compiled. What comes out is one
+  program, which holds the code of its modules:
+
+      iex> modules = %{
+      ...>   "Prices" => ~S\"""
+      ...>   defmodule Prices do
+      ...>     def with_tax(price), do: round(price * rate())
+      ...>     defp rate, do: 1.21
+      ...>   end
+      ...>   \"""
+      ...> }
+      iex> loader = &Map.fetch(modules, &1)
+      iex> source = "import Prices\nwith_tax(100) + Prices.with_tax(200)"
+      iex> {:ok, program} = Ampule.compile(source, %Ampule.Dialect{}, loader: loader)
+      iex> {:done, 363, _run} = Ampule.run(program)
+      iex> for module <- program.modules, do: module.name
+      ["Prices"]
+
+  So a run that waits finishes with the modules that its script was compiled with,
+  whatever is edited in the meantime. A script that is compiled after a module was
+  edited is another program, with another hash. `program.modules` has the digest of
+  the text of every module, by which the host can tell which programs were built from
+  a text that has changed.
+
+  A mistake in a module is reported like one in a script, with the place in the
+  module:
+
+      iex> loader = fn "Prices" -> {:ok, "defmodule Prices do\n  def double(n), do: m * 2\nend"} end
+      iex> {:error, [diagnostic]} = Ampule.compile("Prices.double(4)", %Ampule.Dialect{}, loader: loader)
+      iex> {diagnostic.message, diagnostic.module, diagnostic.line, diagnostic.excerpt}
+      {"undefined variable m", "Prices", 2, "  def double(n), do: m * 2"}
+
   """
   @spec compile(source, dialect, keyword) :: {:ok, Program.t()} | {:error, [Diagnostic.t(), ...]}
   def compile(source, dialect, opts \\ []) when is_binary(source) and is_list(opts) do
-    opts = Keyword.validate!(opts, file: nil, limits: [])
+    opts = Keyword.validate!(opts, file: nil, limits: [], loader: nil)
     dialect = Dialect.fetch!(dialect)
     dialect = %{dialect | limits: Limits.merge(dialect.limits, opts[:limits])}
-    file = opts[:file]
+    file = file!(opts[:file])
+    loader = loader!(opts[:loader])
 
-    if not (is_nil(file) or is_binary(file)),
-      do: raise(ArgumentError, "the option :file takes a name as text, got: #{inspect(file)}")
+    # A dialect without import has no script modules, and its loader is not asked.
+    loader = if :import in dialect.features, do: loader
 
-    with {:ok, forms} <- Syntax.parse(source, dialect.limits),
-         {:ok, %{code: code, debug: debug}} <- Compiler.compile(forms, dialect, dialect.limits) do
-      {:ok, Program.new(dialect, file, code, debug)}
-    else
-      {:error, {at, message, hint}} -> {:error, [diagnostic(at, message, hint, file, source)]}
+    case built(source, dialect, loader) do
+      {:ok, code, debug, modules} ->
+        modules = for module <- modules, do: Map.take(module, [:name, :file, :digest])
+        {:ok, Program.new(dialect, file, code, debug, modules)}
+
+      {:error, {at, message, hint, nil}} ->
+        {:error, [diagnostic(at, message, hint, {file, nil}, source)]}
+
+      {:error, {at, message, hint, module}} ->
+        {:error, [diagnostic(at, message, hint, {module.file, module.name}, module.source)]}
     end
   end
 
-  defp diagnostic(nil, message, hint, file, _source),
-    do: %Diagnostic{message: message, hint: hint, file: file}
+  defp file!(file) when is_nil(file) or is_binary(file), do: file
 
-  defp diagnostic({line, column}, message, hint, file, source) do
+  defp file!(file),
+    do: raise(ArgumentError, "the option :file takes a name as text, got: #{inspect(file)}")
+
+  defp loader!(loader) when is_nil(loader) or is_function(loader, 1), do: loader
+
+  defp loader!(loader) do
+    raise ArgumentError,
+          "the option :loader takes a function of one argument, the name of a module, " <>
+            "got: #{inspect(loader, limit: 5, printable_limit: 60)}"
+  end
+
+  # The code of a script and of its modules, or the first mistake with the
+  # module that it is in, which is nil for the script itself.
+  defp built(source, dialect, loader) do
+    limits = dialect.limits
+
+    with {:ok, forms} <- Syntax.parse(source, limits),
+         {:ok, modules} <- Modules.load(forms, loader, byte_size(source), limits) do
+      case Compiler.compile(forms, dialect, limits, modules) do
+        {:ok, %{code: code, debug: debug}} ->
+          {:ok, code, debug, modules}
+
+        {:error, {at, message, hint}} ->
+          {:error, {at, message, hint, nil}}
+
+        {:error, {at, message, hint, name}} ->
+          {:error, {at, message, hint, Enum.find(modules, &(&1.name == name))}}
+      end
+    else
+      {:error, {at, message, hint}} -> {:error, {at, message, hint, nil}}
+      {:error, {_at, _message, _hint, _module}} = error -> error
+    end
+  end
+
+  defp diagnostic(nil, message, hint, {file, module}, _source),
+    do: %Diagnostic{message: message, hint: hint, file: file, module: module}
+
+  defp diagnostic({line, column}, message, hint, {file, module}, source) do
     %Diagnostic{
       message: message,
       hint: hint,
       file: file,
+      module: module,
       line: line,
       column: column,
       excerpt: Report.excerpt(source, line)
@@ -669,6 +768,7 @@ defmodule Ampule do
     for `run/2`.
   - `:limits`: limits that differ from those of the dialect.
   - `:file`: the name that diagnostics and reports show for the script.
+  - `:loader`: the function that gives the text of a script module, as for `compile/3`.
 
   ## Examples
 
@@ -691,11 +791,18 @@ defmodule Ampule do
   @spec eval(source, keyword) :: {:ok, term} | {:error, Error.t() | [Diagnostic.t(), ...]}
   def eval(source, opts \\ []) when is_binary(source) and is_list(opts) do
     opts =
-      Keyword.validate!(opts, context: %{}, dialect: nil, entry: nil, limits: [], file: nil)
+      Keyword.validate!(opts,
+        context: %{},
+        dialect: nil,
+        entry: nil,
+        limits: [],
+        file: nil,
+        loader: nil
+      )
 
     dialect = dialect_for(opts[:dialect], opts[:context])
 
-    with {:ok, program} <- compile(source, dialect, file: opts[:file], limits: opts[:limits]),
+    with {:ok, program} <- compile(source, dialect, Keyword.take(opts, [:file, :limits, :loader])),
          do: evaluated(run(program, context: opts[:context], entry: opts[:entry]))
   end
 
@@ -1334,7 +1441,7 @@ defmodule Ampule do
       iex> {:paused, :slice, run} = Ampule.run(program, steps: 3_000)
       iex> report = Ampule.where(run)
       iex> {report.kind, report.at}
-      {:paused, %{file: "count.amp", line: 2, column: 3, in: "count/2"}}
+      {:paused, %{file: "count.amp", module: nil, line: 2, column: 3, in: "count/2"}}
       iex> report.variables
       [{"n", "333"}, {"limit", "1000000"}]
 

@@ -452,7 +452,15 @@ defmodule Ampule.EffectTest do
     test "are checked against their types before the host sees them" do
       assert {:error, %Error{reason: :bad_argument} = error, run} = start("ask(5)")
       assert error.message == "ask/1: question must be a text of at most 100 bytes, but this is 5"
-      assert error.report.at == %{file: "t.amp", line: 1, column: 1, in: "the main flow"}
+
+      assert error.report.at == %{
+               file: "t.amp",
+               module: nil,
+               line: 1,
+               column: 1,
+               in: "the main flow"
+             }
+
       assert %Run{status: :failed, request: nil, effects: effects} = run
       assert effects == %{}
 
@@ -548,7 +556,13 @@ defmodule Ampule.EffectTest do
       assert error.message ==
                "the host answered ask/1 with a value that is not what the dialect declares"
 
-      assert error.report.at == %{file: "t.amp", line: 1, column: 1, in: "the main flow"}
+      assert error.report.at == %{
+               file: "t.amp",
+               module: nil,
+               line: 1,
+               column: 1,
+               in: "the main flow"
+             }
 
       assert error.report.host == %{
                message:
@@ -733,7 +747,7 @@ defmodule Ampule.EffectTest do
       report = Ampule.where(run)
       assert report.kind == :paused
       assert report.message == "the quota of notify/2 is used up"
-      assert report.at == %{file: "t.amp", line: 6, column: 3, in: "tell_more/1"}
+      assert report.at == %{file: "t.amp", module: nil, line: 6, column: 3, in: "tell_more/1"}
       assert report.variables == [{"n", "2"}]
     end
 
@@ -865,10 +879,10 @@ defmodule Ampule.EffectTest do
 
       assert report.kind == :waiting
       assert report.message == "waiting for the host to answer ask/1"
-      assert report.at == %{file: "t.amp", line: 2, column: 12, in: "greet/1"}
+      assert report.at == %{file: "t.amp", module: nil, line: 2, column: 12, in: "greet/1"}
 
       assert report.stack == [
-               %{file: "t.amp", line: 6, in: "the main flow", times: 1, through: nil}
+               %{file: "t.amp", module: nil, line: 6, in: "the main flow", times: 1, through: nil}
              ]
 
       assert report.variables == [{"name", "\"ada\""}]
@@ -895,7 +909,14 @@ defmodule Ampule.EffectTest do
                "the script asks for the effect ask/1, and eval/2 has nobody who answers"
 
       assert error.report.kind == :error
-      assert error.report.at == %{file: "e.amp", line: 1, column: 1, in: "the main flow"}
+
+      assert error.report.at == %{
+               file: "e.amp",
+               module: nil,
+               line: 1,
+               column: 1,
+               in: "the main flow"
+             }
     end
 
     test "still gives what a script without effects gives" do
@@ -915,7 +936,14 @@ defmodule Ampule.EffectTest do
                "the script holds more than 100000 parts in its variables and its calls, " <>
                  "which is more than a run can wait with"
 
-      assert error.report.at == %{file: "t.amp", line: 3, column: 1, in: "the main flow"}
+      assert error.report.at == %{
+               file: "t.amp",
+               module: nil,
+               line: 3,
+               column: 1,
+               in: "the main flow"
+             }
+
       assert run.status == :failed
     end
 

@@ -705,8 +705,17 @@ defmodule Ampule.EventsTest do
              """
 
       assert error.report.waiting == %{
-               at: %{file: "phone.amp", line: 2, column: 8, in: "dial/1"},
-               stack: [%{in: "the main flow", file: "phone.amp", line: 8, times: 1, through: nil}],
+               at: %{file: "phone.amp", module: nil, line: 2, column: 8, in: "dial/1"},
+               stack: [
+                 %{
+                   in: "the main flow",
+                   file: "phone.amp",
+                   module: nil,
+                   line: 8,
+                   times: 1,
+                   through: nil
+                 }
+               ],
                more_calls: 0
              }
     end

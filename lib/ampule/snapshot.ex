@@ -493,7 +493,7 @@ defmodule Ampule.Snapshot do
     {limits, steps, debt, effects, quotas, context, machine} = shape(decode(body))
     limits = limits(limits)
     {nodes, _functions, layout, names} = Program.code(program)
-    {_script_nodes, _script_functions, _names, blocks, handlers} = layout
+    {_script_nodes, _script_functions, _names, blocks, handlers, _modules} = layout
 
     # A run holds what its script writes out, which is within the limits that
     # the program was compiled with, and what it makes, which is within its own.

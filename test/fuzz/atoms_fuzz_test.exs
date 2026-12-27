@@ -11,6 +11,10 @@ defmodule Ampule.AtomsFuzzTest do
   # and the variable for its value. A host names a block when it starts a run,
   # and sends an event with a value.
   #
+  # Script modules add more: the name of a module in an import, in a call and
+  # in a function value, which goes to the loader of the host as a text, and
+  # every name in the text that the loader gives.
+  #
   # Each script is run twice, with one name and then with another, and the
   # atoms are counted around the second run: the first run loads the modules
   # that are used and makes what atoms they make.
@@ -111,6 +115,137 @@ defmodule Ampule.AtomsFuzzTest do
     assert Enum.frequencies(ends) == %{"refused" => 16, "ran" => 9}
   end
 
+  # Scripts that name a script module, each with a name in one place. The
+  # loader of the test has a module for every name, apart from the names that
+  # start with Missing, Wrong, Broken and Other.
+  @modules [
+    ~s|import MNAME\nNAME(1)|,
+    ~s|MNAME.NAME(1)|,
+    ~s|f = &MNAME.NAME/1\nf.(:NAME)|,
+    ~s|import MNAME\nf = &NAME/1\nf.("NAME")|,
+    ~s|MNAME.Sub_NAME.NAME(%{})|,
+    ~s|MNAME.field(%{NAME: 1})|,
+    ~s|MNAME.field(%{other: :NAME})|,
+    ~s|def NAME(x), do: MNAME.field(x)\nNAME(:NAME)|,
+    ~s|MNAME.missing_NAME(1)|,
+    ~s|MNAME.NAME(1, 2)|,
+    ~s|MNAME.private_NAME(1)|,
+    ~s|import MNAME\nimport ONAME\nNAME(2)|,
+    ~s|import MNAME\ndef NAME(x), do: x\nNAME(2)|,
+    ~s|import MNAME\nother_NAME(2)|,
+    ~s|import NAME|,
+    ~s|import :NAME|,
+    ~s|import "NAME"|,
+    ~s|import MNAME, only: [NAME: 1]|,
+    ~s|import MNAME.|,
+    ~s|NAME.f(1)|,
+    ~s|:NAME.f(1)|,
+    ~s|x = MNAME\nx.NAME|,
+    ~s|Missing_NAME.f(1)|,
+    ~s|import Missing_NAME|,
+    ~s|&Missing_NAME.NAME/2|,
+    ~s|Wrong_NAME.f(1)|,
+    ~s|Broken_NAME.f(1)|,
+    ~s|Other_NAME.f(1)|,
+    ~s|defmodule MNAME do\n  def NAME, do: 1\nend|,
+    ~s|if true do\n  import MNAME\nend|
+  ]
+
+  @module ~S"""
+  defmodule THIS do
+    def NAME(x), do: {:NAME, x, ask("NAME")}
+    def field(x), do: x.NAME
+    defp private_NAME(x), do: x
+    def uses(x), do: private_NAME(x)
+  end
+  """
+
+  test "no name of a script module and no name in one becomes an atom" do
+    ends =
+      for script <- @modules do
+        assert counted(script, &modules/2) == :same, script
+        script |> modules(fresh("ending")) |> String.split(":", parts: 2) |> hd()
+      end
+
+    assert Enum.frequencies(ends) == %{"refused" => 22, "ran" => 8}
+
+    # The two imports of one name are told apart by the module, and are refused.
+    assert modules(~s|import MNAME\nimport ONAME\nNAME(2)|, "twice") =~
+             "twice/1 is imported from Mtwice and from Otwice"
+
+    # What Ampule must never do with the name of a module.
+    mint = &String.to_atom/1
+    assert counted(hd(@modules), &{modules(&1, &2), mint.("Elixir.M" <> &2)}) == :more
+  end
+
+  # The loader of a host that has a module for every name, with the name of the
+  # test in it, and that has no module, another module, a module with a mistake
+  # and a module that names a module that is not there for some names.
+  defp loader(name) do
+    fn
+      "Missing" <> _rest ->
+        :error
+
+      "Wrong" <> _rest ->
+        {:ok, "defmodule Not_#{name} do\nend"}
+
+      "Broken" <> _rest = module ->
+        {:ok, "defmodule #{module} do\n  def f(x), do: #{name}\nend", file: name <> ".amp"}
+
+      "Other" <> _rest = module ->
+        {:ok, "defmodule #{module} do\n  def f(x), do: Missing_#{name}.g(x)\nend"}
+
+      module ->
+        text = @module |> StructGenerators.named(name) |> String.replace("THIS", module)
+        {:ok, text, file: name <> ".amp"}
+    end
+  end
+
+  # Everything that is done with a script that is built from modules and makes
+  # text out of it: compiling it, the diagnostic with its place in a module,
+  # the list of its modules, storing and loading the program, running it,
+  # storing the run where it waits inside a module, and the reports with the
+  # line of the module.
+  defp modules(template, name) do
+    source = StructGenerators.named(template, name)
+    loader = loader(name)
+
+    case Ampule.compile(source, Toolbox, file: "atoms.amp", loader: loader) do
+      {:error, [diagnostic]} ->
+        "refused: " <> inspect(diagnostic.module) <> Diagnostic.format(diagnostic)
+
+      {:ok, program} ->
+        stored = Program.dump(program)
+        {:ok, program} = Program.load(stored, Toolbox)
+        {:error, _refusal} = Program.load(renamed(stored, name), Toolbox)
+        outcome = Ampule.run(program, context: Toolbox.context(), steps: 5_000)
+
+        "ran: " <>
+          Enum.map_join(program.modules, &"#{&1.name} #{&1.file} ") <>
+          in_module(outcome, program, source, loader) <>
+          in_module(answered(outcome, name), program, source, loader)
+    end
+  end
+
+  defp answered({:waiting, _request, run}, name), do: Ampule.resume(run, name)
+  defp answered(outcome, _name), do: outcome
+
+  defp in_module({kind, _what, run} = outcome, program, source, loader)
+       when kind in [:waiting, :paused] do
+    {:ok, snapshot} = Ampule.dump(run)
+    {:ok, loaded} = Ampule.load(snapshot, program)
+    report = Ampule.where(loaded)
+    shown(outcome, source) <> Report.format(report, source: source, loader: loader)
+  end
+
+  defp in_module({:error, error, _run}, _program, source, loader),
+    do: Report.format(error.report, source: source, loader: loader, host: true)
+
+  defp in_module({:done, value, run}, _program, _source, _loader) do
+    shared = Dialect.shared(Toolbox.__dialect__())
+    Render.text(value, 200, shared) <> Report.format(Ampule.where(run))
+  end
+
   # Whether there are as many atoms after a script as before it.
   defp counted(template, exercise \\ &exercise/2) do
     exercise.(template, fresh("warm"))
@@ -190,15 +325,17 @@ defmodule Ampule.AtomsFuzzTest do
   # A stored program with the name for each of its blocks and for the event of
   # each of its handlers, and with the hash of that.
   defp renamed(<<"AMPP", 1, _hash::binary-size(32), body::binary>>, name) do
-    {file, {nodes, functions, layout}, debug} = :erlang.binary_to_term(body)
-    {script_nodes, script_functions, names, blocks, handlers} = layout
-    blocks = for {_name, key, index} <- blocks, do: {name, key, index}
-    handlers = for {_event, index} <- handlers, do: {name, index}
-    code = {nodes, functions, {script_nodes, script_functions, names, blocks, handlers}}
+    {file, {nodes, functions, layout}, debug, modules} = :erlang.binary_to_term(body)
+    blocks = for {_name, key, index} <- elem(layout, 3), do: {name, key, index}
+    handlers = for {_event, index} <- elem(layout, 4), do: {name, index}
+    layout = layout |> put_elem(3, blocks) |> put_elem(4, handlers)
+    code = {nodes, functions, layout}
     hash = :crypto.hash(:sha256, :erlang.term_to_binary({1, code}, minor_version: 2))
+    # A module that the program was built from gets the name as well.
+    modules = for {_name, file, digest} <- modules, do: {name, file, digest}
 
     <<"AMPP", 1, hash::binary,
-      :erlang.term_to_binary({file, code, debug}, minor_version: 2)::binary>>
+      :erlang.term_to_binary({file, code, debug, modules}, minor_version: 2)::binary>>
   end
 
   # Everything that is done with a script and makes text out of it: compiling

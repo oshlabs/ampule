@@ -476,7 +476,7 @@ defmodule Ampule.BranchesTest do
       error = error!("def f(1), do: 1\ng = &f/1\nh = &f/1\nh.(2)")
 
       assert error.message == "no clause of f/1 matches the argument 2"
-      assert error.report.at == %{file: nil, line: 2, column: 5, in: "&f/1"}
+      assert error.report.at == %{file: nil, module: nil, line: 2, column: 5, in: "&f/1"}
       assert error.report.variables == []
 
       assert error!("g = &abs/1\ng.(:a)").report.at.in == "&abs/1"
@@ -523,10 +523,10 @@ defmodule Ampule.BranchesTest do
           "def check(x) do\n  if x > 1, do: raise(\"too many\"), else: x\nend\n\n1 + check(2)"
         )
 
-      assert error.report.at == %{file: nil, line: 2, column: 17, in: "check/1"}
+      assert error.report.at == %{file: nil, module: nil, line: 2, column: 17, in: "check/1"}
 
       assert error.report.stack == [
-               %{in: "the main flow", file: nil, line: 5, times: 1, through: nil}
+               %{in: "the main flow", file: nil, module: nil, line: 5, times: 1, through: nil}
              ]
 
       assert error.report.variables == [{"x", "2"}]

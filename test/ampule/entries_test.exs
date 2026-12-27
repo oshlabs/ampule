@@ -555,7 +555,14 @@ defmodule Ampule.EntriesTest do
              """
 
       {:error, error, _run} = start({:step, -2})
-      assert error.report.at == %{file: "flows.amp", line: 13, column: 5, in: "step -2"}
+
+      assert error.report.at == %{
+               file: "flows.amp",
+               module: nil,
+               line: 13,
+               column: 5,
+               in: "step -2"
+             }
     end
 
     test "has the block as the first of the calls" do
@@ -667,10 +674,10 @@ defmodule Ampule.EntriesTest do
       # The hash is no secret: whoever changes the code can make the hash anew.
       forge = fn change ->
         <<"AMPP", 1, _hash::binary-size(32), body::binary>> = stored
-        {file, {nodes, functions, layout}, debug} = :erlang.binary_to_term(body)
+        {file, {nodes, functions, layout}, debug, modules} = :erlang.binary_to_term(body)
         code = {nodes, functions, change.(layout)}
         hash = :crypto.hash(:sha256, :erlang.term_to_binary({1, code}, minor_version: 2))
-        content = :erlang.term_to_binary({file, code, debug}, minor_version: 2)
+        content = :erlang.term_to_binary({file, code, debug, modules}, minor_version: 2)
         <<"AMPP", 1, hash::binary, content::binary>>
       end
 

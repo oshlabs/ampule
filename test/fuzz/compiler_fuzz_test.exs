@@ -10,6 +10,11 @@ defmodule Ampule.CompilerFuzzTest do
   #   - the same text gives the same program;
   #   - a program that it lets through runs under the rules of the interpreter;
   #   - and that program comes back as it was when it is stored and loaded.
+  #
+  # The text of a script module is text of the same sort: it comes from where
+  # the host keeps its modules. So scripts are compiled with a module that has
+  # gone wrong as well, and the rules are the same. The place of a diagnostic
+  # is then in the text of the module that it names.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -41,19 +46,45 @@ defmodule Ampule.CompilerFuzzTest do
                "this text:\n\n#{inspect(source, printable_limit: :infinity)}"
       end
     end
-  end
 
-  # Runs in the guarded process, and gives :kept or which rule was broken.
-  defp rules(source) do
-    case Ampule.compile(source, Toolbox, file: "fuzz.amp") do
-      {:ok, program} -> program(program, source)
-      {:error, [%Diagnostic{} = diagnostic]} -> diagnostic(diagnostic, source)
-      _other -> "compile/3 gave neither a program nor a list of one diagnostic"
+    property "the compiler keeps its rules on a script module that has gone wrong (seed #{seed})" do
+      check all {source, modules} <- Generators.damaged_modules(),
+                initial_seed: unquote(seed),
+                max_runs: Fuzz.runs(60) do
+        assert {:ok, :kept, _micros} =
+                 Fuzz.guarded(fn -> rules(source, modules) end, timeout: 20_000),
+               "this script:\n\n#{source}\nwith these modules:\n\n" <>
+                 inspect(modules, printable_limit: :infinity)
+      end
     end
   end
 
-  defp program(program, source) do
-    {:ok, again} = Ampule.compile(source, Toolbox, file: "fuzz.amp")
+  # Runs in the guarded process, and gives :kept or which rule was broken.
+  defp rules(source, modules \\ %{}) do
+    compile = fn ->
+      Ampule.compile(source, Toolbox, file: "fuzz.amp", loader: &Map.fetch(modules, &1))
+    end
+
+    case compile.() do
+      {:ok, program} ->
+        program(program, compile)
+
+      {:error, [%Diagnostic{module: nil} = diagnostic]} ->
+        diagnostic(diagnostic, source)
+
+      {:error, [%Diagnostic{module: module, file: nil} = diagnostic]}
+      when is_map_key(modules, module) ->
+        # The loader of this test names no file for a module, so the diagnostic
+        # has none. Its place is in the text of the module that it names.
+        diagnostic(%{diagnostic | file: "fuzz.amp"}, Map.fetch!(modules, module))
+
+      _other ->
+        "compile/3 gave neither a program nor a list of one diagnostic"
+    end
+  end
+
+  defp program(program, compile) do
+    {:ok, again} = compile.()
 
     Fuzz.first_broken([
       {"the same text gave another program", fn -> again.hash != program.hash end},
@@ -144,5 +175,22 @@ defmodule Ampule.CompilerFuzzTest do
     assert diagnostic(%{good | line: nil}, "x") =~ "without a line"
     assert rules("x = 1\nx + 1") == :kept
     assert rules("x +") == :kept
+
+    # A script with a module: a program, and a diagnostic in the module, whose
+    # place is in the text of the module and not in the script.
+    module = fn body -> %{"Alpha" => "defmodule Alpha do\n\n\n  def f, do: #{body}\nend"} end
+    assert rules("Alpha.f()", module.("1")) == :kept
+    assert rules("Alpha.f()", module.("y")) == :kept
+    assert rules("Alpha.f()", %{"Alpha" => <<255>>}) == :kept
+    assert rules("Alpha.f()", %{}) == :kept
+
+    assert {:error, [in_module]} =
+             Ampule.compile("Alpha.f()", Toolbox,
+               file: "fuzz.amp",
+               loader: &Map.fetch(module.("y"), &1)
+             )
+
+    assert {in_module.module, in_module.file, in_module.line} == {"Alpha", nil, 4}
+    assert diagnostic(%{in_module | file: "fuzz.amp"}, "Alpha.f()") =~ "is not in the text"
   end
 end

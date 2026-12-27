@@ -30,6 +30,7 @@ defmodule Ampule.Diagnostic do
             message: nil,
             hint: nil,
             file: nil,
+            module: nil,
             line: nil,
             column: nil,
             excerpt: nil
@@ -40,16 +41,22 @@ defmodule Ampule.Diagnostic do
   - `:severity`: `:error` for a script that cannot be compiled. Warnings come later.
   - `:message`: what is wrong, in one sentence.
   - `:hint`: a suggestion, such as the closest name that does exist, or `nil`.
-  - `:file`: the name given to `Ampule.compile/3` with `file:`, or `nil`.
+  - `:file`: the name given to `Ampule.compile/3` with `file:`, or `nil`. For a
+    finding in a script module it is the name that the loader gave for the file of
+    that module, or `nil`.
+  - `:module`: the name of the script module that the finding is in, or `nil` for
+    the script itself.
   - `:line` and `:column`: the place in the text, counted from 1, or `nil` for a finding
     about the script as a whole.
-  - `:excerpt`: that line of the script, cut off after 160 characters, or `nil`.
+  - `:excerpt`: that line of the script or of the module, cut off after 160 characters,
+    or `nil`.
   """
   @type t :: %__MODULE__{
           severity: :error | :warning,
           message: String.t(),
           hint: String.t() | nil,
           file: String.t() | nil,
+          module: String.t() | nil,
           line: pos_integer | nil,
           column: pos_integer | nil,
           excerpt: String.t() | nil
@@ -59,7 +66,8 @@ defmodule Ampule.Diagnostic do
   The diagnostic as text: the message, the place, and the line of the script with a
   marker under the place.
 
-  A script that was compiled without a name for its file is called `script`.
+  A script that was compiled without a name for its file is called `script`, and a
+  script module whose file has no name is called by its own name.
 
   ## Examples
 
@@ -82,7 +90,7 @@ defmodule Ampule.Diagnostic do
 
     place =
       Ampule.Report.place_lines(
-        diagnostic.file,
+        diagnostic.file || diagnostic.module || "script",
         diagnostic.line,
         diagnostic.column,
         nil,

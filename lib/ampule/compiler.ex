@@ -107,6 +107,7 @@ defmodule Ampule.Compiler do
   alias Ampule.Dialect
   alias Ampule.Library
   alias Ampule.Limits
+  alias Ampule.Modules
   alias Ampule.Render
   alias Ampule.Suggest
   alias Ampule.Symbol
@@ -140,15 +141,27 @@ defmodule Ampule.Compiler do
             # when a script cannot make up atoms
             commands: %{},
             effects: %{},
-            context: %{},
             vocabulary: nil,
             # the structs of the dialect, by the names that a script writes
             structs: %{},
             # more of the dialect: the features that are switched on, the
-            # modules of the library that it has, its entries and its events
-            # by name, each with the type of its key or of its value, and its
-            # whole vocabulary by name
-            dialect: %{features: [], allowed: :all, entries: %{}, events: %{}, names: %{}},
+            # modules of the library that it has, the names of its context,
+            # its entries and its events by name, each with the type of its
+            # key or of its value, and its whole vocabulary by name
+            dialect: %{
+              features: [],
+              allowed: :all,
+              context: %{},
+              entries: %{},
+              events: %{},
+              names: %{}
+            },
+            # the script modules: the number and the name of the one that is
+            # being compiled, with 0 and nil for the script itself, the
+            # modules that it imports, the public functions of every module
+            # by its name, and for every function the number of the module
+            # that it is written in
+            modules: %{unit: 0, name: nil, imports: [], tables: %{}, units: %{}},
             # the blocks and the handlers of the script so far, and the
             # functions that a run starts at: the main flow and those two
             starts: %{blocks: [], handlers: [], roots: %{0 => true}},
@@ -241,34 +254,39 @@ defmodule Ampule.Compiler do
   }
 
   @doc ~S"""
-  Compiles the forms of a script.
+  Compiles the forms of a script, and with them the script modules that it is
+  built from, as `Ampule.Modules.load/4` gives them.
 
   Gives the code and the information for error reports, or the place, the message
-  and the hint of the first thing that is wrong.
+  and the hint of the first thing that is wrong. For a mistake inside a module
+  the name of the module comes last.
   """
-  @spec compile([Syntax.form()], Dialect.t(), Limits.t()) ::
+  @spec compile([Syntax.form()], Dialect.t(), Limits.t(), [Modules.loaded()]) ::
           {:ok, %{code: tuple, debug: map}}
           | {:error, {Syntax.position() | nil, String.t(), String.t() | nil}}
-  def compile(forms, %Dialect{} = dialect, %Limits{} = limits) when is_list(forms) do
+          | {:error, {Syntax.position() | nil, String.t(), String.t() | nil, String.t()}}
+  def compile(forms, %Dialect{} = dialect, %Limits{} = limits, modules \\ [])
+      when is_list(forms) and is_list(modules) do
     st = %__MODULE__{
       limits: limits,
       commands: Dialect.calls(dialect),
       effects: Dialect.asks(dialect),
-      context: Map.new(dialect.context, fn {name, _type} -> {Atom.to_string(name), true} end),
       vocabulary: if(dialect.atoms == :declared, do: Dialect.names(dialect)),
       structs: Map.new(dialect.structs, &{&1.name, &1}),
       dialect: %{
         features: dialect.features,
         allowed: dialect.library,
+        context: Map.new(dialect.context, fn {name, _type} -> {Atom.to_string(name), true} end),
         entries: Dialect.entries(dialect),
         events: Dialect.events(dialect),
         names: Dialect.names(dialect)
       }
     }
 
-    {:ok, script(forms, st)}
+    {:ok, script(forms, modules, st)}
   catch
     {:compile_error, at, message, hint} -> {:error, {at, message, hint}}
+    {:compile_error_in, module, at, message, hint} -> {:error, {at, message, hint, module}}
   end
 
   @doc ~S"""
@@ -560,16 +578,21 @@ defmodule Ampule.Compiler do
 
   # ------------------------------------------------------------ the script
 
-  defp script(forms, st) do
-    {definitions, rest} = Enum.split_with(forms, &match?({:def, _, _, _, _, _, _}, &1))
+  defp script(forms, modules, st) do
+    {imports, rest} = Enum.split_with(forms, &match?({:call, _, "import", _, _}, &1))
+    {definitions, rest} = Enum.split_with(rest, &match?({:def, _, _, _, _, _, _}, &1))
     {handlers, rest} = Enum.split_with(rest, &match?({:call, _, "on", _, _}, &1))
     {blocks, main} = Enum.split_with(rest, &block?(&1, st))
     functions = grouped(definitions)
     main_flow!(main, st)
 
     # Functions can be seen in the whole script, whatever the order. So all of
-    # them get their number before anything is compiled. The main flow is number 0.
+    # them get their number before anything is compiled: those of the script,
+    # and then those of each module. The main flow is number 0.
     st = Enum.reduce(functions, %{st | function_count: 1}, &declare/2)
+    table = st.table
+    {units, st} = modules |> Enum.with_index(1) |> Enum.map_reduce(st, &declared/2)
+    st = imported(imports, %{st | table: table})
 
     st =
       function(st, 0, "the main flow", fn st ->
@@ -580,9 +603,10 @@ defmodule Ampule.Compiler do
     st = Enum.reduce(functions, st, &definition/2)
     st = Enum.reduce(blocks, st, &entry_block/2)
     st = Enum.reduce(handlers, st, &handler/2)
+    st = Enum.reduce(units, st, &unit/2)
 
-    # Here the code of the script ends. What follows are the functions of the
-    # library that it calls.
+    # Here the code of the script and of its modules ends. What follows are the
+    # functions of the library that it calls.
     script_nodes = st.next
     script_functions = st.function_count
     st = library(st)
@@ -595,15 +619,182 @@ defmodule Ampule.Compiler do
       code:
         {st.nodes |> Enum.reverse() |> List.to_tuple(), List.to_tuple(functions),
          {script_nodes, script_functions, names, Enum.reverse(st.starts.blocks),
-          for({event, index, _at} <- Enum.reverse(st.starts.handlers), do: {event, index})}},
+          for({event, index, _at} <- Enum.reverse(st.starts.handlers), do: {event, index}),
+          for(unit <- units, do: {unit.first, unit.count})}},
       debug: %{
         places: st.places |> Enum.reverse() |> List.to_tuple(),
         owners: st.owners |> Enum.reverse() |> List.to_tuple(),
         labels: List.to_tuple(for index <- 0..(count - 1), do: Map.fetch!(st.labels, index)),
         spaces: List.to_tuple(for index <- 0..(count - 1), do: Map.fetch!(st.spaces, index)),
+        units:
+          List.to_tuple(for index <- 0..(count - 1), do: Map.fetch!(st.modules.units, index)),
         slots: st.slots
       }
     }
+  end
+
+  # ------------------------------------------------------------ script modules
+  #
+  # A module is compiled into the program of the script that names it: its
+  # functions follow those of the script in the table, and are code of the
+  # script like them. What differs is what a name means inside of it. A module
+  # sees its own functions and those of the modules that it imports itself.
+
+  # The functions of a module get their numbers, one after the other, and those
+  # of def are what other code can call.
+  defp declared({%{name: name, body: body}, number}, st) do
+    within(name, fn ->
+      {imports, definitions} = Enum.split_with(body, &match?({:call, _, "import", _, _}, &1))
+      groups = grouped(definitions)
+      first = st.function_count
+      modules = %{st.modules | unit: number, name: name}
+      st = Enum.reduce(groups, %{st | table: %{}, modules: modules}, &declare/2)
+      public = for {key, :def, _at, _clauses} <- groups, into: %{}, do: {key, st.table[key]}
+
+      unit = %{
+        name: name,
+        number: number,
+        table: st.table,
+        groups: groups,
+        imports: imports,
+        first: first,
+        count: st.function_count - first
+      }
+
+      tables = Map.put(st.modules.tables, name, public)
+      {unit, %{st | modules: %{st.modules | unit: 0, name: nil, tables: tables}}}
+    end)
+  end
+
+  # Compiles the functions of a module.
+  defp unit(unit, st) do
+    within(unit.name, fn ->
+      modules = %{st.modules | unit: unit.number, name: unit.name}
+      st = imported(unit.imports, %{st | table: unit.table, captures: %{}, modules: modules})
+      Enum.reduce(unit.groups, st, &definition/2)
+    end)
+  end
+
+  # A mistake inside a module is one of that module.
+  defp within(module, compile) do
+    compile.()
+  catch
+    {:compile_error, at, message, hint} ->
+      throw({:compile_error_in, module, at, message, hint})
+  end
+
+  # The import lines of the script or of a module: from here on, a name that
+  # is no function of its own is looked for in these modules.
+  defp imported(imports, st) do
+    names = imports |> Enum.map(&import!(&1, st)) |> Enum.uniq()
+    %{st | modules: %{st.modules | imports: names}}
+  end
+
+  defp import!({:call, at, "import", args, blocks}, st) do
+    feature(:import, "import", at, st)
+
+    case {args, blocks} do
+      {[{:other, _at, {:module, names}}], nil} ->
+        import_named!(Enum.join(names, "."), at, st)
+
+      {[{:other, _at, {:module, _names}} | _more], _blocks} ->
+        fail(
+          at,
+          "import takes the name of a module and nothing else, as in import Routing",
+          "a function of a module can also be called with the name of the module, " <>
+            "as in Routing.target(number)"
+        )
+
+      _other ->
+        fail(at, "import takes the name of a module, as in import Routing")
+    end
+  end
+
+  defp import_named!(module, at, st) do
+    cond do
+      module == st.modules.name ->
+        fail(at, "a module cannot import itself")
+
+      module == @kernel ->
+        fail(
+          at,
+          "import is for script modules, and Kernel is a module of the library",
+          "its functions are called without the name of a module, as in round(2.5)"
+        )
+
+      module in Library.modules() ->
+        fail(
+          at,
+          "import is for script modules, and #{module} is a module of the library",
+          "its functions are called with the name of the module, as in #{module}.name(...)"
+        )
+
+      not is_map_key(st.modules.tables, module) ->
+        unavailable(module, at, st)
+
+      true ->
+        module
+    end
+  end
+
+  @spec unavailable(String.t(), Syntax.position() | nil, map) :: no_return
+  defp unavailable(module, at, st) do
+    known = Enum.sort(Library.modules() ++ Map.keys(st.modules.tables))
+    best = Suggest.closest(module, known)
+    fail(at, "module #{cut(module)} is not available", best && "did you mean #{best}?")
+  end
+
+  # The name of a function as reports and messages have it.
+  defp function_label(name, arity, %{modules: %{name: nil}}), do: "#{cut(name)}/#{arity}"
+
+  defp function_label(name, arity, %{modules: %{name: module}}),
+    do: "#{module}.#{cut(name)}/#{arity}"
+
+  # A call of a function of a module by the name of the module. Only what the
+  # module defines with def can be called from outside of it.
+  defp module_call(module, name, args, at, tail?, st) do
+    arity = length(args)
+
+    case st.modules.tables do
+      %{^module => %{{^name, ^arity} => index}} ->
+        {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
+        {{:call, index, ids, tail? and not root?(st)}, st}
+
+      %{^module => public} ->
+        fail(
+          at,
+          "#{module}.#{cut(name)}/#{arity} is not defined or is private",
+          module_hint(module, name, arity, Map.keys(public))
+        )
+    end
+  end
+
+  defp module_hint(module, name, arity, public) do
+    cond do
+      nearest = nearest_arity(public, name, arity) ->
+        "did you mean #{module}.#{cut(name)}/#{nearest}?"
+
+      best = Suggest.closest(name, for({known, ^arity} <- public, do: known)) ->
+        "did you mean #{module}.#{best}/#{arity}?"
+
+      true ->
+        nil
+    end
+  end
+
+  # Whether a name is that of a script module of this program. The library is
+  # compiled apart from them.
+  defp script_module?(module, st),
+    do: st.library == nil and is_map_key(st.modules.tables, module)
+
+  # The modules that the code being compiled imports and that have a function
+  # of this name for this number of arguments, each with the number of that
+  # function.
+  defp imported_from(key, st) do
+    for module <- st.modules.imports,
+        index = st.modules.tables[module][key],
+        index != nil,
+        do: {module, index}
   end
 
   # ------------------------------------------------------------ blocks and handlers
@@ -796,6 +987,9 @@ defmodule Ampule.Compiler do
       name == "on" ->
         fail(at, "a handler stands at the top level of a script, beside its functions")
 
+      name == "import" ->
+        fail(at, "import stands at the top level of a script, beside its functions")
+
       is_map_key(st.dialect.entries, name) and blocks != nil ->
         fail(at, "a #{name} block stands at the top level of a script, beside its functions")
 
@@ -851,13 +1045,14 @@ defmodule Ampule.Compiler do
           st.dialect
           | features: Dialect.features(),
             allowed: :all,
+            context: %{},
             entries: %{},
             events: %{}
         },
+        modules: %{st.modules | unit: 0, name: nil, imports: [], tables: %{}},
         vocabulary: nil,
         commands: %{},
         effects: %{},
-        context: %{},
         captures: %{}
     })
   end
@@ -968,8 +1163,7 @@ defmodule Ampule.Compiler do
         )
 
       module not in Library.modules() ->
-        best = Suggest.closest(module, Library.modules())
-        fail(at, "module #{cut(module)} is not available", best && "did you mean #{best}?")
+        unavailable(module, at, st)
 
       st.dialect.allowed != :all and module not in st.dialect.allowed ->
         fail(at, "the module #{module} of the library is switched off in this dialect")
@@ -981,7 +1175,7 @@ defmodule Ampule.Compiler do
 
   # Compiles a function of the script, with all of its clauses.
   defp definition({{name, arity} = key, _kind, _at, clauses}, st) do
-    function(st, Map.fetch!(st.table, key), "#{cut(name)}/#{arity}", fn st ->
+    function(st, Map.fetch!(st.table, key), function_label(name, arity, st), fn st ->
       {clauses, st} = Enum.map_reduce(clauses, st, &definition_clause/2)
       {{arity, clauses}, st}
     end)
@@ -1025,7 +1219,9 @@ defmodule Ampule.Compiler do
 
   defp declare({{name, arity} = key, _kind, at, _clauses}, st) do
     cond do
-      :def not in st.dialect.features ->
+      # A module is made of functions, so def is what a module is written with,
+      # whatever the dialect lets a script do.
+      :def not in st.dialect.features and st.modules.unit == 0 ->
         fail(at, "def is switched off in this dialect")
 
       name in @reserved or is_map_key(@left_out, name) ->
@@ -1069,7 +1265,8 @@ defmodule Ampule.Compiler do
         scopes: [],
         visible: %{},
         labels: Map.put(st.labels, index, label),
-        spaces: Map.put(st.spaces, index, index)
+        spaces: Map.put(st.spaces, index, index),
+        modules: %{st.modules | units: Map.put(st.modules.units, index, st.modules.unit)}
     }
 
     {function, st} = clauses.(st)
@@ -1593,7 +1790,7 @@ defmodule Ampule.Compiler do
        ) do
     feature(:fn, "&", at, st)
     module = Enum.join(names, ".")
-    module!(module, at, st)
+    if not script_module?(module, st), do: module!(module, at, st)
 
     captured({module <> "." <> name, arity}, "&#{module}.#{cut(name)}/#{arity}", at, st, fn
       parameters -> {:remote, at, {:module, module_at, names}, name, parameters, true}
@@ -1670,8 +1867,15 @@ defmodule Ampule.Compiler do
          st
        ) do
     module = Enum.join(names, ".")
-    module!(module, at, st)
-    {node, st} = library_call(module, name, args, at, tail?, st)
+
+    {node, st} =
+      if script_module?(module, st) do
+        module_call(module, name, args, at, tail?, st)
+      else
+        module!(module, at, st)
+        library_call(module, name, args, at, tail?, st)
+      end
+
     emit(node, at, st)
   end
 
@@ -1823,25 +2027,53 @@ defmodule Ampule.Compiler do
 
     node =
       cond do
-        # A call of the main flow always leaves its mark on the stack, so that
-        # a report can say where the main flow stood. The same holds for a
-        # block and for a handler.
-        is_map_key(st.table, key) ->
-          &{:call, Map.fetch!(st.table, key), &1, tail? and not root?(st)}
-
         is_map_key(st.commands, key) ->
           &{:command, name, &1}
 
         is_map_key(st.effects, key) ->
           &{:effect, name, &1}
 
+        # A call of the main flow always leaves its mark on the stack, so that
+        # a report can say where the main flow stood. The same holds for a
+        # block and for a handler.
         true ->
-          arity = length(args)
-          fail(at, "undefined function #{cut(name)}/#{arity}", call_hint(name, arity, st))
+          index = function!(key, at, st)
+          &{:call, index, &1, tail? and not root?(st)}
       end
 
     {ids, st} = Enum.map_reduce(args, st, &expression(&1, false, &2))
     {node.(ids), st}
+  end
+
+  # The number of the function that a name without a module means: a function
+  # of the script or of the module that the call is written in, or one that a
+  # module which it imports defines with def. It has to be one of them, and
+  # one only.
+  defp function!({name, arity} = key, at, st) do
+    case {Map.get(st.table, key), imported_from(key, st)} do
+      {nil, []} ->
+        fail(at, "undefined function #{cut(name)}/#{arity}", call_hint(name, arity, st))
+
+      {nil, [{_module, index}]} ->
+        index
+
+      {nil, [{first, _index}, {second, _other} | _more]} ->
+        fail(
+          at,
+          "#{cut(name)}/#{arity} is imported from #{first} and from #{second}",
+          "say which one is meant, as in #{first}.#{cut(name)}(...)"
+        )
+
+      {index, []} ->
+        index
+
+      {_index, [{module, _other} | _more]} ->
+        fail(
+          at,
+          "#{cut(name)}/#{arity} is defined here and is imported from #{module} as well",
+          "the one of the module is called as #{module}.#{cut(name)}(...)"
+        )
+    end
   end
 
   # The function value for &name/2. The first one of a name makes the function,
@@ -1870,7 +2102,8 @@ defmodule Ampule.Compiler do
       st
       | function_count: index + 1,
         labels: Map.put(st.labels, index, label),
-        spaces: Map.put(st.spaces, index, st.space)
+        spaces: Map.put(st.spaces, index, st.space),
+        modules: %{st.modules | units: Map.put(st.modules.units, index, st.modules.unit)}
     }
 
     owner = st.owner
@@ -2068,14 +2301,14 @@ defmodule Ampule.Compiler do
   # A name of the context, which the dialect must have.
   defp context(name, at, st) do
     cond do
-      is_map_key(st.context, name) ->
+      is_map_key(st.dialect.context, name) ->
         name
 
-      st.context == %{} ->
+      st.dialect.context == %{} ->
         fail(at, "this dialect has no context, so there is nothing to read with @#{cut(name)}")
 
       true ->
-        hint = Suggest.closest(name, st.context |> Map.keys() |> Enum.sort())
+        hint = Suggest.closest(name, st.dialect.context |> Map.keys() |> Enum.sort())
 
         fail(
           at,
@@ -2107,6 +2340,7 @@ defmodule Ampule.Compiler do
   defp call_hint(name, arity, st) do
     known =
       Map.keys(st.table) ++
+        for(module <- st.modules.imports, key <- Map.keys(st.modules.tables[module]), do: key) ++
         Map.keys(@operator_calls) ++
         Library.functions(@kernel) ++
         Enum.sort(Map.keys(st.commands)) ++ Enum.sort(Map.keys(st.effects))
@@ -2245,7 +2479,7 @@ defmodule Ampule.Compiler do
     case {named.(st.table), named.(st.commands)} do
       {{_name, arity}, _command} -> callable_hint(name, arity, "function")
       {nil, {_name, arity}} -> callable_hint(name, arity, "command")
-      {nil, nil} when is_map_key(st.context, name) -> "the context has @#{cut(name)}"
+      {nil, nil} when is_map_key(st.dialect.context, name) -> "the context has @#{cut(name)}"
       {nil, nil} -> Suggest.hint(name, visible(st))
     end
   end

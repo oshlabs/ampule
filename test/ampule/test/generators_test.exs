@@ -425,6 +425,133 @@ defmodule Ampule.Test.GeneratorsTest do
     end
   end
 
+  describe "modular/1 and built/1" do
+    @names ["Alpha", "Beta.Gamma", "Tools_2"]
+
+    test "give a script and the same script with its functions in three modules" do
+      sizes =
+        for kind <- [:script, :blocks],
+            dialect = if(kind == :script, do: Toolbox, else: Blocks.dialect()),
+            {script, split, modules} <- Generators.sample(Generators.modular(kind), 40, 5) do
+          whole = compile!(script, dialect)
+          built = compile!(split, dialect, modules)
+
+          assert Enum.map(built.modules, & &1.name) == @names
+          assert Program.entries(whole) == Program.entries(built)
+
+          # The functions have left the script: what it needs now is import.
+          assert :def in whole.needs.features and :import not in whole.needs.features
+          assert :import in built.needs.features and :def not in built.needs.features
+          assert whole.needs.features -- [:def] == built.needs.features -- [:import]
+          assert Map.delete(whole.needs, :features) == Map.delete(built.needs, :features)
+
+          # Every function of the script is in one of the modules, once.
+          clauses = &length(Regex.scan(~r/^defp? /m, &1))
+          functions = for name <- @names, do: clauses.(modules[name])
+          assert Enum.sum(functions) == clauses.(script)
+          functions
+        end
+
+      # The functions are spread over the modules, differently every time.
+      assert length(Enum.uniq(sizes)) > 25
+      assert Enum.all?(0..2, fn at -> Enum.count(sizes, &(Enum.at(&1, at) > 0)) > 70 end)
+    end
+
+    test "give scripts that do the same with their functions in modules" do
+      for {script, split, modules} <- Generators.sample(Generators.modular(), 30, 9) do
+        run = fn program ->
+          program
+          |> Ampule.run(limits: [run_steps: 5_000, call_depth: 100], context: Toolbox.context())
+          |> Host.drive()
+        end
+
+        {kind, _what, one} = run.(compile!(script))
+        {other_kind, _what, other} = run.(compile!(split, Toolbox, modules))
+        assert {kind, one.steps} == {other_kind, other.steps}
+      end
+    end
+
+    test "modular/1 writes a function with defp where only its own module names it" do
+      scripts = Generators.sample(Generators.modular(), 200, 11)
+
+      private =
+        for {_script, _split, modules} <- scripts,
+            {_name, text} <- modules,
+            [_whole, name] <- Enum.uniq(Regex.scan(~r/^defp (\w+)\(/m, text)) do
+          # Whether the module names its private function outside of the
+          # function itself: only then can a run get to it.
+          [_first | later] = String.split(text, ~r/(?<![\w.&])#{name}\(/)
+          length(later) > length(Regex.scan(~r/^defp #{name}\(/m, text))
+        end
+
+      # Most scripts have such a function, and a good part of them are called.
+      assert length(private) > 200
+      assert Enum.count(private, & &1) > 40
+    end
+
+    test "hidden/1 gives scripts that call a private function of a module" do
+      for kind <- [:script, :blocks],
+          {split, modules, {module, name}} <- Generators.sample(Generators.hidden(kind), 40, 2) do
+        dialect = if kind == :script, do: Toolbox, else: Blocks.dialect()
+        assert modules[module] =~ ~r/^defp #{name}\(/m
+        refute modules[module] =~ ~r/^def #{name}\(/m
+
+        assert {:error, [diagnostic]} =
+                 Ampule.compile(split, dialect, loader: &Map.fetch(modules, &1))
+
+        assert diagnostic.message =~ name
+      end
+    end
+
+    test "built/1 gives a script with its modules one time in two" do
+      for kind <- [:script, :blocks] do
+        dialect = if kind == :script, do: Toolbox, else: Blocks.dialect()
+        scripts = Generators.sample(Generators.built(kind), 100, 3)
+
+        with_modules =
+          Enum.count(scripts, fn {source, modules} ->
+            program = compile!(source, dialect, modules)
+            assert length(program.modules) == map_size(modules)
+            assert map_size(modules) in [0, 3]
+            modules != %{}
+          end)
+
+        assert with_modules in 30..70
+      end
+    end
+  end
+
+  describe "damaged_modules/0" do
+    test "gives scripts with a module that is mostly refused, in the module" do
+      scripts = Generators.sample(Generators.damaged_modules(), 300, 3)
+
+      ends =
+        for {source, modules} <- scripts do
+          assert Map.keys(modules) == @names
+
+          case Ampule.compile(source, Toolbox, loader: &Map.fetch(modules, &1)) do
+            {:ok, _program} -> :compiles
+            {:error, [%{module: nil}]} -> :in_the_script
+            {:error, [%{module: module} = diagnostic]} when module in @names -> diagnostic.message
+          end
+        end
+
+      counts = Enum.frequencies(ends)
+
+      # A module that has lost a function is a mistake of the script that calls it.
+      assert counts.compiles in 1..40
+      assert counts.in_the_script in 1..40
+      assert length(Enum.uniq(ends)) > 40
+      assert "the module is not valid UTF-8 text" in ends
+
+      assert Enum.any?(ends, fn text ->
+               is_binary(text) and text =~ "a script module is one defmodule"
+             end)
+
+      assert "a script module holds functions, and this is none" in ends
+    end
+  end
+
   describe "limits/0 and slices/0" do
     test "give limits that Ampule.Limits takes, and the ones these tests run with" do
       limits = Generators.sample(Generators.limits(), 100, 5)
@@ -461,8 +588,8 @@ defmodule Ampule.Test.GeneratorsTest do
   defp taken({:paused, _why, _run}, true), do: :handler_paused
   defp taken({:error, _error, _run}, true), do: :handler_failed
 
-  defp compile!(source, dialect \\ Toolbox) do
-    case Ampule.compile(source, dialect) do
+  defp compile!(source, dialect \\ Toolbox, modules \\ %{}) do
+    case Ampule.compile(source, dialect, loader: &Map.fetch(modules, &1)) do
       {:ok, program} -> program
       {:error, [diagnostic]} -> flunk(Ampule.Diagnostic.format(diagnostic) <> "\n\n" <> source)
     end
@@ -473,7 +600,7 @@ defmodule Ampule.Test.GeneratorsTest do
     # The code of the library that a program calls comes after the code of its
     # script, and is not what the script wrote.
     {nodes, functions, layout, _names} = program.code
-    {script_nodes, script_functions, _library, blocks, handlers} = layout
+    {script_nodes, script_functions, _library, blocks, handlers, _modules} = layout
 
     of_nodes =
       for node <- nodes |> Tuple.to_list() |> Enum.take(script_nodes),

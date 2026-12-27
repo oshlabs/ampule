@@ -435,12 +435,28 @@ defmodule Ampule.LibraryTest do
 
     test "is reported at the call, with the variables of the script" do
       assert {:error, error} = Ampule.eval("list = [1, 2]\nEnum.map(list, 5)", file: "s.amp")
-      assert error.report.at == %{file: "s.amp", line: 2, column: 6, in: "the main flow"}
+
+      assert error.report.at == %{
+               file: "s.amp",
+               module: nil,
+               line: 2,
+               column: 6,
+               in: "the main flow"
+             }
+
       assert error.report.variables == [{"list", "[1, 2]"}]
       assert error.report.stack == []
 
       error = Script.error!("text = 5\nif true do\n  String.upcase(text)\nend")
-      assert error.report.at == %{file: nil, line: 3, column: 10, in: "the main flow"}
+
+      assert error.report.at == %{
+               file: nil,
+               module: nil,
+               line: 3,
+               column: 10,
+               in: "the main flow"
+             }
+
       assert error.report.variables == [{"text", "5"}]
     end
   end
@@ -793,7 +809,10 @@ defmodule Ampule.LibraryTest do
 
       assert {:error, error} = Ampule.eval(script, limits: [run_steps: 2_000_000])
       assert error.reason == :call_depth
-      assert error.report.stack == [%{in: "deep/1", file: nil, line: 2, times: 25, through: nil}]
+
+      assert error.report.stack == [
+               %{in: "deep/1", file: nil, module: nil, line: 2, times: 25, through: nil}
+             ]
     end
   end
 
@@ -811,14 +830,22 @@ defmodule Ampule.LibraryTest do
 
       assert error.report.at == %{
                file: "s.amp",
+               module: nil,
                line: 1,
                column: 48,
                in: "a function in double/1"
              }
 
       assert error.report.stack == [
-               %{in: "double/1", file: "s.amp", line: 1, times: 1, through: "Enum.map"},
-               %{in: "the main flow", file: "s.amp", line: 4, times: 1, through: nil}
+               %{
+                 in: "double/1",
+                 file: "s.amp",
+                 module: nil,
+                 line: 1,
+                 times: 1,
+                 through: "Enum.map"
+               },
+               %{in: "the main flow", file: "s.amp", module: nil, line: 4, times: 1, through: nil}
              ]
 
       assert error.report.variables == [{"q", ":two"}]
@@ -872,11 +899,11 @@ defmodule Ampule.LibraryTest do
 
       assert {:error, error} = Ampule.eval(source, file: "s.amp")
       assert error.reason == :not_ordered
-      assert error.report.at == %{file: "s.amp", line: 2, column: 8, in: "order/1"}
+      assert error.report.at == %{file: "s.amp", module: nil, line: 2, column: 8, in: "order/1"}
       assert error.report.variables == [{"list", "[2, 1]"}]
 
       assert error.report.stack == [
-               %{in: "the main flow", file: "s.amp", line: 5, times: 1, through: nil}
+               %{in: "the main flow", file: "s.amp", module: nil, line: 5, times: 1, through: nil}
              ]
     end
 
@@ -896,7 +923,7 @@ defmodule Ampule.LibraryTest do
       assert {:error, error} = Ampule.eval(source)
 
       assert error.report.stack == [
-               %{in: "deep/1", file: nil, line: 5, times: 25, through: "Enum.map"}
+               %{in: "deep/1", file: nil, module: nil, line: 5, times: 25, through: "Enum.map"}
              ]
 
       assert error.report.more_calls == 6
@@ -995,10 +1022,24 @@ defmodule Ampule.LibraryTest do
       assert {request.effect, request.args} == {:ask, ["a"]}
 
       report = Ampule.where(run)
-      assert report.at == %{file: "e.amp", line: 1, column: 30, in: "a function in the main flow"}
+
+      assert report.at == %{
+               file: "e.amp",
+               module: nil,
+               line: 1,
+               column: 30,
+               in: "a function in the main flow"
+             }
 
       assert report.stack == [
-               %{in: "the main flow", file: "e.amp", line: 1, times: 1, through: "Enum.map"}
+               %{
+                 in: "the main flow",
+                 file: "e.amp",
+                 module: nil,
+                 line: 1,
+                 times: 1,
+                 through: "Enum.map"
+               }
              ]
 
       # The run is stored while it waits there, and the copy is answered.

@@ -84,9 +84,11 @@ defmodule Ampule.LibraryFuzzTest do
       left_out = Map.get(verdicts, :left_out, 0) + Map.get(verdicts, :over_a_limit, 0)
 
       # The calls must be good enough to tell: most of them give a value in
-      # both, and few are refused here alone.
+      # both, and few are refused here alone. A module with few functions gets
+      # few calls, and a few more of them can be refused by chance: that is
+      # what the 40 are for, which count for nothing in a long run.
       assert same * 2 >= Enum.sum(Map.values(verdicts)), inspect(verdicts)
-      assert left_out * 10 <= same, inspect(verdicts)
+      assert left_out * 10 <= same + 40, inspect(verdicts)
     end
   end
 

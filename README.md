@@ -22,7 +22,8 @@ function priced by the size of its work. A dialect can share structs of the appl
 scripts: a script reads, matches, builds and changes them, and the application is handed real
 structs that its own rule has checked. A dialect can say that its scripts are made of blocks, such
 as `route "internal" do ... end`, and declare events, such as a hangup, that the host tells a run
-while it waits. Script modules come with the next milestone.
+while it waits. Functions that many scripts share go into script modules, which the host keeps
+under their names, and a run stays on the modules that it was started with.
 
 ```elixir
 defmodule MyApp.Dialplan do
@@ -229,6 +230,65 @@ waiting for the host to answer log/1
     which handles an event that arrived
     while the script was waiting at script:2, in route "sales"
     variables there: cause = :caller_left
+```
+
+Functions that many scripts share go into script modules. A module is a text of its own, which
+the host keeps under its name wherever it likes and hands to the compiler through a loader.
+
+```elixir
+modules = %{
+  "Routing" => ~S"""
+  defmodule Routing do
+    import Numbers
+
+    def target(number) do
+      case national(number) do
+        "020" <> _rest -> "amsterdam"
+        _ -> "elsewhere"
+      end
+    end
+  end
+  """,
+  "Numbers" => ~S"""
+  defmodule Numbers do
+    def national("+31" <> rest), do: "0" <> rest
+    def national("0" <> _rest = number), do: number
+  end
+  """
+}
+
+# The name of a module in, its text out, with the name that reports show for it.
+loader = fn name ->
+  with {:ok, text} <- Map.fetch(modules, name),
+       do: {:ok, text, file: String.downcase(name) <> ".amp"}
+end
+
+source = ~S"""
+import Routing
+
+"to " <> target(@caller)
+"""
+
+{:ok, program} = Ampule.compile(source, MyApp.Dialplan, loader: loader, file: "dialplan.amp")
+["Routing", "Numbers"] = Enum.map(program.modules, & &1.name)
+
+{:done, "to amsterdam", _run} = Ampule.run(program, context: %{caller: "+3120123", attempts: 0})
+```
+
+Everything is fetched when the script is compiled, and the program is the script and its modules
+as they were then. A module that is edited afterwards gives another program the next time the
+script is compiled, and a run that waits finishes on the program that it was started with. The
+loader is asked for a name and nothing else, so who may use which module is decided there. An
+error inside a module says where, here for the caller `"112"`:
+
+```text
+** (script error) no clause of Numbers.national/1 matches the argument "112"
+    routing.amp:5:10: in Routing.target/1
+      |
+    5 |     case national(number) do
+      |          ^
+    called from the main flow, dialplan.amp:3
+    variables there: number = "112"
 ```
 
 ## Development

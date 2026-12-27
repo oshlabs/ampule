@@ -87,7 +87,7 @@ defmodule Ampule.ErrorsTest do
       error = error!(source)
       assert error.reason == :number_too_large
       assert error.message == "the result is a whole number of more than 1024 bits"
-      assert error.report.at == %{file: nil, line: 2, column: 40, in: "square/2"}
+      assert error.report.at == %{file: nil, module: nil, line: 2, column: 40, in: "square/2"}
     end
 
     test "the limit for whole numbers can be set" do
@@ -151,8 +151,12 @@ defmodule Ampule.ErrorsTest do
       assert error.message ==
                "calls are nested more than 10000 deep (a function that keeps calling itself?)"
 
-      assert error.report.at == %{file: nil, line: 2, column: 7, in: "count/1"}
-      assert error.report.stack == [%{in: "count/1", file: nil, line: 2, times: 25, through: nil}]
+      assert error.report.at == %{file: nil, module: nil, line: 2, column: 7, in: "count/1"}
+
+      assert error.report.stack == [
+               %{in: "count/1", file: nil, module: nil, line: 2, times: 25, through: nil}
+             ]
+
       assert error.report.more_calls == 9975
       assert error.report.variables == [{"n", "9999"}]
     end
@@ -221,12 +225,26 @@ defmodule Ampule.ErrorsTest do
       {:ok, program} = Ampule.compile(source, %Ampule.Dialect{}, file: "nested.amp")
       {:error, named, _run} = Ampule.run(program)
 
-      assert error.report.at == %{file: nil, line: 8, column: 5, in: "inner/2"}
-      assert named.report.at == %{file: "nested.amp", line: 8, column: 5, in: "inner/2"}
+      assert error.report.at == %{file: nil, module: nil, line: 8, column: 5, in: "inner/2"}
+
+      assert named.report.at == %{
+               file: "nested.amp",
+               module: nil,
+               line: 8,
+               column: 5,
+               in: "inner/2"
+             }
 
       assert named.report.stack == [
-               %{in: "outer/1", file: "nested.amp", line: 3, times: 1, through: nil},
-               %{in: "the main flow", file: "nested.amp", line: 12, times: 1, through: nil}
+               %{in: "outer/1", file: "nested.amp", module: nil, line: 3, times: 1, through: nil},
+               %{
+                 in: "the main flow",
+                 file: "nested.amp",
+                 module: nil,
+                 line: 12,
+                 times: 1,
+                 through: nil
+               }
              ]
 
       assert named.report.variables == [{"c", "2"}, {"d", ~S|"x"|}, {"e", "3"}]
@@ -268,10 +286,17 @@ defmodule Ampule.ErrorsTest do
       """
 
       error = error!(source)
-      assert error.report.at == %{file: nil, line: 2, column: 13, in: "a function in make/1"}
+
+      assert error.report.at == %{
+               file: nil,
+               module: nil,
+               line: 2,
+               column: 13,
+               in: "a function in make/1"
+             }
 
       assert error.report.stack == [
-               %{in: "the main flow", file: nil, line: 6, times: 1, through: nil}
+               %{in: "the main flow", file: nil, module: nil, line: 6, times: 1, through: nil}
              ]
 
       assert error.report.variables == [{"n", "nil"}, {"x", "1"}]
@@ -357,26 +382,30 @@ defmodule Ampule.ErrorsTest do
       end
 
       assert at.(3).stack == [
-               %{in: "down/1", file: nil, line: 2, times: 3, through: nil},
-               %{in: "start/1", file: nil, line: 5, times: 1, through: nil},
-               %{in: "the main flow", file: nil, line: 7, times: 1, through: nil}
+               %{in: "down/1", file: nil, module: nil, line: 2, times: 3, through: nil},
+               %{in: "start/1", file: nil, module: nil, line: 5, times: 1, through: nil},
+               %{in: "the main flow", file: nil, module: nil, line: 7, times: 1, through: nil}
              ]
 
       assert at.(3).more_calls == 0
 
       assert at.(23).stack == [
-               %{in: "down/1", file: nil, line: 2, times: 23, through: nil},
-               %{in: "start/1", file: nil, line: 5, times: 1, through: nil},
-               %{in: "the main flow", file: nil, line: 7, times: 1, through: nil}
+               %{in: "down/1", file: nil, module: nil, line: 2, times: 23, through: nil},
+               %{in: "start/1", file: nil, module: nil, line: 5, times: 1, through: nil},
+               %{in: "the main flow", file: nil, module: nil, line: 7, times: 1, through: nil}
              ]
 
       assert at.(24).stack == [
-               %{in: "down/1", file: nil, line: 2, times: 24, through: nil},
-               %{in: "start/1", file: nil, line: 5, times: 1, through: nil}
+               %{in: "down/1", file: nil, module: nil, line: 2, times: 24, through: nil},
+               %{in: "start/1", file: nil, module: nil, line: 5, times: 1, through: nil}
              ]
 
       assert at.(24).more_calls == 1
-      assert at.(100).stack == [%{in: "down/1", file: nil, line: 2, times: 25, through: nil}]
+
+      assert at.(100).stack == [
+               %{in: "down/1", file: nil, module: nil, line: 2, times: 25, through: nil}
+             ]
+
       assert at.(100).more_calls == 77
 
       text = Report.format(at.(100))
