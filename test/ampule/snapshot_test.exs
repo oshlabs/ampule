@@ -499,6 +499,28 @@ defmodule Ampule.SnapshotTest do
       assert {:done, {8, "x"}, _run} = Ampule.resume(loaded, "x")
     end
 
+    # Whoever can change a snapshot can give its context any number of names
+    # that the dialect does not declare. The value of each was read with the
+    # whole limit of parts and then dropped: 10 million reductions for these 25.
+    test "does not look at the value of a name of the context that it does not declare" do
+      program = compile!(@waits, dialect: dialect([]))
+      {:waiting, _request, run} = Ampule.run(program, context: %{visits: 7, name: "ada"})
+      {:ok, snapshot} = Ampule.dump(run)
+
+      value = List.duplicate(0, 49_900)
+      more = Enum.flat_map(1..25, &["gone_#{&1}", value])
+      stuffed = forge(snapshot, &put_elem(&1, 5, elem(&1, 5) ++ more))
+
+      {work, result} = work(fn -> Ampule.load(stuffed, program) end)
+
+      assert result == {:ok, run}
+      assert work < 500_000
+
+      # Such a value is dropped whatever it is, also when no script can hold it.
+      odd = forge(snapshot, &put_elem(&1, 5, elem(&1, 5) ++ ["gone", self()]))
+      assert Ampule.load(odd, program) == {:ok, run}
+    end
+
     test "cannot have narrowed the type of a value that the run holds" do
       later = dialect(context: [visits: {:integer, 0, 5}, name: {:text, 20}])
 

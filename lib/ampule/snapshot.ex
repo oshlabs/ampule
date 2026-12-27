@@ -712,6 +712,14 @@ defmodule Ampule.Snapshot do
 
   defp context([], _types, _d, _cap, context), do: context
 
+  # A name that the dialect no longer declares is dropped, and its value with
+  # it. Nothing of that value comes into the run, so it is not looked at: a
+  # snapshot can have any number of such names, and each value would be read
+  # with the whole limit of parts.
+  defp context([name, _value | rest], types, d, cap, context)
+       when is_binary(name) and not is_map_key(types, name),
+       do: context(rest, types, d, cap, context)
+
   defp context([name, value | rest], types, d, cap, context) when is_binary(name) do
     {value, left} = get(value, cap, d)
     full!(left)
@@ -719,9 +727,6 @@ defmodule Ampule.Snapshot do
     cond do
       is_map_key(context, name) ->
         damaged("the context has a name twice")
-
-      not is_map_key(types, name) ->
-        context(rest, types, d, cap, context)
 
       Type.check(Map.fetch!(types, name), value) ->
         context(rest, types, d, cap, Map.put(context, name, value))
