@@ -158,7 +158,8 @@ request
 ```
 
 Now a phone rings. That can take a while, and a run that waits holds no process: it is data, and
-it can be written out and read back, here or on another machine.
+it can be written out and read back, here or on another machine. The copy that was read back is
+then asked where it stands.
 
 ```elixir
 {:ok, snapshot} = Ampule.dump(run)
@@ -166,7 +167,14 @@ it can be written out and read back, here or on another machine.
 stored = byte_size(snapshot)
 where = loaded |> Ampule.where() |> Ampule.Report.format(source: script)
 
-Kino.Markdown.new("The run is stored in #{stored} bytes, and stands here:\n\n~~~text\n#{where}\n~~~")
+Kino.Markdown.new("""
+The run is stored in #{stored} bytes. Nothing went wrong: the run waits, and this is where it
+stands. Ampule shows that in the same form as an error, so both are read in one way.
+
+~~~text
+#{where}
+~~~
+""")
 ```
 
 ## The phone system
