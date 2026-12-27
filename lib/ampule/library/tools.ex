@@ -144,6 +144,48 @@ defmodule Ampule.Library.Tools do
     if count <= most(limits), do: :ok, else: {:error, :list_too_large, [most(limits), name]}
   end
 
+  @doc ~S"""
+  Says whether a call can make that many whole numbers, of which `one` or
+  `other` is the largest, and gives what they cost beyond their elements.
+
+  A number that fits in a word of the machine is in its element, and costs
+  nothing more. A larger one is kept beside its element: a list of 65,536
+  numbers of 1,024 bits is 10 MB, where the same list of small numbers is 1 MB.
+  So what such numbers take in memory is held to the limit `:value_bytes`
+  together with the 16 bytes of each element, and costs a step for every 64
+  bytes, which is what the elements of a list cost.
+  """
+  @spec numbers(non_neg_integer, integer, integer, String.t(), Limits.t()) ::
+          {:ok, non_neg_integer} | refusal
+  def numbers(count, one, other, name, %Limits{} = limits)
+      when is_integer(count) and is_integer(one) and is_integer(other) and is_binary(name) do
+    case max(bytes(one), bytes(other)) do
+      0 ->
+        {:ok, 0}
+
+      bytes ->
+        # In memory a number has a word before its bytes, and whole words for them.
+        held = 8 + band(bytes + 7, -8)
+        most = div(limits.value_bytes, 16 + held)
+
+        if count <= most,
+          do: {:ok, bsr(count * held, 6)},
+          else: {:error, :list_too_large, [most, name, bytes]}
+    end
+  end
+
+  # The bytes of a whole number that does not fit in a word of the machine, and
+  # 0 for one that does. The BEAM knows the size of a number written out
+  # without counting: its bytes and 4 more, or 7 more for one of over 255 bytes.
+  defp bytes(number) when is_long_key(number) do
+    case :erlang.external_size(number) do
+      size when size <= 259 -> size - 4
+      size -> size - 7
+    end
+  end
+
+  defp bytes(_number), do: 0
+
   @doc "The error for a comparison that went over its limit, charged in full."
   @spec over(Limits.t()) :: charged_refusal
   def over(%Limits{compare_parts: parts}), do: {:error, :comparison_too_large, [parts], parts}
@@ -246,8 +288,9 @@ defmodule Ampule.Library.Tools do
       when is_integer(first) and is_integer(last) and is_integer(step) and step != 0 do
     count = Range.size(range)
 
-    with :ok <- room(count, name, limits) do
-      {:ok, Enum.to_list(range), bsr(count, 2)}
+    with :ok <- room(count, name, limits),
+         {:ok, more} <- numbers(count, first, first + (count - 1) * step, name, limits) do
+      {:ok, Enum.to_list(range), bsr(count, 2) + more}
     end
   end
 

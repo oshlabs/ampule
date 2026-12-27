@@ -53,7 +53,10 @@ defmodule Ampule.Library do
   **What a call makes is within the limits.** A text is checked against the limit
   `:value_bytes` before it is made. A list, a tuple or a map that one call makes
   has 65,536 elements at most with the default limits, one for every 16 bytes of
-  that limit, and more is the error `:list_too_large`.
+  that limit, and more is the error `:list_too_large`. Whole numbers of more
+  than 64 bits that a call makes out of a range count with their own bytes
+  besides: one call makes 6,898 numbers of 1,024 bits at most, and they cost a
+  step for every 64 bytes.
 
   **Nothing raises.** A function that is given something it cannot work on ends
   the run with a script error that says what it needs, at the place of the call.

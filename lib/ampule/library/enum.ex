@@ -489,6 +489,11 @@ defmodule Ampule.Library.Enum do
                included. A function that makes a list has all of it at once, so it makes as many
                elements as a call can make. `Enum.each/2` and `Enum.reduce/3` make no list, and
                go through a range of any length.
+
+               The numbers of a range that do not fit in 64 bits take room of their own. A
+               list of them costs a step for every 64 bytes of the numbers besides, and one
+               call makes no more of them than the limit `:value_bytes` has room for: 6,898
+               numbers of 1,024 bits with the default limits.
                """,
                @table
              )
@@ -728,8 +733,9 @@ defmodule Ampule.Library.Enum do
 
   def call(:with_index, [enumerable, offset], limits) when is_integer(offset) do
     with {:ok, list, count, cost} <- Tools.items(enumerable, "Enum.with_index", limits),
-         {:ok, _last} <- Tools.whole(offset + count, limits) do
-      {:ok, Enum.with_index(list, offset), cost + count}
+         {:ok, last} <- Tools.whole(offset + count, limits),
+         {:ok, more} <- Tools.numbers(count, offset, last, "Enum.with_index", limits) do
+      {:ok, Enum.with_index(list, offset), cost + count + more}
     end
   end
 
@@ -959,9 +965,30 @@ defmodule Ampule.Library.Enum do
          :ok <- Tools.room(rows, "Enum.zip", limits),
          # Two lists of the most elements that a list can have make as many
          # pairs, as Enum.with_index/1 does. More parts than that is too much.
-         :ok <- Tools.room(bsr(width * rows, 1), "Enum.zip", limits) do
+         :ok <- Tools.room(bsr(width * rows, 1), "Enum.zip", limits),
+         {:ok, more} <- numbers(columns, rows, limits) do
       lists = Enum.map(columns, &if(is_range(&1), do: part(&1, 0, rows), else: &1))
-      {:ok, Enum.zip(lists), cost + width * rows + width}
+      {:ok, Enum.zip(lists), cost + width * rows + width + more}
+    end
+  end
+
+  # What the numbers of the ranges cost beyond their elements when they do not
+  # fit in a word of the machine. The numbers of all such ranges are held to
+  # one limit together, as those of the largest: see Tools.numbers/5.
+  defp numbers(columns, rows, limits) do
+    large =
+      for range <- columns, is_range(range), rows > 0 do
+        {from, to} = ends(range, 0, rows)
+        if is_long_key(from) or is_long_key(to), do: [from, to], else: []
+      end
+
+    case Enum.concat(large) do
+      [] ->
+        {:ok, 0}
+
+      numbers ->
+        count = rows * Enum.count(large, &(&1 != []))
+        Tools.numbers(count, Enum.max(numbers), Enum.min(numbers), "Enum.zip", limits)
     end
   end
 
@@ -998,14 +1025,23 @@ defmodule Ampule.Library.Enum do
   # not made.
   defp part(_range, _start, 0), do: []
 
-  defp part(%Range{first: first, step: step}, start, count) do
-    from = first + start * step
-    Enum.to_list(Range.new(from, from + (count - 1) * step, step))
+  defp part(%Range{step: step} = range, start, count) do
+    {from, to} = ends(range, start, count)
+    Enum.to_list(Range.new(from, to, step))
   end
 
   defp part(range, start, count, name, limits) do
+    {from, to} = ends(range, start, count)
+
     with :ok <- Tools.room(count, name, limits),
-         do: {:ok, part(range, start, count), bsr(count, 2)}
+         {:ok, more} <- Tools.numbers(count, from, to, name, limits),
+         do: {:ok, part(range, start, count), bsr(count, 2) + more}
+  end
+
+  # The first and the last of those numbers.
+  defp ends(%Range{first: first, step: step}, start, count) do
+    from = first + start * step
+    {from, from + (count - 1) * step}
   end
 
   # The number of elements of a list, or the cap for a list of that many or

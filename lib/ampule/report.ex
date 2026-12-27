@@ -746,6 +746,13 @@ defmodule Ampule.Report do
        when is_integer(most) and is_binary(name),
        do: "#{name} makes or copies #{most} elements at most in one call, and this would be more"
 
+  # Whole numbers that do not fit in a word of the machine count by their bytes.
+  defp sentence(:list_too_large, [most, name, bytes], _limits, _shared)
+       when is_integer(most) and is_binary(name) and is_integer(bytes) do
+    "#{name} makes #{most} whole numbers of #{bytes} bytes at most in one call, " <>
+      "and this would be more"
+  end
+
   defp sentence(:not_a_key, [key], _limits, shared),
     do:
       "a key of a map is a number, an atom or a text of #{Ampule.Walk.key_bytes()} bytes " <>

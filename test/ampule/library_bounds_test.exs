@@ -142,6 +142,154 @@ defmodule Ampule.LibraryBoundsTest do
     end
   end
 
+  # A list of 65,536 numbers of 1,024 bits is 10 MB, and it cost what a list of
+  # small numbers costs: 60 of them were 606 MB after a million steps.
+  describe "the whole numbers that a call makes out of a range" do
+    @big bsl(1, 1_020)
+    # 16 bytes for an element, and for a number 8 bytes and its own 128.
+    @most div(@limits.value_bytes, 16 + 8 + 128)
+
+    test "are held to the size of a value with their bytes" do
+      assert @most == 6_898
+
+      for range <- [@big..(@big + @most - 1), -@big..(-@big - @most + 1)//-1] do
+        assert {:ok, list, cost} = Library.Enum.call(:to_list, [range], @limits)
+        assert list == Enum.to_list(range)
+        # A step for every 4 elements, and a step for every 64 bytes of the numbers.
+        assert cost == div(@most, 4) + div(@most * 136, 64)
+      end
+
+      for range <- [@big..(@big + @most), -@big..(-@big - @most)//-1, 0..@big//bsl(1, 1_007)] do
+        assert Library.Enum.call(:to_list, [range], @limits) ==
+                 {:error, :list_too_large, [@most, "Enum.to_list", 128]}
+      end
+
+      # With the largest numbers that a dialect can allow, a number has 8 KB.
+      wide = Limits.new(integer_bits: 65_536)
+      huge = bsl(1, 65_535)
+
+      assert {:ok, list, cost} = Library.Enum.call(:to_list, [huge..(huge + 126)], wide)
+      assert length(list) == 127
+      assert cost == 31 + div(127 * 8_200, 64)
+
+      assert Library.Enum.call(:to_list, [huge..(huge + 127)], wide) ==
+               {:error, :list_too_large, [127, "Enum.to_list", 8_192]}
+    end
+
+    test "cost what they cost before when they fit in a word" do
+      word = bsl(1, 64) - 1
+
+      for range <- [1..65_536, (word - 65_535)..word, -word..(-word + 65_535)] do
+        assert {:ok, list, 16_384} = Library.Enum.call(:to_list, [range], @limits)
+        assert length(list) == 65_536
+      end
+
+      assert Library.Enum.call(:to_list, [1..65_537], @limits) ==
+               {:error, :list_too_large, [65_536, "Enum.to_list"]}
+
+      # The numbers count, and not the last of the range, which none of them reaches.
+      range = (word - bsl(1, 56))..(word + 6)//bsl(1, 41)
+      assert {:ok, list, 8_192} = Library.Enum.call(:to_list, [range], @limits)
+      assert List.last(list) == word
+
+      # A number of 9 bytes is kept in 24.
+      assert {:ok, list, cost} = Library.Enum.call(:to_list, [word..(word + 9_999)], @limits)
+      assert length(list) == 10_000
+      assert cost == 2_500 + div(10_000 * 24, 64)
+    end
+
+    test "are counted by a function that makes a part of a range" do
+      # The numbers that are made count, and not the ends of the range.
+      assert {:ok, list, 15_000} = Library.Enum.call(:take, [1..@big, 60_000], @limits)
+      assert length(list) == 60_000
+
+      assert {:ok, list, cost} = Library.Enum.call(:take, [1..@big, -@most], @limits)
+      assert list == Enum.to_list((@big - @most + 1)..@big)
+      assert cost == div(@most, 4) + div(@most * 136, 64)
+
+      assert Library.Enum.call(:take, [1..@big, -@most - 1], @limits) ==
+               {:error, :list_too_large, [@most, "Enum.take", 128]}
+
+      assert {:ok, list, cost} = Library.Enum.call(:drop, [@big..(@big + 9_999), 4_000], @limits)
+      assert list == Enum.to_list((@big + 4_000)..(@big + 9_999))
+      assert cost == 1_500 + div(6_000 * 136, 64)
+
+      assert Library.Enum.call(:drop, [@big..(@big + 9_999), 3_000], @limits) ==
+               {:error, :list_too_large, [@most, "Enum.drop", 128]}
+    end
+
+    test "are counted by Enum.zip for all of its ranges together" do
+      half = div(@most, 2)
+      small = cost!(Library.Enum, :zip, [1..half, 1..half])
+
+      assert {:ok, pairs, cost} =
+               Library.Enum.call(:zip, [@big..(@big + half - 1), -@big..@big], @limits)
+
+      assert pairs == Enum.zip(@big..(@big + half - 1), -@big..(-@big + half - 1))
+      assert cost == small + div(2 * half * 136, 64)
+
+      assert Library.Enum.call(:zip, [@big..(@big + half), -@big..@big], @limits) ==
+               {:error, :list_too_large, [@most, "Enum.zip", 128]}
+
+      # A range of small numbers beside them costs what it cost.
+      assert {:ok, pairs, cost} =
+               Library.Enum.call(:zip, [@big..(@big + half - 1), 1..@big], @limits)
+
+      assert pairs == Enum.zip(@big..(@big + half - 1), 1..half)
+      assert cost == small + div(half * 136, 64)
+
+      assert Library.Enum.call(:zip, [@big..(@big + 9_999), []], @limits) == {:ok, [], 3}
+    end
+
+    test "are counted by Enum.with_index when it counts from a large number" do
+      list = Enum.to_list(1..@most)
+      small = cost!(Library.Enum, :with_index, [list, 5])
+
+      assert {:ok, pairs, cost} = Library.Enum.call(:with_index, [list, @big], @limits)
+      assert pairs == Enum.with_index(list, @big)
+      assert cost == small + div(@most * 136, 64)
+
+      assert Library.Enum.call(:with_index, [[0 | list], @big], @limits) ==
+               {:error, :list_too_large, [@most, "Enum.with_index", 128]}
+    end
+
+    test "end a run that asks for more of them, at once and in words" do
+      script = "b = #{@big}\nlength(Enum.to_list(b..(b + 65535)))"
+
+      {work, {:error, error, run}} =
+        Script.work(fn -> Ampule.run(Script.compile!(script)) end)
+
+      assert error.reason == :list_too_large
+
+      assert error.message ==
+               "Enum.to_list makes 6898 whole numbers of 128 bytes at most in one call, " <>
+                 "and this would be more"
+
+      assert run.steps < 20
+      assert work < 20_000
+
+      for call <- [
+            "Enum.map(b..(b + 6898), fn n -> n end)",
+            "Enum.find(b..(b + 6898), fn n -> n end)"
+          ] do
+        assert Script.error!("b = #{@big}\n" <> call).reason == :list_too_large
+      end
+    end
+
+    test "cost a run that keeps them a step for every 64 bytes at the least" do
+      script = """
+      def keep(_b, 0, kept), do: length(kept)
+      def keep(b, times, kept), do: keep(b, times - 1, [Enum.to_list(b..(b + 6897)) | kept])
+
+      keep(#{@big}, 20, [])
+      """
+
+      assert {:done, 20, run} = Ampule.run(Script.compile!(script))
+      # 20 lists of 6,898 numbers: 21 MB.
+      assert run.steps > div(20 * @most * 152, 64)
+    end
+  end
+
   # What the review before version 0.1.0 found in the library.
   describe "work that is done before a call is refused" do
     test "is paid for by Enum.frequencies" do
