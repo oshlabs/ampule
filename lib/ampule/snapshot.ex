@@ -115,6 +115,16 @@ defmodule Ampule.Snapshot do
     end
   end
 
+  @doc ~S"""
+  Counts the parts of the context of a run, as `measure/3` counts what the run
+  holds. Each value of a context passed the door within the limit when the run
+  began, so this is a number of parts that the host chose.
+  """
+  @spec context_parts(map) :: non_neg_integer
+  def context_parts(context) when is_map(context) do
+    :maps.fold(fn _name, value, parts -> parts + @most - held(value, @most) end, 0, context)
+  end
+
   # A variable is a part, and so is a frame.
   defp variables(:none, left), do: left
   defp variables(_entry, left) when left <= 0, do: :over

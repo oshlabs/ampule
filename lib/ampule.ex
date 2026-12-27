@@ -1731,6 +1731,12 @@ defmodule Ampule do
   # The measuring is charged: a step for every part of the arguments, which are
   # checked against their types as well, and a step for every 4 parts of what
   # the run holds, which are only counted.
+  #
+  # At a savepoint the run is written out, with its context. The context is the
+  # host's, and the script paid nothing for it: with a context of 790 KB a
+  # script came to 10,125 savepoints in 200,000 steps, and 7.6 GB were written
+  # out. So at a savepoint the context counts as what the run holds, a step for
+  # every 4 parts of it.
   defp finish({:effect, id, values, env, k, depth, left}, run, steps) do
     {name, params, defaults, _type, savepoint, label} = Program.effect(run.program, id)
     cap = run.limits.value_parts
@@ -1745,7 +1751,7 @@ defmodule Ampule do
       with {:ok, cap_left} <- Command.arguments(params, arguments, cap),
            left = left - (cap - cap_left),
            {:ok, parts} <- Snapshot.measure(env, k, cap) do
-        left = left - bsr(parts, 2)
+        left = left - bsr(parts + written_with(run, savepoint), 2)
         kept = {{:wait, id, env, k, depth}, max(-left, 0)}
         run = Run.wait(run, kept, steps - left, name, Door.leave(arguments), savepoint)
         {:waiting, run.request, run}
@@ -1758,6 +1764,10 @@ defmodule Ampule do
       end
     end
   end
+
+  # The parts that a savepoint writes out beside what the run holds.
+  defp written_with(run, true), do: run |> Run.context() |> Snapshot.context_parts()
+  defp written_with(_run, false), do: 0
 
   defp failed(reason, values, place, run, steps) do
     {reason, values} = named(reason, values, run.program, place)

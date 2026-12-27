@@ -971,5 +971,49 @@ defmodule Ampule.EffectTest do
       added = waits_large.steps - ends_large.steps - (waits_small.steps - ends_small.steps)
       assert_in_delta added, 512, 2
     end
+
+    # A savepoint is written out with the context of its run. The context is the
+    # host's, and the script paid nothing for it: with a context of 790 KB a
+    # script came to 10,125 savepoints in 200,000 steps, which were 7.6 GB.
+    test "is measured with the context at a savepoint, a step for every four parts" do
+      wide = %{@context | tags: List.duplicate(:gold, 4_000)}
+
+      run = fn source, context ->
+        source |> compile!(dialect: Toolbox) |> Ampule.run(context: context)
+      end
+
+      {:waiting, %Request{savepoint: false}, asks} = run.(~S|ask("x")|, @context)
+      {:waiting, %Request{savepoint: false}, asks_wide} = run.(~S|ask("x")|, wide)
+      {:waiting, %Request{savepoint: true}, saves} = run.("checkpoint()", @context)
+      {:waiting, %Request{savepoint: true}, saves_wide} = run.("checkpoint()", wide)
+
+      # 3,998 more tags are 7,996 more parts. A run pays a step for each when it
+      # takes its context in, and a wait that is no savepoint does not look at
+      # them again.
+      assert asks_wide.steps - asks.steps == 7_996
+      assert_in_delta saves_wide.steps - saves.steps, 7_996 + 1_999, 1
+    end
+
+    test "lets a script have no more savepoints than its steps pay for" do
+      program =
+        compile!("def again(n), do: again(n + 1 + (checkpoint() || 0))\nagain(0)",
+          dialect: Toolbox
+        )
+
+      wide = %{@context | tags: List.duplicate(:gold, 4_000)}
+
+      savepoints = fn context ->
+        [context: context, limits: [run_steps: 100_000]]
+        |> then(&Ampule.run(program, &1))
+        |> Stream.iterate(fn {:waiting, _request, run} -> Ampule.resume(run, nil) end)
+        |> Enum.take_while(&match?({:waiting, %Request{savepoint: true}, _run}, &1))
+        |> length()
+      end
+
+      # With the context of the tests a savepoint costs some ten steps, and with
+      # 8,001 parts in the context 2,000 more.
+      assert savepoints.(@context) > 5_000
+      assert savepoints.(wide) in 40..46
+    end
   end
 end
