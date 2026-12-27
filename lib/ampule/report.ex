@@ -502,9 +502,13 @@ defmodule Ampule.Report do
     |> Enum.filter(fn {slot, _name, from, to} ->
       id >= from and id <= to and is_map_key(env, slot)
     end)
-    |> Enum.sort()
-    # Of two variables with one name, the one that was bound later hides the other.
-    |> Enum.reduce(%{}, fn {slot, name, _from, _to}, seen -> Map.put(seen, name, slot) end)
+    # Of two variables with one name, the one that was bound later hides the
+    # other. Sorted, it stands in front of the other. A map of the names would
+    # find it as well, and names can be made that a map cannot tell apart by
+    # their hash, so that it compares each of them with all the others.
+    |> Enum.map(fn {slot, name, _from, _to} -> {name, slot} end)
+    |> Enum.sort(:desc)
+    |> Enum.dedup_by(fn {name, _slot} -> name end)
     |> Enum.sort_by(fn {_name, slot} -> slot end)
     |> Enum.take(@max_variables)
     |> Enum.map(fn {name, slot} ->

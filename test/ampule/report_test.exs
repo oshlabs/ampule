@@ -5,6 +5,7 @@ defmodule Ampule.ReportTest do
 
   alias Ampule.Limits
   alias Ampule.Report
+  alias Ampule.Test.Colliding
 
   defp report(source, opts \\ []), do: error!(source, opts).report
 
@@ -148,6 +149,42 @@ defmodule Ampule.ReportTest do
       assert number =~ ~r/^\d{70}\.\.\.$/
       assert byte_size(text) < 700
       assert :erts_debug.flat_size(report) < 300
+    end
+
+    # Names can be found that all hash the same in a map of the BEAM, which
+    # keeps them in one row and goes through the row for each of them (see
+    # Ampule.Test.Colliding). With the names of the variables as the keys of a
+    # map, the report of a stored program with 30,000 such names took 3.6
+    # seconds, and 18 ms with other names.
+    test "of 8,000 variables with names that hash the same is made as fast as with others" do
+      names = Colliding.names(8_000)
+
+      others =
+        for name <- names do
+          last = if binary_part(name, 15, 1) == "q", do: "r", else: "q"
+          binary_part(name, 0, 15) <> last
+        end
+
+      assert Colliding.in_one_row?(names)
+      refute Colliding.in_one_row?(others)
+
+      fastest = fn names ->
+        program = compile!(Enum.map_join(names, "\n", &"#{&1} = 1") <> "\nhd(1)")
+
+        1..3
+        |> Enum.map(fn _ ->
+          {micros, {:error, error, _run}} = :timer.tc(fn -> Ampule.run(program) end)
+          {div(micros, 1_000), error.report.variables}
+        end)
+        |> Enum.min_by(&elem(&1, 0))
+      end
+
+      {ms, variables} = fastest.(names)
+      {other_ms, other_variables} = fastest.(others)
+
+      assert variables == for(name <- Enum.take(names, 20), do: {name, "1"})
+      assert other_variables == for(name <- Enum.take(others, 20), do: {name, "1"})
+      assert ms <= 3 * other_ms + 50
     end
 
     test "has no place when the interpreter gives none" do

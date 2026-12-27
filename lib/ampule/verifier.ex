@@ -130,7 +130,14 @@ defmodule Ampule.Verifier do
         found -> clause_atoms(clause, found)
       end
 
-    Enum.uniq(Enum.reverse(in_code) ++ in_keys)
+    # Each name once, in the order in which the code has them. Sorted, the
+    # doubles of a name stand behind it: see twice?/1 for why no map finds them.
+    (Enum.reverse(in_code) ++ in_keys)
+    |> Enum.with_index()
+    |> Enum.sort()
+    |> Enum.dedup_by(fn {name, _place} -> name end)
+    |> List.keysort(1)
+    |> Enum.map(fn {name, _place} -> name end)
   end
 
   defp clause_atoms({patterns, guard, _body}, found) when is_list(patterns),
@@ -447,8 +454,8 @@ defmodule Ampule.Verifier do
     indexes =
       for({_name, _key, index} <- blocks, do: index) ++ for {_e, index} <- handlers, do: index
 
-    if keys != Enum.uniq(keys), do: wrong("a block is there twice")
-    if events != Enum.uniq(events), do: wrong("an event has two handlers")
+    if twice?(keys), do: wrong("a block is there twice")
+    if twice?(events), do: wrong("an event has two handlers")
     if indexes != Enum.uniq(indexes), do: wrong("two blocks or handlers are one function")
     Map.new([0 | indexes], &{&1, true})
   end
@@ -477,6 +484,15 @@ defmodule Ampule.Verifier do
     end
 
     :ok
+  end
+
+  # Whether a list has something twice. The list is sorted for that and not
+  # put into a map: whoever wrote the binary chose what is in it, and names can
+  # be made that a map cannot tell apart by their hash, so that it compares
+  # each of them with all the others.
+  defp twice?(list) do
+    sorted = Enum.sort(list)
+    sorted != Enum.dedup(sorted)
   end
 
   defp start!(index, script_functions, functions, value?) do
@@ -618,7 +634,7 @@ defmodule Ampule.Verifier do
     struct_name!(name)
     if not is_list(fields), do: wrong("the fields of a struct are not a list")
     Enum.each(fields, &atom!/1)
-    if fields != Enum.uniq(fields), do: wrong("a struct has a field twice")
+    if twice?(fields), do: wrong("a struct has a field twice")
     values = if kind == :struct, do: length(ids), else: length(ids) - 1
     if values != length(fields), do: wrong("a struct has a field without a value")
   end
@@ -955,10 +971,15 @@ defmodule Ampule.Verifier do
 
   defp function!(_other, _functions), do: wrong("a node is in a function that is not there")
 
-  # The names of the variables that a function sees.
+  # The names of the variables that a function sees. A variable has one name:
+  # the compiler gives every name that a script binds a variable of its own.
   defp named!({space, entries}, functions)
-       when is_integer(space) and space >= 0 and space < functions and is_list(entries),
-       do: Enum.each(entries, &variable!/1)
+       when is_integer(space) and space >= 0 and space < functions and is_list(entries) do
+    Enum.each(entries, &variable!/1)
+
+    if twice?(for {slot, _name, _from, _to} <- entries, do: slot),
+      do: wrong("a variable has two names")
+  end
 
   defp named!(_other, _functions), do: wrong("the names of the variables are not by function")
 

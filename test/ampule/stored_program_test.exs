@@ -8,6 +8,7 @@ defmodule Ampule.StoredProgramTest do
   alias Ampule.Limits
   alias Ampule.Program
   alias Ampule.Test.Blocks
+  alias Ampule.Test.Colliding
   alias Ampule.Test.Host
   alias Ampule.Test.Toolbox
   alias Ampule.Verifier
@@ -811,6 +812,8 @@ defmodule Ampule.StoredProgramTest do
             {&Map.put(&1, :slots, %{0 => :none}),
              "the names of the variables are not by function"},
             {&Map.put(&1, :slots, %{0 => [{0, "x"}]}), "a variable has no name"},
+            {&Map.put(&1, :slots, %{0 => [{0, "x", 0, 1}, {1, "y", 0, 1}, {0, "z", 0, 1}]}),
+             "a variable has two names"},
             {&Map.put(&1, :slots, %{0 => [{0, :x, 0, 1}]}),
              "a name is not text that a report can show"}
           ] do
@@ -889,8 +892,8 @@ defmodule Ampule.StoredProgramTest do
   end
 
   # A stored program that somebody wrote by hand: its nodes, with the main flow
-  # in the last of them unless functions are given, and where it says that the
-  # code of the script ends.
+  # in the last of them unless functions are given, where it says that the
+  # code of the script ends, and its handlers.
   defp made(nodes, opts \\ []) do
     count = length(nodes)
     functions = Keyword.get(opts, :functions, [{0, [{[], nil, count - 1}]}])
@@ -898,8 +901,8 @@ defmodule Ampule.StoredProgramTest do
 
     layout =
       {Keyword.get(opts, :script_nodes, count),
-       Keyword.get(opts, :script_functions, length(functions) - length(behind)), behind, [], [],
-       []}
+       Keyword.get(opts, :script_functions, length(functions) - length(behind)), behind, [],
+       Keyword.get(opts, :handlers, []), []}
 
     debug = %{
       places: List.to_tuple(List.duplicate({1, 1}, count)),
@@ -1155,6 +1158,120 @@ defmodule Ampule.StoredProgramTest do
         assert {:ok, program} = Ampule.compile(source, every, limits: limits)
         assert Program.load(Program.dump(program), every, limits: limits) == {:ok, program}
       end
+    end
+  end
+
+  # Names can be found that all hash the same in a map of the BEAM, which keeps
+  # them in one row and goes through the row for each of them (see
+  # Ampule.Test.Colliding). Whoever writes a stored program chooses its names.
+  # With the doubles taken out by Enum.uniq/1, which keeps what it has seen in a
+  # map, 30,000 such names of the context took a load 4 seconds, and 79 ms
+  # when they were other names.
+  describe "8,000 names that hash the same load as fast as others" do
+    defp other_names(names) do
+      for name <- names do
+        last = if binary_part(name, 15, 1) == "q", do: "r", else: "q"
+        binary_part(name, 0, 15) <> last
+      end
+    end
+
+    defp fastest_load(stored, dialect) do
+      1..3
+      |> Enum.map(fn _ ->
+        {micros, result} = :timer.tc(fn -> Program.load(stored, dialect) end)
+        {div(micros, 1_000), result}
+      end)
+      |> Enum.min_by(&elem(&1, 0))
+    end
+
+    # Gives what the load of the names with one hash gave, and what the load
+    # of the others gave.
+    defp same_hash_and_others(build, dialect \\ %Dialect{}) do
+      names = Colliding.names(8_000)
+      others = other_names(names)
+
+      assert Colliding.in_one_row?(names)
+      refute Colliding.in_one_row?(others)
+
+      {ms, result} = fastest_load(build.(names), dialect)
+      {other_ms, other_result} = fastest_load(build.(others), dialect)
+      assert ms <= 3 * other_ms + 50
+      {names, result, others, other_result}
+    end
+
+    # Every name twice, in nodes that a list holds.
+    defp twice(names, node) do
+      nodes = for name <- names ++ names, do: node.(name)
+      made(nodes ++ [{:list, Enum.to_list(0..(length(nodes) - 1))}])
+    end
+
+    test "as names of the context" do
+      {names, result, others, other_result} =
+        same_hash_and_others(&twice(&1, fn name -> {:context, name} end))
+
+      assert result == {:error, {:missing, for(name <- Enum.sort(names), do: {:context, name})}}
+
+      assert other_result ==
+               {:error, {:missing, for(name <- Enum.sort(others), do: {:context, name})}}
+    end
+
+    test "as the fields of a struct" do
+      build = fn names ->
+        count = length(names)
+        ids = Enum.to_list(0..(count - 1))
+        made(List.duplicate({:lit, 0}, count) ++ [{:struct, ids, {"Name", names}}])
+      end
+
+      {_names, result, _others, other_result} = same_hash_and_others(build)
+
+      assert result == {:error, {:missing, [struct: "Name"]}}
+      assert other_result == result
+
+      # A field that stands twice is still found.
+      [first | _rest] = names = Colliding.names(8_000)
+
+      doubled =
+        made(
+          List.duplicate({:lit, 0}, 8_001) ++
+            [{:struct, Enum.to_list(0..8_000), {"Name", names ++ [first]}}]
+        )
+
+      assert Program.load(doubled, %Dialect{}) ==
+               {:error, {:damaged, "a struct has a field twice"}}
+    end
+
+    test "as the events of handlers" do
+      build = fn names ->
+        count = length(names)
+        handlers = for body <- 0..(count - 1), do: {1, [{[:pany], nil, body}]}
+
+        made(List.duplicate({:lit, 0}, count + 1),
+          functions: [{0, [{[], nil, count}]} | handlers],
+          handlers: Enum.with_index(names, 1)
+        )
+      end
+
+      {names, result, others, other_result} = same_hash_and_others(build)
+
+      assert result == {:error, {:missing, for(name <- Enum.sort(names), do: {:event, name})}}
+
+      assert other_result ==
+               {:error, {:missing, for(name <- Enum.sort(others), do: {:event, name})}}
+
+      # An event that has two handlers is still found.
+      [first | rest] = Colliding.names(8_000)
+
+      assert Program.load(build.([first | rest] ++ [first]), %Dialect{}) ==
+               {:error, {:damaged, "an event has two handlers"}}
+    end
+
+    test "as atoms, where scripts cannot make up atoms" do
+      {names, result, others, other_result} =
+        same_hash_and_others(&twice(&1, fn name -> {:atom, name} end), %Dialect{atoms: :declared})
+
+      # Each once, in the order in which the code has them.
+      assert result == {:error, {:missing, for(name <- names, do: {:atom, name})}}
+      assert other_result == {:error, {:missing, for(name <- others, do: {:atom, name})}}
     end
   end
 

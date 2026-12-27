@@ -260,6 +260,11 @@ defmodule Ampule.Program do
   # code of Ampule's own: they are written with every feature, whatever the
   # dialect has. A script module is made of functions, so its functions are no
   # use of def: what a program with modules needs is import.
+  #
+  # A name that the code has many times is listed once. The doubles are taken
+  # out by sorting, here and in what follows, and not with a map: whoever wrote
+  # a stored program chose its names, and names can be made that a map cannot
+  # tell apart by their hash, so that it compares each of them with all others.
   defp needs({nodes, functions, layout}) do
     {script_nodes, script_functions, names, blocks, handlers, modules} = layout
     all = Tuple.to_list(nodes)
@@ -294,10 +299,10 @@ defmodule Ampule.Program do
       library: modules(called),
       commands: called(all, :command),
       effects: called(all, :effect),
-      context: Enum.sort(Enum.uniq(for({:context, name} <- all, do: name) ++ in_guards)),
+      context: :lists.usort(for({:context, name} <- all, do: name) ++ in_guards),
       structs: structs(nodes, patterns, for({_patterns, guard, _body} <- clauses, do: guard)),
       events: Enum.sort(for {event, _index} <- handlers, do: event),
-      entries: Enum.sort(for {name, key, _index} <- blocks, uniq: true, do: {name, key != nil})
+      entries: :lists.usort(for {name, key, _index} <- blocks, do: {name, key != nil})
     }
   end
 
@@ -341,13 +346,14 @@ defmodule Ampule.Program do
     in_patterns = Enum.reduce(patterns, [], &matched/2)
     in_guards = Enum.reduce(guards, [], &guarded/2)
 
+    # The uses of one struct stand next to each other once they are sorted.
     (built ++ tested ++ in_patterns ++ in_guards)
-    |> Enum.group_by(&elem(&1, 0))
-    |> Enum.map(fn {name, uses} ->
-      fields = uses |> Enum.flat_map(&elem(&1, 1)) |> Enum.uniq() |> Enum.sort()
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.chunk_by(&elem(&1, 0))
+    |> Enum.map(fn [{name, _fields, _builds?} | _more] = uses ->
+      fields = uses |> Enum.flat_map(&elem(&1, 1)) |> :lists.usort()
       {name, fields, Enum.any?(uses, &elem(&1, 2))}
     end)
-    |> Enum.sort()
   end
 
   # The structs that a pattern names, before those that were found. What is
@@ -457,9 +463,8 @@ defmodule Ampule.Program do
 
   defp read_by(_other, found), do: found
 
-  defp called(nodes, kind) do
-    Enum.sort(for {^kind, name, arguments} <- nodes, uniq: true, do: {name, length(arguments)})
-  end
+  defp called(nodes, kind),
+    do: :lists.usort(for {^kind, name, arguments} <- nodes, do: {name, length(arguments)})
 
   # Before it is linked, the code holds tuples, lists, numbers, text and a fixed
   # set of atoms, and no maps, so its external form is the same wherever it is made.
@@ -746,11 +751,10 @@ defmodule Ampule.Program do
     strangers =
       for {name, key, _index} <- blocks,
           not block?(Map.fetch(entries, name), key, names),
-          uniq: true,
           do: {:entry, name}
 
     for(event <- needs.events, not is_map_key(events, event), do: {:event, event}) ++
-      Enum.sort(strangers)
+      :lists.usort(strangers)
   end
 
   defp block?({:ok, nil}, key, _names), do: key == nil
