@@ -8,6 +8,26 @@ and memory, and can be stopped wherever it waits, stored, and continued later.
 **Status:** under construction. The [design](docs/design.md) says what is being built, and the
 [plan](docs/plan.md) lists the milestones and how far they are.
 
+## Where to start
+
+| Guide | What it is about |
+|---|---|
+| [Getting started](guides/getting-started.md) | A first script, a first dialect, and a run that waits. |
+| [Writing a dialect](guides/writing-a-dialect.md) | Each declaration of a dialect, with two dialects built on the way. |
+| [The language](guides/the-language.md) | For the author of a script: what a script can say. |
+| [The language on one page](guides/language-summary.cheatmd) | The same, as a summary to keep open. |
+| [Hosting runs](guides/hosting-runs.md) | Effects, savepoints, events and budgets, and the runner that owns a run in production. |
+| [Limits and safety](guides/limits-and-safety.md) | What is promised about a hostile script, what it rests on, and what stays your part. |
+| [Debugging scripts](guides/debugging-scripts.md) | What the author of a script is told, and what the host developer sees. |
+
+Two [Livebook](https://livebook.dev) notebooks in `demo/` can be tried. In
+[A dialplan](demo/dialplan.livemd) you write the script of a phone system, see what the compiler
+says while you type, and play the phone system that the script runs against, line by line if you
+like. In [A document process](demo/document_process.livemd) a flow runs up to a review that takes
+days, and you kill the process that owns it and start it again from what was stored.
+
+## What there is
+
 What runs so far is the base language, dialects, effects and stored runs: numbers, text, atoms,
 lists, tuples, maps, ranges, variables, patterns and guards, `if`, `cond`, `case`, `with`,
 functions with several clauses, `fn` and `&`, tail calls, `raise`, and the bit syntax for
@@ -140,7 +160,11 @@ defmodule MyApp.Phones do
   @doc "Rings a phone, and says how that ended."
   defeffect ring(call :: MyApp.Call.t(), phone :: MyApp.URI.t()) :: :answered | :busy
 end
+```
 
+A script of that dialect builds an address, and the host is handed structs of its own modules:
+
+```elixir
 source = ~S"""
 desk = %MyApp.URI{user: "desk", host: @caller.host}
 
@@ -421,9 +445,22 @@ starts only by hand. The comment at its top says how to make it run for every pu
 | `lib/` | The library. |
 | `test/` | Unit tests, doctests and property tests, laid out like `lib/`. |
 | `test/fuzz/` | Fuzz tests. Each is a property that runs once for each seed and is tagged `:fuzz`. |
-| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. `Ampule.Test.Dialplan` is a dialect with structs, `Ampule.Test.StructGenerators` makes scripts and terms of a host for it, and `Ampule.Test.Intact` says whether what a script handed to the host is something the host could have made. `Ampule.Test.Blocks` is the toolbox with entries, for scripts that are made of blocks. `Ampule.Test.Patterns` makes regular expressions and texts at random, and asks the engine of the BEAM about them under limits. `Ampule.Test.Flow` is a runner whose callbacks do what a test hands it, and tell the test of every call. `MyPBX.Dialplan` is the dialect of section 4 of the design, which `test/ampule/dialplan_test.exs` runs from its start to its end. |
+| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. `Ampule.Test.Dialplan` is a dialect with structs, `Ampule.Test.StructGenerators` makes scripts and terms of a host for it, and `Ampule.Test.Intact` says whether what a script handed to the host is something the host could have made. `Ampule.Test.Blocks` is the toolbox with entries, for scripts that are made of blocks. `Ampule.Test.Patterns` makes regular expressions and texts at random, and asks the engine of the BEAM about them under limits. `Ampule.Test.Flow` is a runner whose callbacks do what a test hands it, and tell the test of every call. `MyPBX.Dialplan` is the dialect of section 4 of the design, which `test/ampule/dialplan_test.exs` runs from its start to its end. `Ampule.Test.Pages` takes the examples out of a page of documentation and runs them, and `check_page.exs` does that for one page in a VM of its own. `Ampule.Test.Notebook` evaluates the cells of a notebook and plays its reader. |
 | `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
+| `guides/` | The guides. `test/ampule/pages_test.exs` runs their examples, and those of this page. |
+| `demo/` | Two Livebook notebooks. `test/ampule/demo_test.exs` runs their cells and clicks their buttons. |
 | `docs/` | The design and the plan. |
+
+### Examples in the documentation
+
+Every example in this page and in the guides is run by the build, and what a page says an
+example gives is compared with what it gives. A comment in front of a block says what the block
+is: `<!-- script -->` for the text of a script, `<!-- result -->` and `<!-- output -->` for what
+the block before it gives, and `<!-- not run -->` for a block that is left alone. The
+documentation of `Ampule.Test.Pages` has the rest. After an example was changed, this writes
+into the page what its examples give:
+
+    MIX_ENV=test mix run -e 'Ampule.Test.Pages.fill("guides/hosting-runs.md")'
 
 ### Fuzz tests
 

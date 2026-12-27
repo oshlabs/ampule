@@ -47,6 +47,8 @@ defmodule Ampule.MixProject do
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
+      # The notebooks in demo/ use Kino, and a test runs their code.
+      {:kino, "~> 0.19", only: :test, runtime: false},
       {:stream_data, "~> 1.4", only: [:dev, :test]},
       {:telemetry, "~> 1.0"}
     ]
@@ -93,12 +95,16 @@ defmodule Ampule.MixProject do
     [
       plt_local_path: "_build/plts",
       plt_core_path: "_build/plts",
-      plt_add_apps: [:ex_unit],
+      plt_add_apps: plt_apps(Mix.env()),
       flags: [:error_handling, :extra_return, :missing_return, :unmatched_returns, :unknown],
       ignore_warnings: ".dialyzer_ignore.exs",
       list_unused_filters: true
     ]
   end
+
+  # The code that tests share is checked as well, and it uses Kino for the notebooks.
+  defp plt_apps(:test), do: [:ex_unit, :kino]
+  defp plt_apps(_env), do: [:ex_unit]
 
   defp description do
     "A sandboxed scripting language for Elixir applications. An application defines " <>
@@ -121,9 +127,23 @@ defmodule Ampule.MixProject do
       formatters: ["html"],
       extras: [
         "README.md",
+        "guides/getting-started.md",
+        "guides/writing-a-dialect.md",
+        "guides/the-language.md",
+        "guides/language-summary.cheatmd",
+        "guides/hosting-runs.md",
+        "guides/limits-and-safety.md",
+        "guides/debugging-scripts.md",
+        "demo/dialplan.livemd",
+        "demo/document_process.livemd",
         "docs/design.md": [title: "Design"],
         "docs/plan.md": [title: "Plan"],
         LICENSE: [title: "Licence"]
+      ],
+      groups_for_extras: [
+        Guides: ~r{^guides/},
+        Demo: ~r{^demo/},
+        Project: ~r{^(docs/|LICENSE)}
       ],
       groups_for_modules: [
         "The library of scripts": [Ampule.Library, ~r/^Ampule\.Library\./]

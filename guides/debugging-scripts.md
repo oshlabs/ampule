@@ -1,0 +1,268 @@
+# Debugging scripts
+
+Two people read what Ampule says about a mistake, and they are not the same person. The author of
+a script has never seen your code, and must be told what is wrong in the words of the script.
+You, the host developer, need to know what your own code did. This page shows what each of them
+gets.
+
+```elixir
+defmodule MyShop.Rules do
+  use Ampule.Dialect
+
+  context total: 0..1_000_000
+
+  @doc "The amount with tax, in cents."
+  defcommand with_tax(amount :: 0..1_000_000, rate :: 0..100) :: integer do
+    amount + div(amount * rate, 100)
+  end
+
+  @doc "The discount of a customer, in percent."
+  defcommand discount(customer :: text(max: 64)) :: 0..100 do
+    String.to_integer(customer)
+  end
+
+  @doc "Asks a manager whether a discount of that many percent is fine."
+  defeffect approve(percent :: 1..100) :: boolean
+end
+```
+
+## When a script does not compile
+
+`Ampule.compile/3` gives a list of diagnostics for a script that it refuses. A diagnostic has the
+message, the place and, where there is one, a hint. `Ampule.Diagnostic.format/1` makes the text
+that an author is shown:
+
+```elixir
+source = """
+total = with_tax(@total, 21)
+
+if total > 10_000 do
+  aprove(10)
+end
+"""
+
+{:error, [diagnostic]} = Ampule.compile(source, MyShop.Rules, file: "rules.amp")
+Ampule.Diagnostic.format(diagnostic)
+```
+
+<!-- output -->
+```text
+** (compile error) undefined function aprove/1, did you mean approve/1?
+    rules.amp:4:3
+      |
+    4 |   aprove(10)
+      |   ^
+```
+
+The text has no line feed at its end, and neither has the text of a report.
+
+The parts are there one by one as well, for an editor that marks the place:
+
+```elixir
+{diagnostic.message, diagnostic.file, diagnostic.line, diagnostic.column}
+```
+
+<!-- result -->
+```text
+{"undefined function aprove/1", "rules.amp", 4, 3}
+```
+
+The name of the file is what the option `file:` gave. Scripts mostly have no file, so give each
+one a name that its author knows it by.
+
+## When a run fails
+
+A run that fails gives `{:error, error, run}`. The error is an `Ampule.Error` with a reason, which
+is an atom for your code, a message, and a report. The report says what happened, where, how the
+script came there, and what its variables were:
+
+```elixir
+source = """
+def price(%{amount: amount, rate: rate}) do
+  with_tax(amount, rate)
+end
+
+order = %{amount: @total, rate: "21"}
+price(order)
+"""
+
+{:ok, program} = Ampule.compile(source, MyShop.Rules, file: "rules.amp")
+{:error, error, _run} = Ampule.run(program, context: %{total: 5_000})
+Ampule.Report.format(error.report, source: source)
+```
+
+<!-- output -->
+```text
+** (script error) with_tax/2: rate must be a whole number from 0 to 100, but this is "21"
+    rules.amp:2:3: in price/1
+      |
+    2 |   with_tax(amount, rate)
+      |   ^
+    called from the main flow, rules.amp:6
+    variables there: amount = 5000, rate = "21"
+```
+
+With `source:` the text shows the line of the script. The report itself holds no text of the
+script, so the host hands it over when it formats one.
+
+```elixir
+{error.reason, error.message}
+```
+
+<!-- result -->
+```text
+{:bad_argument, "with_tax/2: rate must be a whole number from 0 to 100, but this is \"21\""}
+```
+
+A value in a report is written out by Ampule itself, in a few words: a long text is cut, and a
+large list or map shows its first elements. A report is small whatever the script held, and it
+is safe to log.
+
+## What only the host developer sees
+
+When a command of your dialect raises, the author of the script reads that the command failed,
+and no more: what was raised is about your code, and can hold what is not theirs to see. The
+report keeps the rest in a part of its own, which `host: true` shows:
+
+```elixir
+{:ok, program} = Ampule.compile(~S|discount("ada")|, MyShop.Rules, file: "rules.amp")
+{:error, error, _run} = Ampule.run(program, context: %{total: 5_000})
+Ampule.Report.format(error.report)
+```
+
+<!-- output -->
+```text
+** (script error) the command failed inside the host application
+    rules.amp:1:1: in the main flow
+```
+
+```elixir
+error.report |> Ampule.Report.format(host: true) |> String.split("\n") |> Enum.take(3)
+```
+
+<!-- result -->
+```text
+["** (script error) the command failed inside the host application",
+ "    rules.amp:1:1: in the main flow",
+ "    in the host application: ** (ArgumentError) errors were found at the given arguments: * 1st argument: not a textual representation of an integer"]
+```
+
+Under these lines the text has the frames of the stack of your code, up to eight of them. The
+report keeps all of this as text, and nothing of what was raised as a term.
+
+The same holds for an answer of the host that the dialect does not promise, for a command that
+gives something else than its signature says, and for an event with a wrong value. The author
+of the script reads that the host got something wrong, and you read what.
+
+## Where a run stands
+
+`Ampule.where/1` gives the same kind of report for a run that has not failed: one that waits, or
+one that is paused. It works on a run that was loaded from a snapshot as well, so the question
+"what is this run waiting for, since last week?" has an answer:
+
+```elixir
+source = """
+def checkout(total) do
+  discount = if total > 50_000, do: 10, else: 0
+  approved = approve(discount)
+  {total, discount, approved}
+end
+
+checkout(@total)
+"""
+
+{:ok, program} = Ampule.compile(source, MyShop.Rules, file: "rules.amp")
+{:waiting, _request, run} = Ampule.run(program, context: %{total: 80_000})
+run |> Ampule.where() |> Ampule.Report.format(source: source)
+```
+
+<!-- output -->
+```text
+waiting for the host to answer approve/1
+    rules.amp:3:14: in checkout/1
+      |
+    3 |   approved = approve(discount)
+      |              ^
+    called from the main flow, rules.amp:7
+    variables there: total = 80000, discount = 10
+```
+
+A run shows nothing of what it holds when it is inspected, whatever options `inspect/2` is
+given, so a run in a log line or in a crash report of your application gives nothing away:
+
+```elixir
+inspect(run)
+```
+
+<!-- result -->
+```text
+"#Ampule.Run<waiting, 15 steps>"
+```
+
+## Stepping
+
+A run can be continued for one step at a time, and asked where it stands after each. So a tool
+that shows a script line by line is a few lines of code, and Ampule needs no debugger of its
+own:
+
+```elixir
+defmodule MyShop.Trace do
+  @doc "Runs a program step by step. Gives each line that it came to, with the variables there."
+  def lines(program, source, context, answer) do
+    text = String.split(source, "\n")
+
+    program
+    |> Ampule.run(context: context, steps: 1)
+    |> walk(answer, [])
+    |> Enum.map(fn {line, variables} ->
+      code = text |> Enum.at(line - 1) |> String.pad_trailing(48)
+      shown = Enum.map_join(variables, ", ", fn {name, value} -> "#{name} = #{value}" end)
+      String.trim_trailing("#{line} | #{code}#{shown}")
+    end)
+  end
+
+  defp walk({:paused, :slice, run}, answer, seen),
+    do: walk(Ampule.continue(run, steps: 1), answer, note(seen, Ampule.where(run)))
+
+  defp walk({:waiting, request, run}, answer, seen),
+    do: walk(Ampule.resume(run, answer.(request), steps: 1), answer, seen)
+
+  defp walk(_ended, _answer, seen), do: Enum.reverse(seen)
+
+  # A line is noted once for as long as the run stays on it.
+  defp note([{line, _before} | _] = seen, %{at: %{line: line}}), do: seen
+  defp note(seen, %{at: %{line: line}, variables: variables}), do: [{line, variables} | seen]
+  defp note(seen, _report), do: seen
+end
+
+program
+|> MyShop.Trace.lines(source, %{total: 80_000}, fn _request -> true end)
+|> Enum.join("\n")
+```
+
+<!-- output -->
+```text
+7 | checkout(@total)
+1 | def checkout(total) do                          total = 80000
+2 |   discount = if total > 50_000, do: 10, else: 0 total = 80000
+3 |   approved = approve(discount)                  total = 80000, discount = 10
+4 |   {total, discount, approved}                   total = 80000, discount = 10, approved = true
+```
+
+The notebooks in the `demo` folder of the repository build their views of a running script on
+this.
+
+## A script module in a report
+
+A place in a script module is shown with the name of the module, and with the name of its file
+when the loader gives one, as `{:ok, text, file: "routing.amp"}`. `Ampule.Report.format/2` takes the
+loader with `loader:` to show the line of a module, as it takes the text of the script with
+`source:`.
+
+## What to tell a script author
+
+- Show the text of `Ampule.Diagnostic.format/1` where the script is edited, when it is saved.
+- Show `Ampule.Report.format(error.report, source: source)` for a run that failed. It is written
+  for them.
+- Keep the part for the host, `host: true`, in your own logs.
+- Use `error.reason` in your code, and never the text of a message.

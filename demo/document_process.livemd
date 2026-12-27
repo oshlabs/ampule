@@ -1,0 +1,439 @@
+# A document process
+
+```elixir
+Mix.install([
+  # This notebook lies in the repository of Ampule, and uses the library as it is there.
+  {:ampule, path: Path.expand("..", __DIR__)},
+  {:kino, "~> 0.19"}
+])
+```
+
+## What this notebook shows
+
+A print shop takes documents from its customers. Each document is checked, repaired where that
+is needed, reviewed by a person, and sent to the press. How that goes differs from customer to
+customer, so the print shop lets each of them describe the process in a script.
+
+Such a process takes days: the review waits for a person. This notebook shows what Ampule does
+about that. A run of a script that waits is plain data. It is stored before anything that takes
+long, and the process that owns it can end, in good order or by accident, without anything
+being lost.
+
+## The dialect
+
+```elixir
+defmodule Demo.Document do
+  @moduledoc "A document of a customer."
+  @enforce_keys [:id]
+  defstruct [:id]
+end
+
+defmodule Demo.Report do
+  @moduledoc "What the preflight tool found in a document."
+  defstruct errors: 0, fixups: []
+end
+
+defmodule Demo.Flow do
+  use Ampule.Dialect
+
+  @doc "A document of a customer. A script holds it, and cannot look into it."
+  expose Demo.Document, fields: []
+
+  @doc "What the preflight tool found in a document."
+  expose Demo.Report
+
+  # A script reads these as @document and @customer.
+  context document: Demo.Document.t(), customer: text(max: 200)
+
+  @doc "The time for a review is over."
+  defevent deadline()
+
+  @doc "Checks a document against a profile with the preflight tool."
+  defeffect preflight(doc :: Demo.Document.t(), profile :: text(max: 40)) :: Demo.Report.t()
+
+  @doc "Applies fixes to a document, and gives the document that came out."
+  defeffect fix(doc :: Demo.Document.t(), fixups :: [text(max: 100)]) :: Demo.Document.t()
+
+  @doc "Asks a group of people to review a document. That can take days."
+  defeffect review(doc :: Demo.Document.t(), group :: text(max: 64)) ::
+              {:approved, text} | {:rejected, text},
+            savepoint: true
+
+  @doc "Puts a document into a queue of the press."
+  defeffect route(doc :: Demo.Document.t(), queue :: text(max: 64)) :: :ok
+
+  @doc "Sends a message to somebody."
+  defeffect notify(to :: text(max: 200), message :: text(max: 2_000)) :: :ok, quota: 10
+end
+```
+
+Two things in it are about time. `review` is declared with `savepoint: true`: the run is stored
+before the review is asked for. And `deadline` is an event, something that the print shop can
+tell a script while it waits.
+
+## The script
+
+This is what a customer writes. It reads from top to bottom like a program that runs in a
+moment, and the days that the review takes do not show in it.
+
+```elixir
+flow = ~S"""
+report = preflight(@document, "PDF/X-4")
+
+doc =
+  if report.errors > 0 do
+    fix(@document, report.fixups)
+  else
+    @document
+  end
+
+case review(doc, "prepress") do
+  {:approved, by} ->
+    route(doc, "press-queue")
+    "approved by #{by}"
+
+  {:rejected, reason} ->
+    notify(@customer, "Rejected: #{reason}")
+    "rejected"
+end
+
+on :deadline do
+  notify("prepress", "Nobody reviewed the document of #{@customer} in time")
+  "expired"
+end
+"""
+
+{:ok, program} = Ampule.compile(flow, Demo.Flow, file: "flow.amp")
+```
+
+## The office
+
+The print shop of this notebook is small. It has a store for the snapshot of a flow, an inbox
+with the review that waits for a person, and a log. The two modules of this cell keep them and
+draw them. They have nothing to do with Ampule.
+
+```elixir
+defmodule Demo.Board do
+  @moduledoc "Draws what the office holds."
+
+  def draw(%{frames: {status, log}} = office) do
+    Kino.Frame.render(status, Kino.Markdown.new(status(office)))
+    Kino.Frame.render(log, Kino.Markdown.new(log(office)))
+  end
+
+  def status(office) do
+    """
+    **Flow #{office.flow}**
+
+    | | |
+    |---|---|
+    | The runner | #{runner(office.runner)} |
+    | In the store | #{stored(office.snapshot)} |
+    | In the inbox | #{inbox(office.review)} |
+    | The result | #{result(office.result)} |
+
+    #{place(office)}
+    """
+  end
+
+  def log(%{log: []}), do: "**The log**\n\nNothing has happened yet."
+
+  def log(%{log: lines}) do
+    numbered = lines |> Enum.reverse() |> Enum.with_index(1)
+    "**The log**\n\n" <> Enum.map_join(numbered, "\n", fn {line, n} -> "#{n}. #{line}" end)
+  end
+
+  defp runner(nil), do: "No process owns the flow."
+  defp runner(pid), do: "The process `#{inspect(pid)}` owns the flow."
+
+  defp stored(nil), do: "Nothing."
+  defp stored(snapshot), do: "A snapshot of #{byte_size(snapshot)} bytes."
+
+  defp inbox(nil), do: "Nothing."
+  defp inbox({id, group}), do: "Request #{id}: a review by #{group} waits for an answer."
+
+  defp result(nil), do: "None yet."
+  defp result(text), do: text
+
+  # Where the run in the store stands. The snapshot is all that this needs.
+  defp place(%{snapshot: nil}), do: ""
+
+  defp place(%{snapshot: snapshot, program: program, source: source}) do
+    {:ok, run} = Ampule.load(snapshot, program)
+    where = run |> Ampule.where() |> Ampule.Report.format(source: source)
+    "The run in the store stands here:\n\n~~~text\n#{where}\n~~~"
+  end
+end
+
+defmodule Demo.Office do
+  @moduledoc "What the print shop keeps of a flow: its snapshot, its review, and a log."
+
+  @doc "Opens the office, with the frames that it is drawn in."
+  def open(frames, program, source) do
+    office = Map.merge(empty(0), %{frames: frames, program: program, source: source})
+
+    case Agent.start(fn -> office end, name: __MODULE__) do
+      {:ok, _office} -> :ok
+      {:error, {:already_started, _office}} -> Agent.update(__MODULE__, fn _old -> office end)
+    end
+
+    change(& &1)
+  end
+
+  @doc "What the office holds at the start of a flow."
+  def empty(flow), do: %{flow: flow, runner: nil, snapshot: nil, review: nil, result: nil, log: []}
+
+  @doc "One of the things that the office holds."
+  def get(key), do: Agent.get(__MODULE__, &Map.fetch!(&1, key))
+
+  @doc "Changes what the office holds, and draws it again."
+  def change(fun) do
+    Agent.update(__MODULE__, fn office ->
+      office = fun.(office)
+      Demo.Board.draw(office)
+      office
+    end)
+  end
+
+  @doc "Writes a line to the log."
+  def note(line), do: change(&%{&1 | log: [line | &1.log]})
+
+  @doc "Changes what the office holds, and writes a line to the log."
+  def note(line, changes), do: change(&Map.merge(%{&1 | log: [line | &1.log]}, changes))
+end
+```
+
+## The runner
+
+A flow that is under way needs an owner: a process that asks the print shop for each effect and
+hands the answers to the script. `Ampule.Runner` is that process, and this module says what the
+effects mean here.
+
+```elixir
+defmodule Demo.Runs do
+  @moduledoc "The owner of a flow while it is under way."
+  use Ampule.Runner
+
+  @impl true
+  def init(how) do
+    Demo.Office.note("The process `#{inspect(self())}` #{how}.", %{runner: self()})
+    {:ok, nil}
+  end
+
+  # The tools of the print shop answer at once.
+  @impl true
+  def handle_effect(%Ampule.Request{effect: :preflight, args: [_doc, profile]}, state) do
+    Demo.Office.note("Preflight against #{profile} found two problems.")
+    {:reply, %Demo.Report{errors: 2, fixups: ["embed the fonts", "convert to CMYK"]}, state}
+  end
+
+  def handle_effect(%Ampule.Request{effect: :fix, args: [doc, fixups]}, state) do
+    Demo.Office.note("The document was fixed: #{Enum.join(fixups, ", ")}.")
+    {:reply, doc, state}
+  end
+
+  def handle_effect(%Ampule.Request{effect: :route, args: [_doc, queue]}, state) do
+    Demo.Office.note("The document is in the queue #{queue}.")
+    {:reply, :ok, state}
+  end
+
+  def handle_effect(%Ampule.Request{effect: :notify, args: [to, message]}, state) do
+    Demo.Office.note("A message to #{to}: #{message}.")
+    {:reply, :ok, state}
+  end
+
+  # A person answers a review, some day. The request goes into the inbox with its number,
+  # and the runner waits.
+  def handle_effect(%Ampule.Request{effect: :review, id: id, args: [_doc, group]}, state) do
+    Demo.Office.note("Request #{id}, a review by #{group}, is in the inbox.", %{review: {id, group}})
+    {:wait, state}
+  end
+
+  # The run is handed over as a binary before an effect that is declared as a savepoint.
+  @impl true
+  def handle_savepoint(snapshot, state) do
+    Demo.Office.note("The run was stored: #{byte_size(snapshot)} bytes.", %{snapshot: snapshot})
+    {:ok, state}
+  end
+
+  # A flow that has ended needs its snapshot no longer.
+  @impl true
+  def handle_outcome(outcome, state) do
+    result =
+      case outcome do
+        {:done, value} -> inspect(value)
+        {_kind, _detail} -> "The flow did not end well."
+      end
+
+    Demo.Office.note("The flow has ended, and its snapshot was taken out of the store.", %{
+      runner: nil,
+      review: nil,
+      snapshot: nil,
+      result: result
+    })
+
+    {:stop, state}
+  end
+end
+```
+
+What the buttons of the next section do is in this module. The calls of `Ampule.Runner` are all
+that an application needs to host a flow: `start/3` with a program or with a snapshot, `reply/3`
+with an answer, `signal/2` with an event, and `park/1` to end a runner in good order.
+
+```elixir
+defmodule Demo.Clicks do
+  @moduledoc "What the buttons do."
+
+  @context %{document: %Demo.Document{id: 7}, customer: "ada@example.com"}
+
+  @doc "Starts a new flow. A flow that was under way is given up."
+  def click(:start, program) do
+    stop(Demo.Office.get(:runner))
+    Demo.Office.change(&Map.merge(&1, Demo.Office.empty(&1.flow + 1)))
+    {:ok, _runner} = Ampule.Runner.start(Demo.Runs, "takes a new flow", program: program, context: @context)
+    :ok
+  end
+
+  # The runner stores the run and ends. Nothing is lost, and nothing is running.
+  def click(:park, _program) do
+    with runner when is_pid(runner) <- Demo.Office.get(:runner),
+         {:ok, _snapshot} <- Ampule.Runner.park(runner) do
+      Demo.Office.note("The flow was parked: its runner stored the run, and ended.", %{runner: nil})
+    else
+      _nobody -> Demo.Office.note("There is no runner that could park the flow.")
+    end
+  end
+
+  # What an accident does: the process is gone, with no chance to store anything.
+  def click(:kill, _program) do
+    case Demo.Office.get(:runner) do
+      nil ->
+        Demo.Office.note("There is no runner to kill.")
+
+      runner ->
+        stop(runner)
+        Demo.Office.note("The process `#{inspect(runner)}` was killed.", %{runner: nil})
+    end
+  end
+
+  # A new runner takes the run from the store, and goes on from where it was stored.
+  def click(:restart, program) do
+    case {Demo.Office.get(:runner), Demo.Office.get(:snapshot)} do
+      {nil, nil} ->
+        Demo.Office.note("The store is empty, so there is nothing to start from.")
+
+      {nil, snapshot} ->
+        {:ok, _runner} =
+          Ampule.Runner.start(Demo.Runs, "takes the flow from the store",
+            program: program,
+            snapshot: snapshot
+          )
+
+        :ok
+
+      {_runner, _snapshot} ->
+        Demo.Office.note("The flow has an owner already.")
+    end
+  end
+
+  def click(:approve, _program), do: answer({:approved, "the reader"})
+  def click(:reject, _program), do: answer({:rejected, "the images are too dark"})
+
+  # An event: the script is told, and its handler takes over.
+  def click(:deadline, _program) do
+    case Demo.Office.get(:runner) do
+      nil ->
+        Demo.Office.note("Nobody owns the flow, so nobody can be told of the deadline.")
+
+      runner ->
+        Demo.Office.note("The deadline has passed, and the script is told.")
+        Ampule.Runner.signal(runner, :deadline)
+        :ok
+    end
+  end
+
+  # The answer of a person goes to the runner, under the number of the request.
+  defp answer(answer) do
+    with {id, _group} <- Demo.Office.get(:review),
+         runner when is_pid(runner) <- Demo.Office.get(:runner) do
+      Demo.Office.note("Request #{id} is answered with `#{inspect(answer)}`.", %{review: nil})
+      Ampule.Runner.reply(runner, id, answer)
+      :ok
+    else
+      nil -> note_nobody(Demo.Office.get(:review))
+    end
+  end
+
+  defp note_nobody(nil), do: Demo.Office.note("There is no review in the inbox.")
+
+  defp note_nobody({id, _group}) do
+    Demo.Office.note(
+      "Nobody owns the flow, so nobody can take the answer to request #{id}. " <>
+        "Start the flow again from the store first."
+    )
+  end
+
+  defp stop(nil), do: :ok
+
+  defp stop(runner) do
+    monitor = Process.monitor(runner)
+    Process.exit(runner, :kill)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^runner, _reason} -> :ok
+    end
+  end
+end
+```
+
+## Try it
+
+```elixir
+buttons = [
+  start: Kino.Control.button("Start a flow"),
+  park: Kino.Control.button("Park it"),
+  kill: Kino.Control.button("Kill its runner"),
+  restart: Kino.Control.button("Start again from the store"),
+  approve: Kino.Control.button("Approve"),
+  reject: Kino.Control.button("Reject"),
+  deadline: Kino.Control.button("The deadline passes")
+]
+
+status = Kino.Frame.new()
+log = Kino.Frame.new()
+Demo.Office.open({status, log}, program, flow)
+
+buttons
+|> Kino.Control.tagged_stream()
+|> Kino.listen(fn {button, %{type: :click}} -> Demo.Clicks.click(button, program) end)
+
+Kino.Layout.grid([Kino.Layout.grid(Keyword.values(buttons), columns: 4), status, log])
+```
+
+**Start a flow** runs the script up to the review. Look at what there is then: a process that
+owns the flow, a request in the inbox, and a snapshot in the store, which was written before the
+review was asked for. The snapshot is a few hundred bytes, and Ampule can say from it alone where
+the script stands and what its variables hold.
+
+Things to try:
+
+* **Approve** or **reject** the review, and see the script go on to its end.
+* **Kill the runner.** This is what a crash or a lost machine does. The review is still in the
+  inbox, and an answer has nobody to go to. **Start again from the store**: a new process takes
+  the run from the snapshot and asks for the review again, under the same number. Then answer it.
+* **Park** the flow. The runner stores the run and ends, in good order. A review that takes a
+  week needs no process for that week.
+* Let **the deadline pass** while the review waits. The handler `on :deadline` of the script takes
+  over, and the review is given up.
+
+## What makes this safe to do
+
+* **The run is stored before the effect.** After an accident, the new runner asks again for what
+  was asked after the snapshot. An effect can so be asked for twice, and never be lost.
+* **A request has a number.** It is the same when the request is asked again, so the print shop
+  can see that it has this review in its inbox already.
+* **A snapshot is checked when it is loaded,** all of it. One that was changed where it was kept
+  is refused, and with `sign:` and `verify:` it has a signature as well.
+
+The guide *Hosting runs* has the rest: budgets, quotas, telemetry, and how programs are stored.

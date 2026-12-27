@@ -1,0 +1,271 @@
+# Limits and safety
+
+Ampule exists to run scripts of people whom your application does not trust. This page says what
+it promises about such a script, what the promise rests on, and what stays your part.
+
+Ampule has not been released, and nobody outside of its project has reviewed it yet. Treat the
+promises below as what the design and its tests aim at, and put scripts of hostile strangers on a
+node of their own until that review has happened.
+
+## Who is trusted
+
+| Who | Writes | Trusted |
+|---|---|---|
+| The host developer | the application | yes |
+| The dialect author | the dialect and its commands, mostly the same person | yes |
+| The script author | scripts | no |
+
+A script author may be a customer of your application, an administrator in another company, or
+anybody on the internet. Ampule assumes that a script author will try each of these:
+
+| A script author may try to | What stops it |
+|---|---|
+| call code that the dialect does not offer | The text of a script never becomes code of the BEAM. The compiler knows the names that the dialect declares, and no others. |
+| run forever, or do a huge amount of work in one operation | Every step is counted, and every operation is charged for the size of its work. |
+| build values that use up the memory | The size of a value is checked before the value is made. A limit on the memory of the process is the second net. |
+| fill the table of atoms of the VM | No name of a script becomes an atom. |
+| make the interpreter fail, to stop the node or to learn about the host | Every operation checks what it is given and gives an error as a value. Reports of errors are small and hold no value of a script. |
+| forge a value of the interpreter, such as a function or a struct | Such values are sealed: nothing in the language can open one or make one. |
+| repeat a costly effect very often | Effects have quotas, and a run has steps for its whole life. |
+| change a stored run | A snapshot is checked in full when it is loaded, and can be signed. |
+
+## Time
+
+The interpreter counts its own work in steps. A step is one small operation of a script: a call,
+a comparison, an addition. An operation whose work grows with a value costs more steps, by the
+size of that value, so that no single step takes long.
+
+| Limit | What it bounds | When it is reached |
+|---|---|---|
+| `steps:` of one call | how long the calling process is busy | the run pauses, with `:slice` |
+| `run_steps` | everything a run ever does, over all its waits | the run pauses, with `:budget` |
+| the quota of an effect | how often a run asks for it | the run pauses, with `{:quota, name}` |
+| `call_depth` | calls inside calls | the run ends with an error |
+
+**Budgets pause, and caps fail.** A run that has used up its steps or a quota still has all of
+its state. The host looks at where it stands and lets it go on, or gives it up. A run that
+reaches a cap on a size or a depth has asked for something that cannot be done, and ends.
+
+```elixir
+source = """
+def count(n), do: count(n + 1)
+
+count(0)
+"""
+
+{:ok, program} = Ampule.compile(source, %Ampule.Dialect{}, limits: [run_steps: 10_000])
+{:paused, :budget, run} = Ampule.run(program)
+Ampule.Report.format(Ampule.where(run))
+```
+
+<!-- output -->
+```text
+paused: the steps of this run are used up
+    script:1:25: in count/1
+    called from the main flow, script:3
+    variables there: n = 2499
+```
+
+A loop that calls itself as its last act, as `count` does, takes no memory for its rounds. One
+that does not is stopped by its depth:
+
+<!-- script: error: true -->
+```elixir
+def sum(0), do: 0
+def sum(n), do: n + sum(n - 1)
+
+sum(100_000)
+```
+
+<!-- output -->
+```text
+** (script error) calls are nested more than 10000 deep (a function that keeps calling itself?)
+    script:2:21: in sum/1
+    called from sum/1, script:2 (25 times)
+    ... and 9975 more calls
+    variables there: n = 90001
+```
+
+## Memory
+
+Memory is limited in two layers, and both are needed.
+
+**The first layer refuses before it allocates.** Every operation that can make a large value
+knows the size of its result from what it is given, and checks it against the limits before it
+makes anything. The script gets an error, and the process goes on:
+
+<!-- script: error: true -->
+```elixir
+line = String.duplicate("=", 1_000)
+String.duplicate(line, 100_000)
+```
+
+<!-- output -->
+```text
+** (script error) this text would have 100000000 bytes, and a value can have 1048576 at most
+    script:2:8: in the main flow
+    variables there:
+        line = "===================================================================="... (1000 bytes)
+```
+
+<!-- script: error: true -->
+```elixir
+Enum.reduce(1..400, 1, fn _round, number -> number * 1_000_000 end)
+```
+
+<!-- output -->
+```text
+** (script error) the result is a whole number of more than 1024 bits
+    script:1:52: in a function in the main flow
+    called from the main flow, script:1, through Enum.reduce
+    variables there:
+        _round = 52
+        number = 1000000000000000000000000000000000000000000000000000000000000000000000...
+```
+
+**The second layer is a limit on the memory of the process** that runs the interpreter. It
+catches what the first layer misses, above all a command of the dialect that takes more than it
+should. It can only kill, which is why `Ampule.Runner` runs the interpreter in a process of its
+own: the run ends with the error `:out_of_memory`, and nothing else is touched. The functions
+of `Ampule` set no such limit. An application that calls them directly gives the process that
+does so a `max_heap_size`, or accepts that the first layer is all there is.
+
+## The limits
+
+Each limit is a field of `Ampule.Limits`.
+
+| Limit | Default | When it is reached |
+|---|---|---|
+| `source_bytes` | 262,144 | the script does not compile. It counts a script and its modules together. |
+| `run_steps` | 1,000,000 | the run pauses |
+| `call_depth` | 10,000 | the run ends with an error |
+| `value_bytes` | 1,048,576 | an error, before the text is made |
+| `integer_bits` | 1,024 | an error |
+| `compare_parts` | 300,000 | an error: one comparison walks through that many parts of two values |
+| `value_parts` | 100,000 | an error: a value that goes to the host or comes from it, and the state of a run that waits, have that many parts |
+
+A dialect sets the limits of its runs, a compilation can set others for one program, and a run
+can be given others again:
+
+<!-- not run -->
+```elixir
+use Ampule.Dialect, limits: [run_steps: 50_000, value_bytes: 65_536]
+
+Ampule.compile(source, MyApp.Rules, limits: [run_steps: 10_000])
+Ampule.run(program, limits: [run_steps: 500_000])
+```
+
+The limits follow the question of how much one run may cost you. On the machine where this page
+was written, the million steps of the default took between 2 and 55 milliseconds, by what a
+script did with them. For memory, the functions of the library need room for a moment while
+they work, 28 MB in the largest case that was measured with the default limits, which is why a
+runner gives its worker 64 MB.
+
+## What crosses the border
+
+Every value that goes from a script to your code, or from your code to a script, passes one
+place, which the design calls the door. It lets plain data through: numbers, text, atoms, lists,
+tuples, maps, and the structs that the dialect exposes. It measures what it lets through, so
+that neither side is handed more than the limit `value_parts`. It refuses everything else, a
+process identifier, a reference, a function, whoever sends it:
+
+```elixir
+defmodule MyApp.Lookup do
+  use Ampule.Dialect
+
+  @doc "Finds a user."
+  defeffect find(name :: text(max: 64)) :: any
+end
+
+{:ok, program} = Ampule.compile(~S|find("ada")|, MyApp.Lookup)
+{:waiting, _request, run} = Ampule.run(program)
+{:error, error, _run} = Ampule.resume(run, %{name: "ada", session: self()})
+error.message
+```
+
+<!-- result -->
+```text
+"the answer of the host to find/1 cannot be handed to a script: it holds a process identifier"
+```
+
+Atoms pass in one of two forms. A name that your code uses, which is in the vocabulary of the
+dialect, is an atom. Any other name is an `Ampule.Symbol`, a small piece of data that holds the
+name as a text. So a script can use as many names as it likes, and the table of atoms of the VM,
+which is never cleaned up, does not grow by one.
+
+## Regular expressions
+
+The engine for regular expressions of the BEAM goes back in the text when a match fails, and
+there are short patterns that keep it busy for years. So a pattern that a script writes is never
+handed to that engine. Ampule has a matcher of its own, which never goes back and whose work is
+counted in steps like everything else:
+
+<!-- script: enable: [:regex] -->
+```elixir
+String.duplicate("a", 30) <> "b" =~ ~r/^(a+)+$/
+```
+
+<!-- result -->
+```text
+false
+```
+
+The price is that a pattern cannot ask for the same text again and cannot look ahead or behind.
+A command of yours that runs a pattern of your own on a text from a script has the opposite
+problem, a harmless pattern and a hostile text, and calls the engine through `Ampule.Regex`,
+which bounds it.
+
+## Stored runs and programs
+
+A snapshot and a stored program come back from wherever your application kept them, and
+somebody may have changed them there. Both are checked in full when they are loaded: the form,
+every reference inside, the sizes against the limits, the structs against the rules of the
+dialect, the hash of the code. What is damaged or changed is refused with a reason, and nothing
+in it makes the loading function raise.
+
+The check makes sure that what is loaded is something a script could have come to. It cannot
+know whether it is what your application stored. Whoever can write where snapshots are kept can
+give a run other values in its variables, or more steps. Keep them where script authors cannot
+write, or sign them with `Ampule.dump(run, sign: key)` and load them with
+`Ampule.load(snapshot, program, verify: key)`. The signature is looked at only when `verify:` is
+given.
+
+## What the promise rests on
+
+**Holds because of how Ampule is built.** No mistake in a function of the library can undo
+these.
+
+- A script can call only the commands and the effects of its dialect. Its text is data for an
+  interpreter, and is never turned into code of the BEAM.
+- No name of a script becomes an atom.
+- The count of steps is exact, because the interpreter counts its own work.
+- A run is plain data, and can be stored wherever it waits.
+
+**Holds as far as the implementation is right.** This is what the fuzz tests of Ampule are for,
+which run with every build.
+
+- Every operation is charged for the size of its work, and no single step takes long.
+- Every value is measured before it is made.
+- The compiler and the interpreter never fail by raising, whatever the script.
+- A snapshot is checked in full when it is loaded.
+
+**Rests on you.**
+
+- Commands are code that is trusted. Every argument of one was chosen by a script author:
+  putting it into an SQL statement, a shell command, a file path or a URL needs the care of any
+  input from outside.
+- A command is quick and gives its parameters ranges. A table or a cache that is keyed by values
+  of scripts has a bound.
+- Effects have quotas where they cost something, and can be performed twice without harm.
+- Snapshots are kept out of the reach of script authors, or are signed.
+
+**Is not covered.**
+
+- **It is one VM.** A command that asks for a single piece of memory which the operating system
+  refuses ends the whole VM. Scripts of hostile strangers belong on a node of their own, or in
+  a container with limits of its own.
+- **Native code that never yields cannot be stopped,** not by the runner and not by anything
+  else in the VM.
+- **It is not a proof.** While Ampule was built, random scripts kept finding mistakes in code
+  that had been written with care. The fuzz tests are part of the product for that reason, and
+  a review by somebody outside comes before a first release.

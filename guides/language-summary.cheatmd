@@ -1,0 +1,306 @@
+# The language on one page
+
+A summary for the author of a script. [The language](the-language.md) says the same at more
+length. `# =>` shows what a line gives.
+
+## Values
+{: .col-2}
+
+### Numbers
+
+<!-- script: lines: true -->
+```elixir
+7 + 3 * 2             # => 13
+7 / 2                 # => 3.5
+div(7, 2)             # => 3
+rem(7, 2)             # => 1
+round(3.7)            # => 4
+max(3, 8)             # => 8
+1_000 == 1000.0       # => true
+1_000 === 1000.0      # => false
+```
+
+### Text
+
+<!-- script: lines: true -->
+```elixir
+name = "ada"
+"hello #{name}"                   # => "hello ada"
+"hello " <> name                  # => "hello ada"
+String.upcase(name)               # => "ADA"
+String.length("héllo")            # => 5
+String.split("a,b,c", ",")        # => ["a", "b", "c"]
+String.replace("a-b", "-", "+")   # => "a+b"
+String.to_integer("42")           # => 42
+to_string(42)                     # => "42"
+```
+
+### Atoms, true, false and nil
+
+<!-- script: lines: true -->
+```elixir
+:busy == :busy            # => true
+true and not false        # => true
+nil || "a default"        # => "a default"
+is_nil(nil)               # => true
+```
+
+### Lists
+
+<!-- script: lines: true -->
+```elixir
+list = [1, 2, 3]
+[0 | list]                # => [0, 1, 2, 3]
+list ++ [4]               # => [1, 2, 3, 4]
+hd(list)                  # => 1
+length(list)              # => 3
+2 in list                 # => true
+[_first | rest] = list
+rest                      # => [2, 3]
+```
+
+### Tuples
+
+<!-- script: lines: true -->
+```elixir
+result = {:ok, "done"}
+elem(result, 1)           # => "done"
+{:ok, text} = result
+text                      # => "done"
+```
+
+### Maps
+
+<!-- script: lines: true -->
+```elixir
+call = %{from: "ada", tries: 0}
+call.from                       # => "ada"
+call[:to]                       # => nil
+%{call | tries: 1}              # => %{from: "ada", tries: 1}
+Map.put(call, :to, "bob")       # => %{from: "ada", to: "bob", tries: 0}
+Map.get(call, :to, "nobody")    # => "nobody"
+Map.keys(call)                  # => [:from, :tries]
+```
+
+### Ranges
+
+<!-- script: lines: true -->
+```elixir
+5 in 1..10                  # => true
+Enum.to_list(1..4)          # => [1, 2, 3, 4]
+Enum.to_list(10..1//-3)     # => [10, 7, 4, 1]
+```
+
+## Patterns and decisions
+{: .col-2}
+
+### Patterns
+
+<!-- script: lines: true -->
+```elixir
+{:ok, %{name: name}} = {:ok, %{name: "ada", age: 36}}
+name                              # => "ada"
+[first, second | _rest] = [1, 2, 3, 4]
+first + second                    # => 3
+"+31" <> number = "+31201234567"
+number                            # => "201234567"
+```
+
+### if and cond
+
+<!-- script: lines: true -->
+```elixir
+total = 120
+if total > 100, do: "free", else: "5.00"   # => "free"
+
+cond do
+  total >= 1000 -> "large"
+  total >= 100 -> "medium"
+  true -> "small"
+end                                        # => "medium"
+```
+
+### case
+
+<!-- script: lines: true -->
+```elixir
+answer = {:rejected, "too dark", 2}
+
+case answer do
+  {:approved, by} -> "approved by #{by}"
+  {:rejected, _why, tries} when tries >= 3 -> "given up"
+  {:rejected, why, _tries} -> "to fix: #{why}"
+end                                        # => "to fix: too dark"
+```
+
+### with
+
+<!-- script: lines: true -->
+```elixir
+order = %{customer: "ada", lines: ["a pen"]}
+
+with %{customer: customer} <- order,
+     %{lines: [line | _]} <- order do
+  "#{customer}: #{line}"
+else
+  _other -> "nothing ordered"
+end                                        # => "ada: a pen"
+```
+
+## Functions
+{: .col-2}
+
+### def
+
+<!-- script: lines: true -->
+```elixir
+def area({:square, side}), do: side * side
+def area({:rectangle, a, b}), do: a * b
+
+defp twice(n) when is_number(n), do: n * 2
+
+area({:rectangle, 2, 3})    # => 6
+twice(area({:square, 4}))   # => 32
+```
+
+### fn and &
+
+<!-- script: lines: true -->
+```elixir
+double = fn n -> n * 2 end
+double.(21)                           # => 42
+add = &(&1 + &2)
+add.(1, 2)                            # => 3
+Enum.map(["a", "b"], &String.upcase/1)   # => ["A", "B"]
+```
+
+### The pipe
+
+<!-- script: lines: true -->
+```elixir
+" Ada, Bob ,ada "
+|> String.split(",")
+|> Enum.map(&String.trim/1)
+|> Enum.map(&String.downcase/1)
+|> Enum.uniq()                        # => ["ada", "bob"]
+```
+
+### Repeating
+
+<!-- script: lines: true -->
+```elixir
+def total([], sum), do: sum
+def total([n | rest], sum), do: total(rest, sum + n)
+
+total([5, 7], 0)                                  # => 12
+Enum.reduce([5, 7], 0, fn n, sum -> sum + n end)  # => 12
+```
+
+## Lists and maps with Enum
+{: .col-2}
+
+### One by one
+
+<!-- script: lines: true -->
+```elixir
+list = [3, 1, 2]
+Enum.map(list, fn n -> n * n end)     # => [9, 1, 4]
+Enum.filter(list, fn n -> n > 1 end)  # => [3, 2]
+Enum.find(list, fn n -> n < 3 end)    # => 1
+Enum.any?(list, fn n -> n > 2 end)    # => true
+Enum.with_index(["a", "b"])           # => [{"a", 0}, {"b", 1}]
+```
+
+### All together
+
+<!-- script: lines: true -->
+```elixir
+list = [3, 1, 2]
+Enum.sort(list)                       # => [1, 2, 3]
+Enum.sum(list)                        # => 6
+Enum.max(list)                        # => 3
+Enum.count(list)                      # => 3
+Enum.join(list, "-")                  # => "3-1-2"
+Enum.zip(list, ["c", "a", "b"])       # => [{3, "c"}, {1, "a"}, {2, "b"}]
+```
+
+### Maps
+
+<!-- script: lines: true -->
+```elixir
+stock = %{"pen" => 3}
+Map.put(stock, "ink", 1)                   # => %{"ink" => 1, "pen" => 3}
+Map.update(stock, "pen", 0, &(&1 + 1))     # => %{"pen" => 4}
+Map.has_key?(stock, "ink")                 # => false
+Map.merge(%{a: 1}, %{b: 2})                # => %{a: 1, b: 2}
+Map.to_list(%{b: 2, a: 1})                 # => [a: 1, b: 2]
+Enum.frequencies(["a", "b", "a"])          # => %{"a" => 2, "b" => 1}
+Enum.group_by([1, 2, 3], &rem(&1, 2))      # => %{0 => [2], 1 => [1, 3]}
+```
+
+### Options
+
+<!-- script: lines: true -->
+```elixir
+options = [timeout: 20, retry: true]
+options[:timeout]                     # => 20
+Keyword.get(options, :voicemail, false)   # => false
+Keyword.put(options, :timeout, 30)    # => [timeout: 30, retry: true]
+```
+
+## What an application adds
+{: .col-2}
+
+### Its values, commands and effects
+
+<!-- not run -->
+```elixir
+# A value of the application
+@caller
+
+# A command: answers at once
+national(@caller)
+
+# An effect: the script waits for the answer
+ring "desk", timeout: 20
+```
+
+### Blocks and handlers
+
+<!-- not run -->
+```elixir
+# Where a run starts
+route "sales" do
+  ring "desk"
+end
+
+# What happens at an event
+on :hangup, cause do
+  log "gone: #{cause}"
+end
+```
+
+### Giving up
+
+<!-- not run -->
+```elixir
+# Ends the run with this message
+raise "no such department"
+
+# A failure to deal with is a value
+case lookup(name) do
+  {:ok, user} -> user
+  {:error, _why} -> nil
+end
+```
+
+### Not in the language
+
+<!-- not run -->
+```elixir
+for, try, receive, send, spawn
+defmacro, defstruct, defprotocol
+use, require, alias
+'a text in single quotes'
+File, System, Process, :erlang
+```

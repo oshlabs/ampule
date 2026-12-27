@@ -1,0 +1,525 @@
+# A dialplan
+
+```elixir
+Mix.install([
+  # This notebook lies in the repository of Ampule, and uses the library as it is there.
+  {:ampule, path: Path.expand("..", __DIR__)},
+  {:kino, "~> 0.19"}
+])
+```
+
+## What this notebook shows
+
+A phone system wants its customers to say what happens with their calls: whom to ring, for how
+long, and what to do when nobody answers. The customers are strangers, so what they write cannot
+be trusted with anything.
+
+Ampule is made for that. The phone system defines a small language, a **dialect**, and its
+customers write scripts in it. A script can do what the dialect offers and nothing else, it
+cannot take more time or memory than it is given, and it can wait for as long as a phone rings
+without holding a process.
+
+In this notebook you are both: you define the dialect, you write a script, and then you play the
+phone system and decide how each call goes.
+
+## The dialect
+
+A dialect is a module. It declares what a script can read, what it can call, and what it can be
+told.
+
+```elixir
+defmodule Demo.URI do
+  @moduledoc "An address that the phone system can ring."
+  defstruct [:user, :host]
+end
+
+defmodule Demo.Dialplan do
+  use Ampule.Dialect
+
+  # A script reads these as @caller and @destination.
+  context caller: text(max: 32), destination: text(max: 32)
+
+  # A script is made of blocks, route "name" do ... end, and a call starts at one of them.
+  entry route(name :: text)
+
+  @doc "An address that can be rung."
+  expose Demo.URI
+
+  @doc "The caller hung up."
+  defevent hangup(cause :: :caller_left | :network)
+
+  @doc "Looks up where the owner of a number can be reached."
+  defeffect lookup(number :: text(max: 32)) :: Demo.URI.t() | nil
+
+  @doc "Rings an address, and says how that ended."
+  defeffect ring(uri :: Demo.URI.t(), opts :: [timeout: 1..120] \\ []) ::
+              :answered | :busy | :no_answer
+
+  @doc "Connects the caller to an address that answered."
+  defeffect bridge(uri :: Demo.URI.t()) :: :ok
+
+  @doc "Sends the caller to a voicemail box."
+  defeffect voicemail(box :: text(max: 64)) :: :ok
+
+  @doc "Refuses the call."
+  defeffect reject(cause :: :busy | :unallocated_number) :: :ok
+
+  @doc "Writes a line to the log of the call."
+  defeffect log(line :: text(max: 500)) :: :ok, quota: 100
+
+  @doc "The national form of a phone number."
+  defcommand national(number :: text(max: 32)) :: text do
+    String.replace_prefix(number, "+31", "0")
+  end
+end
+```
+
+There are two kinds of things that a script can call:
+
+* **A command**, like `national`, is a function of the module. It runs inside the interpreter and
+  answers at once.
+* **An effect**, like `ring`, is something that the phone system does. The script stops there,
+  the phone system is handed a request, and the script goes on when it has the answer, a
+  millisecond or a week later.
+
+The dialect is also the documentation for the people who write scripts. Ampule writes their
+reference from it:
+
+```elixir
+reference = Ampule.Dialect.reference(Demo.Dialplan)
+Kino.Markdown.new(reference)
+```
+
+## A script
+
+This is what a customer writes. It looks like Elixir, and it is not Elixir: the text is never
+compiled to code of the BEAM. Ampule reads it into a program of its own, and runs that program
+with an interpreter that counts every step.
+
+```elixir
+script = ~S"""
+route "internal" do
+  number = national(@destination)
+
+  case lookup(number) do
+    nil ->
+      log "nobody has the number #{number}"
+      reject :unallocated_number
+      "refused"
+
+    uri ->
+      attempt(uri, 1)
+  end
+end
+
+def attempt(uri, try) do
+  case ring(uri, timeout: 20) do
+    :answered ->
+      bridge uri
+      "connected to #{uri.user}"
+
+    :busy when try < 3 ->
+      attempt(uri, try + 1)
+
+    _ ->
+      voicemail uri.user
+      "a message for #{uri.user}"
+  end
+end
+
+on :hangup, cause do
+  log "the call from #{@caller} ended: #{cause}"
+  "hung up"
+end
+"""
+
+{:ok, program} = Ampule.compile(script, Demo.Dialplan, file: "dialplan.amp")
+Ampule.Program.entries(program)
+```
+
+## A run is a value
+
+`Ampule.run/2` runs the program until the script needs the phone system. What comes back is the
+request, and the run as a value:
+
+```elixir
+context = %{caller: "+31611111111", destination: "+31201234567"}
+{:waiting, request, run} = Ampule.run(program, entry: {:route, "internal"}, context: context)
+request
+```
+
+The command `national` has run already, inside the interpreter. `lookup` is an effect, so the
+script waits. The host answers it, and the script goes on to its next effect:
+
+```elixir
+alice = %Demo.URI{user: "alice", host: "example.com"}
+{:waiting, request, run} = Ampule.resume(run, alice)
+request
+```
+
+Now a phone rings. That can take a while, and a run that waits holds no process: it is data, and
+it can be written out and read back, here or on another machine.
+
+```elixir
+{:ok, snapshot} = Ampule.dump(run)
+{:ok, loaded} = Ampule.load(snapshot, program)
+stored = byte_size(snapshot)
+where = loaded |> Ampule.where() |> Ampule.Report.format(source: script)
+
+Kino.Markdown.new("The run is stored in #{stored} bytes, and stands here:\n\n~~~text\n#{where}\n~~~")
+```
+
+## The phone system
+
+The rest of this notebook is a phone system to play with. It answers most effects by itself, and
+asks you when a phone rings.
+
+```elixir
+defmodule Demo.Phone do
+  @moduledoc "A pretended phone system: it answers what a script asks for."
+
+  @directory %{
+    "0201234567" => %Demo.URI{user: "alice", host: "example.com"},
+    "0301234567" => %Demo.URI{user: "bob", host: "example.com"}
+  }
+
+  @doc "The answer to a request, or :ask where the reader of the notebook is to say."
+  def answer(%Ampule.Request{effect: :lookup, args: [number]}), do: {:reply, @directory[number]}
+  def answer(%Ampule.Request{effect: :ring}), do: :ask
+  def answer(%Ampule.Request{}), do: {:reply, :ok}
+end
+```
+
+A call is a run of the script, with a log of what it asked for. The module below is all that it
+takes to host one: start the run, answer its requests, tell it of an event, and go on line by
+line for the view that shows where the script stands.
+
+```elixir
+defmodule Demo.Call do
+  @moduledoc "One call: a run of a script, and a log of what the script asked for."
+
+  defstruct [:source, :outcome, log: [], stepwise: false]
+
+  @doc "Starts a call at a route of the program."
+  def start(program, source, route, context, stepwise) do
+    call = %__MODULE__{source: source, stepwise: stepwise}
+    options = [entry: {:route, route}, context: context] ++ slice(call)
+    settle(call, Ampule.run(program, options))
+  end
+
+  @doc "Says how the ringing ended."
+  def answer(%__MODULE__{outcome: {:waiting, request, run}} = call, answer) do
+    call
+    |> noted(request, "gave #{inspect(answer)}")
+    |> settle(Ampule.resume(run, answer, slice(call)))
+  end
+
+  @doc "The caller hangs up: the script is told of the event, and its handler takes over."
+  def hangup(%__MODULE__{outcome: {:waiting, request, run}} = call) do
+    call = noted(call, request, "was given up, because the caller hung up")
+    settle(call, Ampule.signal(run, :hangup, :caller_left, slice(call)))
+  end
+
+  @doc "Lets a call that runs line by line go on to its next line."
+  def next_line(%__MODULE__{} = call), do: walk(call, line(call), 1_000)
+
+  @doc "Where the run stands: the line, and the variables there."
+  def place(%__MODULE__{outcome: {_kind, _detail, run}}) do
+    report = Ampule.where(run)
+    {report.at && report.at.line, report.variables}
+  end
+
+  defp line(call), do: call |> place() |> elem(0)
+
+  # One step at a time, until the run stands on another line or needs somebody.
+  defp walk(%__MODULE__{outcome: {:paused, :slice, run}} = call, line, steps) when steps > 0 do
+    call = settle(call, Ampule.continue(run, steps: 1))
+    if line(call) == line, do: walk(call, line, steps - 1), else: call
+  end
+
+  defp walk(call, _line, _steps), do: call
+
+  # Answers what the phone system answers by itself, until the reader has to say something.
+  defp settle(call, {:waiting, request, run} = outcome) do
+    case Demo.Phone.answer(request) do
+      {:reply, answer} ->
+        call
+        |> noted(request, "gave #{inspect(answer)}")
+        |> settle(Ampule.resume(run, answer, slice(call)))
+
+      :ask ->
+        %{call | outcome: outcome}
+    end
+  end
+
+  defp settle(call, outcome), do: %{call | outcome: outcome}
+
+  # A call that runs line by line is given one step at a time.
+  defp slice(%__MODULE__{stepwise: true}), do: [steps: 1]
+  defp slice(%__MODULE__{}), do: []
+
+  defp noted(call, request, ended) do
+    arguments = Enum.map_join(request.args, ", ", &inspect/1)
+    %{call | log: ["#{request.id}. #{request.effect}(#{arguments}) #{ended}" | call.log]}
+  end
+end
+```
+
+What you see of a call is made by the next module. Each function gives a text.
+
+```elixir
+defmodule Demo.Desk do
+  @moduledoc "What the notebook shows of a script and of a call, as Markdown."
+
+  @doc "What the compiler says about a script."
+  def diagnostics(source) do
+    case Ampule.compile(source, Demo.Dialplan, file: "dialplan.amp") do
+      {:ok, program} ->
+        routes = for {:route, name} <- Ampule.Program.entries(program), do: inspect(name)
+        "**The script compiles.** A call can start at the route " <> Enum.join(routes, " or ") <> "."
+
+      {:error, diagnostics} ->
+        "**The script does not compile.**\n\n" <>
+          code(Enum.map_join(diagnostics, "\n", &Ampule.Diagnostic.format/1))
+    end
+  end
+
+  @doc "Starts a call from what the form holds, or says why there is none."
+  def start(%{script: source, route: route, destination: destination, stepwise: stepwise}) do
+    with {:ok, program} <- Ampule.compile(source, Demo.Dialplan, file: "dialplan.amp"),
+         true <- {:route, route} in Ampule.Program.entries(program) do
+      context = %{caller: "+31611111111", destination: String.slice(destination, 0, 32)}
+      Demo.Call.start(program, source, route, context, stepwise)
+    else
+      {:error, _diagnostics} -> {:refused, "The script does not compile, so there is no call."}
+      false -> {:refused, "The script has no route #{inspect(route)}, so there is no call."}
+    end
+  end
+
+  @doc "What a click on a button does to a call."
+  def click(%Demo.Call{outcome: {:waiting, _request, _run}} = call, button)
+      when button in [:answered, :busy, :no_answer],
+      do: Demo.Call.answer(call, button)
+
+  def click(%Demo.Call{outcome: {:waiting, _request, _run}} = call, :hangup),
+    do: Demo.Call.hangup(call)
+
+  def click(%Demo.Call{} = call, :next), do: Demo.Call.next_line(call)
+  def click(call, _button), do: call
+
+  @doc "How the call stands."
+  def phone(nil), do: "There is no call yet. **Start a call** begins one."
+  def phone({:refused, why}), do: why
+
+  def phone(%Demo.Call{outcome: {:waiting, %Ampule.Request{args: [uri, opts]}, _run}}) do
+    "**The phone of #{uri.user}@#{uri.host} rings,** for #{opts[:timeout]} seconds at the most. " <>
+      "How does it end? Say **Answered**, **Busy** or **No answer**, or let the caller hang up."
+  end
+
+  def phone(%Demo.Call{outcome: {:paused, :slice, _run}}),
+    do: "The script stands before the line that is marked. **Next line** lets it go on."
+
+  def phone(%Demo.Call{outcome: {:paused, why, _run}}),
+    do: "The script is paused, because it used up what it was given: #{inspect(why)}."
+
+  def phone(%Demo.Call{outcome: {:done, value, _run}}),
+    do: "**The call is over.** The script gave #{inspect(value)}."
+
+  def phone(%Demo.Call{outcome: {:error, error, _run}} = call) do
+    "**The script failed.** This is what its author is shown:\n\n" <>
+      code(Ampule.Report.format(error.report, source: call.source))
+  end
+
+  @doc "What the script asked the phone system for."
+  def log(%Demo.Call{log: [_ | _] = log}), do: "**The log**\n\n" <> code(log |> Enum.reverse() |> Enum.join("\n"))
+  def log(_call), do: "**The log**\n\nNothing was asked for yet."
+
+  @doc "The script, with a mark at the line where the run stands, and the variables there."
+  def view(%Demo.Call{} = call) do
+    {line, variables} = Demo.Call.place(call)
+
+    listing =
+      call.source
+      |> String.trim_trailing()
+      |> String.split("\n")
+      |> Enum.with_index(1)
+      |> Enum.map_join("\n", fn {text, number} ->
+        mark = if number == line, do: "=>", else: "  "
+        "#{mark} #{String.pad_leading(Integer.to_string(number), 2)} | #{text}"
+      end)
+
+    values = Enum.map_join(variables, "\n", fn {name, value} -> "#{name} = #{value}" end)
+    "**The script**\n\n" <> code(listing) <> "\n\n**The variables there**\n\n" <> code(values)
+  end
+
+  def view(_call), do: "**The script**\n\nThe place of a call shows here."
+
+  defp code(text), do: "~~~text\n" <> text <> "\n~~~"
+end
+```
+
+## Try it
+
+Change the script, and the compiler answers while you type. Misspell `ring`, or call
+`File.read!("/etc/passwd")`, and see what it says.
+
+```elixir
+form =
+  Kino.Control.form(
+    [
+      script: Kino.Input.textarea("The script", default: script, monospace: true, debounce: 300),
+      route: Kino.Input.text("Start at the route", default: "internal"),
+      destination: Kino.Input.text("The number that is called", default: "+31201234567"),
+      stepwise: Kino.Input.checkbox("Line by line")
+    ],
+    submit: "Start a call",
+    report_changes: true
+  )
+
+diagnostics = Kino.Frame.new()
+Kino.Frame.render(diagnostics, Kino.Markdown.new(Demo.Desk.diagnostics(script)))
+
+Kino.Layout.grid([form, diagnostics])
+```
+
+**Start a call** runs the script up to the point where a phone rings. Then it is your turn. The
+numbers that the phone system knows are `+31201234567`, which is alice, and `+31301234567`, which
+is bob.
+
+With **Line by line** the script is given one step at a time, and **Next line** lets it go on:
+the mark shows where it stands, with the variables there.
+
+```elixir
+buttons = [
+  answered: Kino.Control.button("Answered"),
+  busy: Kino.Control.button("Busy"),
+  no_answer: Kino.Control.button("No answer"),
+  hangup: Kino.Control.button("The caller hangs up"),
+  next: Kino.Control.button("Next line")
+]
+
+phone = Kino.Frame.new()
+view = Kino.Frame.new()
+log = Kino.Frame.new()
+
+show = fn call ->
+  Kino.Frame.render(phone, Kino.Markdown.new(Demo.Desk.phone(call)))
+  Kino.Frame.render(view, Kino.Markdown.new(Demo.Desk.view(call)))
+  Kino.Frame.render(log, Kino.Markdown.new(Demo.Desk.log(call)))
+  call
+end
+
+show.(nil)
+
+[form: form]
+|> Keyword.merge(buttons)
+|> Kino.Control.tagged_stream()
+|> Kino.listen(nil, fn
+  {:form, %{type: :change, data: data}}, call ->
+    Kino.Frame.render(diagnostics, Kino.Markdown.new(Demo.Desk.diagnostics(data.script)))
+    {:cont, call}
+
+  {:form, %{type: :submit, data: data}}, _call ->
+    {:cont, show.(Demo.Desk.start(data))}
+
+  {button, %{type: :click}}, call ->
+    {:cont, show.(Demo.Desk.click(call, button))}
+end)
+
+Kino.Layout.grid([
+  Kino.Layout.grid(Keyword.values(buttons), columns: 5),
+  phone,
+  Kino.Layout.grid([view, log], columns: 2)
+])
+```
+
+Things to try:
+
+* Say **Busy** three times. The script counts its tries in a variable, and gives up after the
+  third.
+* Let **the caller hang up** while the phone rings. The handler `on :hangup` takes over, and the
+  rest of the route never runs.
+* Call a number that nobody has, such as `+31999`.
+* Run a call **line by line**, and watch `uri` and `try` in the variables.
+
+## What a script cannot do
+
+A script author who means harm has few ways to go. Each of the cells below is a script that
+tries one of them.
+
+It calls something that the dialect does not offer:
+
+```elixir
+hostile = ~S"""
+route "internal" do
+  File.read!("/etc/passwd")
+end
+"""
+
+{:error, [diagnostic]} = Ampule.compile(hostile, Demo.Dialplan, file: "dialplan.amp")
+refused = Ampule.Diagnostic.format(diagnostic)
+Kino.Markdown.new("~~~text\n#{refused}\n~~~")
+```
+
+It never ends. Every step of a script is counted, and a run that has used up its steps comes
+back paused, with all of its state, so the host can see where it stands:
+
+```elixir
+endless = ~S"""
+route "internal" do
+  wait(0)
+end
+
+def wait(n), do: wait(n + 1)
+"""
+
+{:ok, program} = Ampule.compile(endless, Demo.Dialplan, file: "dialplan.amp")
+{:paused, :budget, run} = Ampule.run(program, entry: {:route, "internal"}, context: context)
+stuck = run |> Ampule.where() |> Ampule.Report.format(source: endless)
+Kino.Markdown.new("~~~text\n#{stuck}\n~~~")
+```
+
+It asks for more memory than there is. The size of a value is checked before the value is made:
+
+```elixir
+greedy = ~S"""
+route "internal" do
+  line = String.duplicate("=", 1_000)
+  String.duplicate(line, 1_000_000)
+end
+"""
+
+{:ok, program} = Ampule.compile(greedy, Demo.Dialplan, file: "dialplan.amp")
+{:error, error, _run} = Ampule.run(program, entry: {:route, "internal"}, context: context)
+too_large = Ampule.Report.format(error.report, source: greedy)
+Kino.Markdown.new("~~~text\n#{too_large}\n~~~")
+```
+
+It rings a thousand phones. The phone system gives each effect the quota that it wants, and this
+dialect lets a call write a hundred lines to its log:
+
+```elixir
+chatty = ~S"""
+route "internal" do
+  Enum.each(1..1_000, fn n -> log "line #{n}" end)
+end
+"""
+
+{:ok, program} = Ampule.compile(chatty, Demo.Dialplan, file: "dialplan.amp")
+
+{:paused, over_quota, run} =
+  program
+  |> Ampule.run(entry: {:route, "internal"}, context: context)
+  |> Ampule.drive(fn %Ampule.Request{effect: :log} -> {:reply, :ok} end)
+
+{over_quota, run.effects}
+```
+
+Paste any of them into the script field above, and start a call.
+
+## Where to go from here
+
+* The guide *Writing a dialect* goes through each declaration of a dialect.
+* The guide *Hosting runs* shows `Ampule.Runner`, the process that owns a run in production.
+* The notebook *A document process*, next to this one, stores a run, kills its process, and
+  starts it again.
