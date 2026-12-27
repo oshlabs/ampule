@@ -78,7 +78,8 @@ defmodule Ampule.Test.Generators do
     {"swell", [:text, :int], :text},
     {"tell", [:int], :atom},
     {"sign", [:int], :atom},
-    {"tally", [:list, :int], :int}
+    {"tally", [:list, :int], :int},
+    {"back", [:list, :int], :list}
   ]
 
   # ------------------------------------------------------------ scripts
@@ -716,6 +717,19 @@ defmodule Ampule.Test.Generators do
           "def tally([h | rest], acc) when h > 0, do: tally(rest, #{step})\n" <>
           "def tally([_ | rest], acc), do: tally(rest, acc - 1)\n\n"
       end),
+      # operations that follow each other, each with the value of the last: the
+      # calls come back one after the other, and no piece of the script is
+      # between one operation and the next
+      map(
+        member_of([
+          "keep(back(l, n - 1))",
+          "Enum.reverse(back(l, n - 1))",
+          "l ++ back(l, n - 1)",
+          "^l = back(l, n - 1)",
+          "tl([0 | back(l, n - 1)])"
+        ]),
+        fn each -> "def back(l, n) do\n  if n <= 0, do: l, else: #{each}\nend\n\n" end
+      ),
       # a request to the host with every round, of an effect that has a quota
       map(of_kind(:text, depth, with_vars.(int: ["n"])), fn message ->
         "def tell(n) do\n  if n <= 0 do\n    :ok\n  else\n    notify(\"ada\", #{message})\n" <>

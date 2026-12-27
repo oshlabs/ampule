@@ -2,6 +2,7 @@ defmodule Ampule.StepsTest do
   @moduledoc false
   # Counting steps, pausing, going on, and the two budgets.
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   import Ampule.Test.Script
 
@@ -265,18 +266,22 @@ defmodule Ampule.StepsTest do
     defp stands(run), do: run |> Ampule.Run.kept() |> elem(0) |> elem(0)
     defp owes(run), do: run |> Ampule.Run.kept() |> elem(1)
 
+    # What the operations work on: a list of 2 to the power of n elements, or a
+    # text of 16 bytes for each of them.
+    defp made({:list, power}), do: "grow([1], #{power})"
+    defp made({:text, power}), do: ~s|String.duplicate("a", #{16 * Integer.pow(2, power)})|
+
     @operations [
-      {"a command", "keep(back(n - 1, x))", 200, "grow([1], 11)"},
-      {"++", "x ++ back(n - 1, x)", 100, "grow([1], 14)"},
-      {"a function of the library", "Enum.reverse(back(n - 1, x))", 200, "grow([1], 14)"},
-      {"a text with a value in it", ~S|"#{back(n - 1, x)}"|, 200,
-       ~S|String.duplicate("a", 65_536)|},
-      {"a match", "^x = back(n - 1, x)", 200, "grow([1], 12)"}
+      {"a command", "keep(back(n - 1, x))", 200, {:list, 11}},
+      {"++", "x ++ back(n - 1, x)", 100, {:list, 14}},
+      {"a function of the library", "Enum.reverse(back(n - 1, x))", 200, {:list, 14}},
+      {"a text with a value in it", ~S|"#{back(n - 1, x)}"|, 200, {:text, 12}},
+      {"a match", "^x = back(n - 1, x)", 200, {:list, 12}}
     ]
 
     for {name, operation, deep, made} <- @operations do
       test "stop when the steps are used up: #{name}" do
-        program = back(unquote(operation), unquote(deep), unquote(made))
+        program = back(unquote(operation), unquote(deep), made(unquote(made)))
         {:done, 0, whole} = run_of(program, limits: [run_steps: 100_000_000])
 
         # All of them together cost far more than the limit, and one costs less
@@ -299,7 +304,7 @@ defmodule Ampule.StepsTest do
       end
 
       test "stop when the steps of a call are used up: #{name}" do
-        program = back(unquote(operation), unquote(deep), unquote(made))
+        program = back(unquote(operation), unquote(deep), made(unquote(made)))
         opts = [context: Toolbox.context(), limits: [run_steps: 100_000_000]]
         {:done, 0, whole} = Ampule.run(program, opts)
 
@@ -325,8 +330,35 @@ defmodule Ampule.StepsTest do
       end
     end
 
+    property "leave no more owed than one of them costs, however the calls are cut" do
+      check all {_name, operation, _deep, {kind, _power}} <- member_of(@operations),
+                deep <- integer(1..60),
+                power <- integer(0..9),
+                steps <- integer(20..3_000),
+                max_runs: 50 do
+        made = made({kind, power})
+        opts = [context: Toolbox.context(), limits: [run_steps: 100_000_000]]
+
+        # A run of one round costs the making of the value and one operation,
+        # which is more than any one operation of the script.
+        {:done, 0, one} = Ampule.run(back(operation, 1, made), opts)
+
+        owed =
+          back(operation, deep, made)
+          |> Ampule.run([steps: steps] ++ opts)
+          |> Stream.iterate(fn
+            {:paused, :slice, run} -> Ampule.continue(run, steps: steps)
+            outcome -> outcome
+          end)
+          |> Stream.take_while(&match?({:paused, :slice, _run}, &1))
+          |> Enum.reduce(0, fn {:paused, :slice, run}, most -> max(most, owes(run)) end)
+
+        assert owed <= one.steps
+      end
+    end
+
     test "leave a run that can be stored where it stands, and read again" do
-      program = back("keep(back(n - 1, x))", 20, "grow([1], 8)")
+      program = back("keep(back(n - 1, x))", 20, made({:list, 8}))
       {:done, 0, whole} = run_of(program, [])
 
       assert {:paused, :slice, run} = run_of(program, steps: div(whole.steps, 2))
