@@ -643,6 +643,53 @@ defmodule Ampule.StepsTest do
       end
     end
 
+    # A call ends past its steps with a value in its hand, and the run has used
+    # exactly as many steps as it has. The run in one call owes nothing there
+    # and does the next operation. Once, the run in small calls stayed where it
+    # was: it stood at another place, and had done less.
+    for {name, operation, _deep, {kind, _power}} <- @operations do
+      test "end where a run in one call ends, when one of them takes the last step: #{name}" do
+        program = back(unquote(operation), 20, made({unquote(kind), 7}))
+        opts = [context: Toolbox.context()]
+        {:done, 0, all} = Ampule.run(program, opts)
+
+        # The steps of the run at every pause at which a call was past its steps
+        # with a value in its hand.
+        ends =
+          program
+          |> Ampule.run([steps: 23] ++ opts)
+          |> Stream.iterate(fn
+            {:paused, :slice, run} -> Ampule.continue(run, steps: 23)
+            outcome -> outcome
+          end)
+          |> Stream.take_while(&match?({:paused, :slice, _run}, &1))
+          |> Enum.flat_map(fn {:paused, :slice, run} ->
+            if stands(run) == :back and owes(run) > 0, do: [run.steps], else: []
+          end)
+
+        assert length(ends) >= 10
+
+        for steps <- ends do
+          limits = [run_steps: steps]
+          {:paused, :budget, whole} = run_of(program, limits: limits)
+          {:paused, :budget, pieces} = in_slices(program, [23], [limits: limits] ++ opts)
+
+          assert {steps, pieces.steps, stands(pieces), owes(pieces)} ==
+                   {steps, whole.steps, stands(whole), owes(whole)}
+
+          assert Report.format(Ampule.where(pieces)) == Report.format(Ampule.where(whole))
+
+          # And both go on to the same end with more steps.
+          for run <- [whole, pieces] do
+            assert {:done, 0, later} =
+                     run |> Ampule.grant(steps: 1_000_000) |> Ampule.continue(steps: 1_000_000)
+
+            assert later.steps == all.steps
+          end
+        end
+      end
+    end
+
     test "leave a run that can be stored where it stands, and read again" do
       program = back("keep(back(n - 1, x))", 20, made({:list, 8}))
       {:done, 0, whole} = run_of(program, [])

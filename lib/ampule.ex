@@ -1689,11 +1689,14 @@ defmodule Ampule do
 
       true ->
         granted = min(call, budget)
-        code = Program.code(run.program)
-        written = run.program.dialect.limits
-        result = Machine.run(code, run.limits, Run.context(run), machine, granted, written)
-        finish(result, run, run.steps + granted)
+        run |> machine(machine, granted) |> finish(run, run.steps + granted)
     end
+  end
+
+  defp machine(run, machine, steps) do
+    code = Program.code(run.program)
+    written = run.program.dialect.limits
+    Machine.run(code, run.limits, Run.context(run), machine, steps, written)
   end
 
   # What a call of the machine gave, with the steps the run has used if the call
@@ -1717,6 +1720,22 @@ defmodule Ampule do
         failed(:result_too_large, [parts], last_statement(run), run, steps + parts)
     end
   end
+
+  # A call that was given fewer steps than the run has left can end at exactly
+  # the last step of the run, with a value that has come back for a node. The
+  # call is past its own steps there, so the machine started no work with the
+  # value. A run that is given all of its steps in one call is not past them at
+  # that place, and does the work: it is free, or it is the one operation that
+  # takes the run past its steps. So the call goes on with no steps, which is
+  # as far as the run in one call comes, and the run stands where that one
+  # stands and owes what that one owes. A run ends at the same place whether
+  # its steps are given at once or in small calls.
+  #
+  # The call that goes on is not past the steps of the run when it starts, so
+  # it does not come here a second time.
+  defp finish({:paused, {:back, _id, _value, _env, _k, _depth} = machine, left}, run, steps)
+       when left < 0 and steps - left == run.limits.run_steps,
+       do: run |> machine(machine, 0) |> finish(run, steps - left)
 
   defp finish({:paused, machine, left}, run, steps) do
     run = Run.keep(run, :paused, {machine, -left}, steps - left)
