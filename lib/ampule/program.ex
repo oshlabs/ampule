@@ -512,10 +512,12 @@ defmodule Ampule.Program do
 
   **Loading is a border,** as it is for a stored run. Whatever the binary holds,
   `load/3` does not raise and makes no atom. The code is checked in full before it is
-  used: it is code that the compiler could have made, and it is the code that its hash
-  was made of. Then what it uses is looked up in the dialect: the features of the
-  language, the commands and the effects, the names of the context, the structs with
-  their fields, and its atoms in a dialect whose scripts cannot make up atoms.
+  used: it is code that the compiler could have made, with no function and no
+  expression larger than a script within the limit `:source_bytes` can write it, and
+  it is the code that its hash was made of. Then what it uses is looked up in the
+  dialect: the features of the language, the commands and the effects, the names of
+  the context, the structs with their fields, and its atoms in a dialect whose scripts
+  cannot make up atoms.
 
   ## Options
 

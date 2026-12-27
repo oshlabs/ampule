@@ -15,19 +15,22 @@ defmodule Ampule.Verifier do
   # does in steps that are counted, on values that are checked, like the code of
   # any script.
   #
-  # Three things the machine counts on are looked at as well, because whoever
+  # Four things the machine counts on are looked at as well, because whoever
   # wrote the binary chose them. The parts of a node come before it, and every
   # node stands in one place, so the code is the tree that the compiler makes
   # and no node is a part of itself. A call that takes the place of its caller
-  # is the last thing its function does, so the depth of calls is counted. And
-  # the code of the script names nothing of the code behind it but the
-  # functions that it calls there: that code is Ampule's own, and
-  # Ampule.Program holds it to what the compiler makes.
+  # is the last thing its function does, so the depth of calls is counted. No
+  # node and no function of the script is larger than the text of a script can
+  # make it, so the patterns and guards of one choice are no more work than a
+  # script can give the machine in one piece. And the code of the script names
+  # nothing of the code behind it but the functions that it calls there: that
+  # code is Ampule's own, and Ampule.Program holds it to what the compiler
+  # makes.
   #
   # The code is the form in which the compiler gives it, with every atom as
   # its name. Nothing in here raises.
 
-  import Bitwise, only: [bsl: 2]
+  import Bitwise, only: [bsl: 2, bsr: 2]
 
   alias Ampule.Library
   alias Ampule.Limits
@@ -213,6 +216,7 @@ defmodule Ampule.Verifier do
 
     regexes!(Tuple.to_list(nodes))
     shape!(nodes, functions, v)
+    sizes!(nodes, functions, v, limits)
     v
   end
 
@@ -281,6 +285,39 @@ defmodule Ampule.Verifier do
 
     :ok
   end
+
+  # No node and no function of the script is larger than the text of a script
+  # can make it. The machine tries the clauses of a function, of a case and of
+  # a with in one piece, between two steps at which a run can pause, and where
+  # no value makes that more it costs a step for each of their parts at the
+  # most. A script writes three parts in two bytes at the most, as <<a, b>>
+  # does, and the function that the compiler makes for &name/255 has 513. The
+  # code of the library is Ampule's own.
+  defp sizes!(nodes, functions, v, limits) do
+    most = 2 * limits.source_bytes + 1024
+
+    script =
+      Enum.take(Tuple.to_list(nodes), v.script_nodes) ++
+        Enum.take(Tuple.to_list(functions), v.script_functions)
+
+    if Enum.any?(script, &(weight(&1, 0) > most)),
+      do: wrong("a node or a function is larger than a script can write it")
+  end
+
+  # The parts of a node or a function, after those that were counted: every
+  # tuple in it, every element of a list, and one for every 64 bytes of a
+  # text, which is what the machine takes for comparing it. The expressions of
+  # a block are a tuple of numbers, and a part each.
+  defp weight({:seq, ids}, parts) when is_tuple(ids), do: parts + 1 + tuple_size(ids)
+
+  defp weight(term, parts) when is_tuple(term),
+    do: term |> Tuple.to_list() |> Enum.reduce(parts + 1, &weight/2)
+
+  defp weight(list, parts) when is_list(list),
+    do: Enum.reduce(list, parts, &weight(&1, &2 + 1))
+
+  defp weight(text, parts) when is_binary(text), do: parts + bsr(byte_size(text), 6)
+  defp weight(_leaf, parts), do: parts
 
   # The nodes that a node names. The code has passed node!/2.
   defp parts({kind, ids}) when kind in [:tuple, :list, :interp, :cons, :map, :update, :range],
@@ -763,6 +800,12 @@ defmodule Ampule.Verifier do
 
   defp pattern!({:ptuple, size, patterns}, v) when is_list(patterns) and length(patterns) == size,
     do: Enum.each(patterns, &pattern!(&1, v))
+
+  # [first | rest] has an element in front of its rest. The compiler makes no
+  # pattern of a rest alone, and the machine would go through one without a
+  # step, however many of them stand inside each other.
+  defp pattern!({:plist, [], tail}, _v) when tail != nil,
+    do: wrong("a pattern of a list has a rest and no element")
 
   defp pattern!({:plist, patterns, tail}, v) when is_list(patterns) do
     Enum.each(patterns, &pattern!(&1, v))

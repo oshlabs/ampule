@@ -9,7 +9,7 @@ defmodule Ampule.Limits do
 
   | Limit | Bounds | When it is reached | Default |
   |---|---|---|---|
-  | `:source_bytes` | the size of the text of a script | compile error | 262,144 |
+  | `:source_bytes` | the size of the text of a script. A stored program with a function or an expression that no text of that size can make is refused | compile error | 262,144 |
   | `:run_steps` | the steps of the whole life of a run | the run pauses with `:budget` | 1,000,000 |
   | `:call_depth` | how deep calls that are not tail calls are nested | script error | 10,000 |
   | `:value_bytes` | the size of what one operation makes: a text, or the part of a list that `++` copies, at 16 bytes for an element | script error, before it is made | 1,048,576 |

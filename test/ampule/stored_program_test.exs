@@ -619,6 +619,8 @@ defmodule Ampule.StoredProgramTest do
              "it has something that is not a pattern"},
             {first.(fn _pattern -> {:plist, [:pany], :nope} end),
              "it has something that is not a pattern"},
+            {first.(fn _pattern -> {:plist, [], :pany} end),
+             "a pattern of a list has a rest and no element"},
             {first.(fn _pattern -> {:pmap, [:nope]} end),
              "a pattern of a map has something that is not an entry"},
             {first.(fn _pattern -> {:pmap, [{{:atom, "nil"}, :pany}]} end),
@@ -1002,6 +1004,157 @@ defmodule Ampule.StoredProgramTest do
 
       {:ok, program} = Program.load(stored, %Dialect{})
       assert {:error, %Ampule.Error{reason: :call_depth}, _run} = Ampule.run(program)
+    end
+
+    test "has no pattern of a list that is a rest and no element" do
+      # What [ | rest] would be if it could be written. The machine goes on to
+      # the rest without a step and without asking for a list, so a function
+      # with a hundred thousand of them inside each other took half a
+      # millisecond for every step. The function here calls itself for ever.
+      loop = fn pattern ->
+        nodes = [{:lit, 0}, {:call, 1, [0], false}, {:var, 0}, {:call, 1, [2], true}]
+        made(nodes, functions: [{0, [{[], nil, 1}]}, {1, [{[pattern], nil, 3}]}])
+      end
+
+      inside = fn depth, wrap ->
+        Enum.reduce(1..depth, {:pvar, 0}, fn _level, rest -> wrap.(rest) end)
+      end
+
+      for depth <- [1, 2, 1_000] do
+        assert Program.load(loop.(inside.(depth, &{:plist, [], &1})), %Dialect{}) ==
+                 {:error, {:damaged, "a pattern of a list has a rest and no element"}}
+      end
+
+      # Wherever a pattern stands, and whatever it stands in.
+      rest = {:plist, [], :pany}
+
+      for pattern <- [
+            {:plist, [rest], nil},
+            {:plist, [:pany], rest},
+            {:ptuple, 1, [rest]},
+            {:pmap, [{1, rest}]},
+            {:pboth, :pany, rest}
+          ] do
+        assert Program.load(loop.(pattern), %Dialect{}) ==
+                 {:error, {:damaged, "a pattern of a list has a rest and no element"}}
+      end
+
+      for node <- [
+            {:match, rest, 0},
+            {:case, 0, [{rest, nil, 1}]},
+            {:with, {{rest, nil, 0}}, 1, nil}
+          ] do
+        assert Program.load(made([{:lit, 0}, {:lit, 1}, node]), %Dialect{}) ==
+                 {:error, {:damaged, "a pattern of a list has a rest and no element"}}
+      end
+
+      # The compiler cannot be asked for one. What it does write is taken, and
+      # is paid for: a rest behind an element costs the step of that element.
+      assert {:error, [_diagnostic]} = Ampule.compile("[ | rest] = [1]", %Dialect{})
+
+      steps = fn pattern ->
+        nodes =
+          List.duplicate({:lit, 1}, 100) ++
+            [{:list, Enum.to_list(0..99)}, {:call, 1, [100], false}, {:lit, 2}]
+
+        functions = [{0, [{[], nil, 101}]}, {1, [{[pattern], nil, 102}]}]
+        assert {:ok, program} = Program.load(made(nodes, functions: functions), %Dialect{})
+        assert {:done, 2, run} = Ampule.run(program)
+        run.steps
+      end
+
+      assert steps.(inside.(100, &{:plist, [:pany], &1})) == steps.({:pvar, 0}) + 100
+    end
+
+    test "has no node and no function that is larger than a script can write it" do
+      # The machine tries the clauses of a function, of a case and of a with in
+      # one piece, and the text of a script is what holds that work. A stored
+      # program has no text, so each of its nodes and functions is held to
+      # what the limit on that text lets a script write: two parts for a byte,
+      # and 1,024 more.
+      limits = [source_bytes: 100]
+      most = 2 * 100 + 1_024
+      load = &Program.load(&1, %Dialect{}, limits: limits)
+      refusal = {:error, {:damaged, "a node or a function is larger than a script can write it"}}
+
+      # A pattern of many elements: the node, the pattern, and a part for each.
+      wide = fn count ->
+        made([{:lit, 0}, {:match, {:plist, List.duplicate(:pany, count), nil}, 0}])
+      end
+
+      # A pattern of many levels: a tuple and its element for each.
+      deep = fn depth ->
+        pattern = Enum.reduce(1..depth, :pany, fn _level, inner -> {:ptuple, 1, [inner]} end)
+        made([{:lit, 0}, {:match, pattern, 0}])
+      end
+
+      # A guard of many levels, in the one clause of a case.
+      guarded = fn depth ->
+        guard = Enum.reduce(1..depth, {:lit, true}, fn _level, inner -> {:op1, :not, inner} end)
+        made([{:lit, 0}, {:lit, 1}, {:case, 0, [{:pany, guard, 1}]}])
+      end
+
+      # A case of many clauses, of which the last is the one: three parts each.
+      clauses = fn count ->
+        bodies = List.duplicate({:lit, 1}, count)
+        others = for body <- 1..(count - 1)//1, do: {{:plit, 1}, nil, body}
+        made([{:lit, 0}] ++ bodies ++ [{:case, 0, others ++ [{:pany, nil, count}]}])
+      end
+
+      # A function of many clauses.
+      function = fn count ->
+        bodies = List.duplicate({:lit, 1}, count)
+        defined = {0, for(body <- 0..(count - 1), do: {[], nil, body})}
+        made(bodies ++ [{:lit, 0}], functions: [{0, [{[], nil, count}]}, defined])
+      end
+
+      # A list of many elements, which are nodes, and a block of many expressions.
+      long = fn count ->
+        made(List.duplicate({:lit, 1}, count) ++ [{:list, Enum.to_list(0..(count - 1))}])
+      end
+
+      row = fn count ->
+        ids = List.to_tuple(Enum.to_list(0..(count - 1)))
+        made(List.duplicate({:lit, 1}, count) ++ [{:seq, ids}])
+      end
+
+      for {build, fits} <- [
+            {wide, most - 2},
+            {deep, div(most - 1, 2)},
+            {guarded, most - 4},
+            {clauses, div(most, 3)},
+            {function, div(most - 1, 2)},
+            {long, most - 1},
+            {row, most - 1}
+          ] do
+        assert {:ok, _program} = load.(build.(fits))
+        assert load.(build.(fits + 1)) == refusal
+        # The limit is the one of the dialect that the program is loaded for.
+        assert {:ok, _program} = Program.load(build.(fits + 1), %Dialect{})
+      end
+
+      # So one choice costs no more steps than that, whatever was stored.
+      {:ok, program} = load.(clauses.(div(most, 3)))
+      assert {:done, 1, run} = Ampule.run(program)
+      assert run.steps in div(most, 3)..most
+
+      # What a script writes is below it, also when the script is as long as
+      # it may be: three parts in two bytes, and the 513 of &name/255.
+      every = %Dialect{features: Dialect.features()}
+      parts = fn count, part -> Enum.map_join(1..count, ",", fn _n -> part end) end
+
+      for source <- [
+            "<<#{parts.(400, "a")}>> = 1",
+            "<<#{parts.(400, "1")}>>",
+            "[#{parts.(400, "a")}] = 1",
+            "case 1 do\n#{String.duplicate("1->1\n", 200)}end",
+            "def f(a) when a in [#{parts.(400, "1")}], do: a\nf(1)",
+            "def f(#{parts.(255, "_")}), do: 1\n&f/255"
+          ] do
+        limits = [source_bytes: byte_size(source)]
+        assert {:ok, program} = Ampule.compile(source, every, limits: limits)
+        assert Program.load(Program.dump(program), every, limits: limits) == {:ok, program}
+      end
     end
   end
 
