@@ -93,7 +93,15 @@ defmodule Ampule.Snapshot do
 
   @doc ~S"""
   Counts the parts of what a run holds where it stands: its variables and its
-  continuation, as large as they are when they are written out.
+  continuation, as large as they are when the run is copied to another process.
+
+  A frame of the continuation is a part, and so is every node that the frame
+  has still to work on: the arguments of a call that come after the one that is
+  being worked out, and the elements of a list. In memory those are a piece of
+  the program, which the frame points into. A copy has them for itself, once
+  for every frame. A function that called itself from the first place of a
+  list of 100,000 elements, 9,990 calls deep, was a waiting run of 1.4 MB in
+  memory and of 15 GB as a copy, and was counted as 40,000 parts.
 
   Gives `:over` for more than `cap` parts, without walking further than that.
   """
@@ -130,15 +138,23 @@ defmodule Ampule.Snapshot do
 
   defp frame({:op2r, _id, value}, left), do: held(value, left)
   defp frame({:ret, env, _call}, left), do: variables(:maps.next(:maps.iterator(env)), left)
-  defp frame({:interp, _id, _rest, parts, _size}, left), do: all(parts, left)
+  defp frame({:interp, _id, rest, parts, _size}, left), do: all(parts, ahead(rest, left))
 
-  defp frame({kind, _id, _rest, values}, left)
+  defp frame({kind, _id, rest, values}, left)
        when kind in [:build, :args, :cargs, :eargs, :largs],
-       do: all(values, left)
+       do: all(values, ahead(rest, left))
 
-  defp frame({:applya, _id, function, _rest, values}, left), do: all([function | values], left)
+  defp frame({:applya, _id, function, rest, values}, left),
+    do: all([function | values], ahead(rest, left))
+
   defp frame(_frame, left), do: left
 
+  # The nodes that a frame has still to work on, a part each.
+  defp ahead([], left), do: left
+  defp ahead(_nodes, left) when left <= 0, do: :over
+  defp ahead([_node | rest], left), do: ahead(rest, left - 1)
+
+  defp all(_values, :over), do: :over
   defp all([], left), do: left
 
   defp all([value | values], left) do
@@ -336,24 +352,31 @@ defmodule Ampule.Snapshot do
     {{:ret, env, call}, left}
   end
 
-  defp put_frame({:interp, id, _rest, parts, _size}, left) do
-    {parts, left} = put_all(parts, left)
+  # The nodes that a frame has still to work on are not written: the node of
+  # the frame has them. They are counted, as measure/3 counts them, since the
+  # run that is read back holds them again.
+  defp put_frame({:interp, id, rest, parts, _size}, left) do
+    {parts, left} = put_all(parts, put_ahead(rest, left))
     {{:interp, id, parts}, left}
   end
 
-  defp put_frame({kind, id, _rest, values}, left)
+  defp put_frame({kind, id, rest, values}, left)
        when kind in [:build, :args, :cargs, :eargs, :largs] do
-    {values, left} = put_all(values, left)
+    {values, left} = put_all(values, put_ahead(rest, left))
     {{kind, id, values}, left}
   end
 
-  defp put_frame({:applya, id, function, _rest, values}, left) do
-    {function, left} = put(function, left)
+  defp put_frame({:applya, id, function, rest, values}, left) do
+    {function, left} = put(function, put_ahead(rest, left))
     {values, left} = put_all(values, left)
     {{:applya, id, function, values}, left}
   end
 
   defp put_frame(frame, left), do: {frame, left}
+
+  defp put_ahead([], left), do: left
+  defp put_ahead(_nodes, left) when left <= 0, do: throw(:over)
+  defp put_ahead([_node | rest], left), do: put_ahead(rest, left - 1)
 
   defp put_all([], left), do: {[], left}
 
@@ -864,7 +887,8 @@ defmodule Ampule.Snapshot do
     case node!(id, d) do
       {:interp, ids} when is_list(parts) and length(parts) < length(ids) ->
         {size, left} = pieces(parts, 0, left, d)
-        {{:interp, id, Enum.drop(ids, length(parts) + 1), Enum.map(parts, &whole/1), size}, left}
+        rest = Enum.drop(ids, length(parts) + 1)
+        {{:interp, id, rest, Enum.map(parts, &whole/1), size}, get_ahead(rest, left)}
 
       _other ->
         damaged("a frame does not fit its node")
@@ -879,7 +903,8 @@ defmodule Ampule.Snapshot do
     if length(values) >= length(ids),
       do: damaged("a frame has more values than its node has parts")
 
-    {{kind, id, Enum.drop(ids, length(values) + 1), values}, left}
+    rest = Enum.drop(ids, length(values) + 1)
+    {{kind, id, rest, values}, get_ahead(rest, left)}
   end
 
   defp get_frame({:applya, id, function, values}, left, d) do
@@ -890,11 +915,17 @@ defmodule Ampule.Snapshot do
     if length(values) >= length(ids),
       do: damaged("a frame has more values than its node has parts")
 
-    {{:applya, id, function, Enum.drop(ids, length(values) + 1), values}, left}
+    rest = Enum.drop(ids, length(values) + 1)
+    {{:applya, id, function, rest, values}, get_ahead(rest, left)}
   end
 
   defp get_frame(_other, _left, _d),
     do: damaged("the continuation has something that is not a frame")
+
+  # The nodes that a frame has still to work on, a part each: see measure/3.
+  defp get_ahead([], left), do: left
+  defp get_ahead(_nodes, left) when left <= 0, do: full!(-1)
+  defp get_ahead([_node | rest], left), do: get_ahead(rest, left - 1)
 
   defp fits?(:match, {:match, _pattern, _value}), do: true
   defp fits?(:if, {:if, _condition, _then, _otherwise}), do: true

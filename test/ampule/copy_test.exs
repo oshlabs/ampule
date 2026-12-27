@@ -50,8 +50,9 @@ defmodule Ampule.CopyTest do
   #
   # In version 0.1.0 it could. A pattern was compiled in every place of the
   # script that has it, and all of those pointed at the same sets of characters;
-  # a value of the script was the compiled pattern; and every call of a command
-  # held the whole description of the command. A script of 23 KB was a program
+  # a value of the script was the compiled pattern; every call of a command held
+  # the whole description of the command; and a call that was being worked out
+  # held the arguments that were still to come. A script of 23 KB was a program
   # of 244 MB as a copy, and a script of 189 bytes waited with 7 GB.
   use ExUnit.Case, async: true
 
@@ -191,6 +192,40 @@ defmodule Ampule.CopyTest do
       assert parts in 80_000..100_000
       assert words <= 16 * parts
       assert run_weight(run) < 16 * @megabyte
+    end
+
+    test "inside 90 calls that each have 1,000 elements of a list still to come" do
+      source =
+        "def f(0), do: pause()\ndef f(n), do: [f(n - 1)" <>
+          String.duplicate(",0", 1_000) <> "]\nf(90)"
+
+      run = waiting!(source)
+      {parts, words} = held(run)
+
+      # Each of the calls holds the elements that it has not worked out yet,
+      # and each of those is counted.
+      assert parts > 90_000
+      assert words <= 16 * parts
+    end
+
+    for {name, body} <- [
+          {"the elements of a list", "[f(n - 1)" <> String.duplicate(",0", 1_100) <> "]"},
+          {"the elements of a tuple", "{f(n - 1)" <> String.duplicate(",0", 1_100) <> "}"},
+          {"the arguments of a call", "g(f(n - 1)" <> String.duplicate(",0", 1_100) <> ")"},
+          {"the pieces of a text", ~S|"#{f(n - 1)}| <> String.duplicate(~S|#{0}|, 1_100) <> ~S|"|}
+        ] do
+      test "and cannot wait with more than the limit in #{name} that are still to come" do
+        arguments = Enum.map_join(1..1_101, ",", &"a#{&1}")
+
+        source =
+          "def g(#{arguments}), do: a1\n" <>
+            "def f(0), do: pause()\ndef f(n), do: " <> unquote(body) <> "\nf(100)"
+
+        # In version 0.1.0 a frame was one part, whatever it held: with 100,000
+        # elements and 9,990 calls the run waited with 15 GB as a copy.
+        assert {:error, error, _run} = Ampule.run(compile!(source))
+        assert error.reason == :state_too_large
+      end
     end
 
     test "and can be sent to another process" do
