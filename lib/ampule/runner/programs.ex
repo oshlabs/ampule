@@ -46,6 +46,26 @@ defmodule Ampule.Runner.Programs do
   # in, and the programs that were let in and are not there yet: at most three
   # quarters.
   #
+  # ## What a program is counted as
+  #
+  # The bytes of a copy of it, and the bytes of its texts that the VM keeps
+  # outside of the term: see bytes/1. Both are what the program takes here.
+  #
+  # The VM keeps a term in its area as the term is in memory, so a part that the
+  # program has once and uses in two places is there once, and a copy has it
+  # twice. A program has few such parts, since the compiler keeps what many
+  # places need in tables, so the copy is the right count, or a little high. A
+  # constant of a module, as the dialect is, is copied into the area for every
+  # program that points to it, and a copy has that as well.
+  #
+  # A text of more than 64 bytes is outside of the term that has it, and the
+  # texts that the compiler of Elixir reads from a script are, whatever their
+  # size. A count of words sees eight words for each, and not the text. 10,000
+  # programs that each had a text of 250,000 bytes were counted as 19 MB and
+  # held 2.4 GB for as long as they were stored, which is hours for so many.
+  # Such a text takes its bytes in the VM, to the next eight, and 56 more:
+  # measured with texts of 65 to 100,000 bytes.
+  #
   # ## Taking a program out
   #
   # Taking a term out is what costs, and it costs the whole VM. The VM then looks
@@ -96,6 +116,10 @@ defmodule Ampule.Runner.Programs do
   @default_bytes 256 * 1024 * 1024
   @default_programs 10_000
 
+  # What the VM needs to keep one text outside of a term, in bytes, with the
+  # bytes that it adds to a text to come to the next eight: 56 to 63.
+  @outside 64
+
   @typedoc false
   @type state :: %{
           timer: {reference, due :: integer} | nil,
@@ -106,6 +130,9 @@ defmodule Ampule.Runner.Programs do
           pacer: reference | nil,
           last: integer | nil
         }
+
+  @typedoc "Where a program is: in the storage, or with the one who has it, who copies it."
+  @type placed :: {:stored, Program.t()} | {:copied, Program.t(), bytes :: non_neg_integer}
 
   @typedoc "How full the area of the VM for such terms is, where the VM tells."
   @type area :: {total :: pos_integer, used :: non_neg_integer} | :unknown
@@ -144,25 +171,108 @@ defmodule Ampule.Runner.Programs do
   given.
   """
   @spec share(Program.t()) :: Program.t()
-  def share(%Program{id: id} = program) do
+  def share(%Program{} = program) do
+    case place(program) do
+      {:stored, shared} -> shared
+      {:copied, program, _bytes} -> program
+    end
+  end
+
+  @doc """
+  Does what `share/1` does, and says which of the two it was: `{:stored, program}`
+  with the program of the storage, or `{:copied, program, bytes}` with the program
+  that was given, when there was no room.
+
+  Such a program is copied into every process that is handed it, and the bytes
+  are those of one copy: the words of the program. Its texts are not in them,
+  since a process shares those with the others. So a caller can tell what a copy
+  costs before it makes one.
+  """
+  @spec place(Program.t()) :: placed
+  def place(%Program{id: id} = program) do
     key = {__MODULE__, id}
 
     case :persistent_term.get(key, nil) do
       nil ->
         running!()
+        copy = copy(program)
 
-        case GenServer.call(__MODULE__, {:room, id, bytes(program)}, :infinity) do
+        case GenServer.call(__MODULE__, {:room, id, copy + texts(program)}, :infinity) do
           :ok ->
             :ok = :persistent_term.put(key, program)
-            :persistent_term.get(key, program)
+            {:stored, :persistent_term.get(key, program)}
 
           :full ->
-            program
+            {:copied, program, copy}
         end
 
       shared ->
-        shared
+        {:stored, shared}
     end
+  end
+
+  @doc """
+  What a program takes in the storage, in bytes: the words of a copy of it, and
+  for each of its texts that the VM keeps outside of the term the bytes of that
+  text and 64 more.
+
+  It is not less than the program takes there. It can be more: a part that the
+  program has once and uses in two places is counted twice.
+
+  ## Examples
+
+      iex> {:ok, small} = Ampule.compile(~S|"a"|, %Ampule.Dialect{})
+      iex> {:ok, large} = Ampule.compile(~s|"#{String.duplicate("a", 5_000)}"|, %Ampule.Dialect{})
+      iex> Ampule.Runner.Programs.bytes(large) - Ampule.Runner.Programs.bytes(small)
+      4999
+
+  """
+  @spec bytes(Program.t()) :: non_neg_integer
+  def bytes(%Program{} = program), do: copy(program) + texts(program)
+
+  defp copy(program), do: :erts_debug.flat_size(program) * :erlang.system_info(:wordsize)
+
+  # The dialect is a constant of its module, and its texts are those of the
+  # module, whoever points to them.
+  defp texts(program) do
+    # The bits of a word, and the words of a pointer to a text outside.
+    vm = {8 * :erlang.system_info(:wordsize), :erts_debug.flat_size(:binary.copy(<<0>>, 65))}
+    texts(Map.from_struct(%{program | dialect: nil}), vm, 0)
+  end
+
+  # The bytes of the texts in a term that the VM keeps outside of it, with what
+  # it needs to keep each. The bytes of a text are what it takes in the storage:
+  # one that has room to grow, as a text has that was made by adding to it,
+  # loses that room when the VM copies it into its area, and no text of a
+  # program is a piece of a longer text, which the tests hold the compiler to.
+  @spec texts(term, {pos_integer, pos_integer}, non_neg_integer) :: non_neg_integer
+  defp texts(term, vm, sum) when is_bitstring(term) do
+    if outside?(term, vm), do: sum + byte_size(term) + @outside, else: sum
+  end
+
+  defp texts([head | tail], vm, sum), do: texts(tail, vm, texts(head, vm, sum))
+  defp texts(term, vm, sum) when is_tuple(term), do: texts_in(term, tuple_size(term), vm, sum)
+
+  defp texts(term, vm, sum) when is_map(term),
+    do: :maps.fold(fn key, value, sum -> texts(value, vm, texts(key, vm, sum)) end, sum, term)
+
+  defp texts(_term, _vm, sum), do: sum
+
+  defp texts_in(_tuple, 0, _vm, sum), do: sum
+
+  defp texts_in(tuple, index, vm, sum),
+    do: texts_in(tuple, index - 1, vm, texts(:erlang.element(index, tuple), vm, sum))
+
+  # A text of more than 64 bytes is never in the term that has it. A shorter one
+  # that is there takes two words and its bits. One that takes anything else is
+  # a pointer to a text outside, and so is one that takes what such a pointer
+  # takes: with words of 64 bits a text of 41 to 48 bytes takes eight words in
+  # both ways, and is counted as one outside.
+  defp outside?(text, _vm) when byte_size(text) > 64, do: true
+
+  defp outside?(text, {bits, pointer}) do
+    words = :erts_debug.flat_size(text)
+    words == pointer or words != 2 + div(bit_size(text) + bits - 1, bits)
   end
 
   @doc """
@@ -310,8 +420,6 @@ defmodule Ampule.Runner.Programs do
 
     :ok
   end
-
-  defp bytes(program), do: :erts_debug.flat_size(program) * :erlang.system_info(:wordsize)
 
   # ------------------------------------------------------------ the process
 

@@ -1,12 +1,39 @@
+defmodule Ampule.ProgramsTest.Weighed do
+  @moduledoc false
+  # A runner that tells its owner how large it is when it starts.
+  use Ampule.Runner
+
+  @impl true
+  def init(owner) do
+    {:total_heap_size, words} = Process.info(self(), :total_heap_size)
+    send(owner, {:born, self(), words * :erlang.system_info(:wordsize)})
+    {:ok, owner}
+  end
+
+  @impl true
+  def handle_effect(request, owner) do
+    send(owner, {:effect, self(), request})
+    {:wait, owner}
+  end
+
+  @impl true
+  def handle_outcome(outcome, owner) do
+    send(owner, {:outcome, self(), outcome})
+    {:stop, owner}
+  end
+end
+
 defmodule Ampule.ProgramsTest do
   @moduledoc false
   # The storage in which the runners keep their programs. It is one for the whole
   # VM, so these tests run when no other test does.
   use ExUnit.Case, async: false
 
+  alias Ampule.ProgramsTest.Weighed
   alias Ampule.Request
   alias Ampule.Runner
   alias Ampule.Runner.Programs
+  alias Ampule.Runner.Server
   alias Ampule.Test.Flow
   alias Ampule.Test.Toolbox
 
@@ -73,7 +100,36 @@ defmodule Ampule.ProgramsTest do
     program
   end
 
-  defp bytes(program), do: :erts_debug.flat_size(program) * :erlang.system_info(:wordsize)
+  defp bytes(program), do: Programs.bytes(program)
+
+  # A program that no other test has, from a script that asks the host at once
+  # and has this in front of that.
+  defp program_with(source) do
+    unique = [:positive] |> System.unique_integer() |> Integer.to_string()
+
+    {:ok, program} =
+      Ampule.compile(source <> ~s|\nask("#{String.pad_leading(unique, 12, "0")}")|, Toolbox)
+
+    program
+  end
+
+  defp plain_program do
+    {:ok, program} = Ampule.compile("1", Toolbox)
+    program
+  end
+
+  # The most memory that the VM has until it is told to stop looking.
+  defp most(seen) do
+    receive do
+      :stop -> seen
+    after
+      1 -> most(max(seen, :erlang.memory(:total)))
+    end
+  end
+
+  # What a copy takes: the words of the term.
+  defp copy(program), do: copy_of(program)
+  defp copy_of(term), do: :erts_debug.flat_size(term) * :erlang.system_info(:wordsize)
 
   defp start(program, effect \\ fn _request -> :wait end) do
     flow = [owner: self(), effect: effect]
@@ -404,6 +460,264 @@ defmodule Ampule.ProgramsTest do
     assert :persistent_term.get({Programs, stray.id}, nil) == nil
     assert Runner.reply(runner, 1, "still here") == :ok
     assert_receive {:outcome, ^runner, {:done, "still here!"}}, @wait
+  end
+
+  # Findings 1 and 3 of the security report of 2026-12-27.
+  describe "what a program is counted as" do
+    # In version 0.1.0 a copy of this program was 244.5 MB, and it was counted
+    # as that: one script of 23 KB that waited filled the storage, and the
+    # programs of all the others were copied into their runners.
+    test "is what it takes, for a script with one pattern in 1,000 places" do
+      program = program_with(String.duplicate("~r/(?:[a-z]{1000}){4}/\n", 1_000))
+
+      assert bytes(program) < 1_000_000
+      assert Programs.place(program) == {:stored, program}
+      assert %{programs: 1, bytes: counted} = Programs.info()
+      assert counted == bytes(program)
+    end
+
+    # The VM keeps a text of more than 64 bytes outside the term that has it,
+    # and the words of a copy do not count it. 10,000 programs with a text of
+    # 250,000 bytes each were counted as 19 MB and held 2.4 GB.
+    test "has the bytes of its texts that are outside of it, and 64 for each" do
+      plain = program_with(~s|x = "a"|)
+      text = fn size -> program_with(~s|x = "#{String.duplicate("a", size)}"|) end
+      large = text.(250_000)
+
+      # Both have the pointer to their text in their words, and no more.
+      assert copy(large) == copy(plain)
+      assert bytes(large) - bytes(plain) == 249_999
+      assert bytes(text.(65)) - bytes(plain) == 64
+      assert bytes(plain) - copy(plain) >= 2 * 64 + 1 + 12
+
+      names = Enum.map_join(1..100, "\n", &"#{String.duplicate("v", 90)}#{&1} = #{&1}")
+      short = Enum.map_join(1..100, "\n", &"v#{&1} = #{&1}")
+      assert bytes(program_with(names)) - bytes(program_with(short)) > 100 * (90 + 64)
+    end
+
+    # The compiler of Elixir makes the texts that it reads outside of the term,
+    # whatever their size. 2,000 texts of two to five bytes took 128,000 bytes
+    # there that were not counted.
+    test "has its short texts as well, when they are outside of it" do
+      tiny = program_with("x = [" <> Enum.map_join(1..2_000, ", ", &~s|"t#{&1}"|) <> "]")
+      assert bytes(tiny) - copy(tiny) > 2_000 * 64
+
+      # A program that was loaded has them in its words.
+      {:ok, loaded} = Ampule.Program.load(Ampule.Program.dump(tiny), Toolbox)
+      assert bytes(loaded) - copy(loaded) < 1_000
+      assert bytes(loaded) < bytes(tiny)
+    end
+
+    test "tells a text in the term from one outside by the words that it takes" do
+      plain = plain_program()
+      counted = fn text -> bytes(%{plain | file: text}) - bytes(%{plain | file: nil}) end
+      pointer = copy_of(:binary.copy(<<0>>, 65))
+
+      for size <- [1, 8, 9, 40, 41, 48, 49, 64] do
+        inside = :binary.copy(<<0>>, size)
+        outside = Enum.reduce(1..size, "", fn _, text -> text <> "a" end)
+        assert copy_of(outside) == pointer
+        assert counted.(outside) == pointer + size + 64
+
+        # Where both take the same, a text counts as one outside.
+        if copy_of(inside) == pointer do
+          assert size in 41..48
+          assert counted.(inside) == pointer + size + 64
+        else
+          assert counted.(inside) == copy_of(inside)
+        end
+      end
+
+      # A text of bits that are no whole bytes is counted as well.
+      assert counted.(<<0::size(1_001)>>) == pointer + 126 + 64
+    end
+
+    test "holds programs with large texts to the limit of the storage" do
+      limit = 2_000_000
+      Application.put_env(:ampule, :shared_bytes, limit)
+      programs = for _ <- 1..20, do: program_with(~s|x = "#{String.duplicate("a", 250_000)}"|)
+      for program <- programs, do: assert(Programs.share(program) == program)
+
+      assert %{programs: stored, bytes: counted} = Programs.info()
+      assert stored == 7
+      assert counted in (7 * 250_000)..limit
+      assert_received {:full, %{why: :bytes}}
+    end
+  end
+
+  describe "a program that the storage has no room for" do
+    test "is told from one that is stored, with the bytes of a copy of it" do
+      Application.put_env(:ampule, :shared_programs, 0)
+      program = program(40)
+      assert Programs.place(program) == {:copied, program, copy(program)}
+      assert Programs.share(program) == program
+      assert Programs.fetch(program.id) == nil
+
+      Application.delete_env(:ampule, :shared_programs)
+      assert Programs.place(program) == {:stored, program}
+      assert Programs.place(program) == {:stored, program}
+      assert Programs.fetch(program.id) == program
+    end
+
+    # The runner was handed the program twice, by itself and in the run, and
+    # both were copied into it.
+    test "is handed to the runner once" do
+      Application.put_env(:ampule, :shared_programs, 0)
+      program = program(1_500)
+      assert bytes(program) > 500_000
+
+      {:ok, runner} = Runner.start(Weighed, self(), program: program, context: Toolbox.context())
+      on_exit(fn -> Process.exit(runner, :kill) end)
+
+      assert_receive {:born, ^runner, born}, @wait
+      assert born > div(9 * copy(program), 10)
+      assert born < div(16 * copy(program), 10)
+
+      assert_receive {:effect, ^runner, %Request{id: 1}}, @wait
+      assert Runner.reply(runner, 1, "copied") == :ok
+      assert_receive {:outcome, ^runner, {:done, "copied!"}}, @wait
+    end
+
+    # The copies were made first, and the limit of the worker was looked at
+    # when the worker collected its garbage: with a program of 269 MB as a
+    # copy the VM held 1.3 GB more for a moment, to end the run for want of
+    # memory.
+    test "is not copied for a run whose worker may not be as large as a copy" do
+      Application.put_env(:ampule, :shared_programs, 0)
+      program = program(1_500)
+      memory = 200_000
+      assert copy(program) > memory
+
+      {:ok, runner} =
+        Runner.start(Weighed, self(),
+          program: program,
+          context: Toolbox.context(),
+          memory: memory
+        )
+
+      # The runner has the program without its code, and the run has no worker.
+      assert_receive {:born, ^runner, born}, @wait
+      assert born < 100_000
+      assert_receive {:outcome, ^runner, {:error, %Ampule.Error{} = error}}, @wait
+      assert error.reason == :out_of_memory
+
+      assert error.message ==
+               "the program of the run takes #{copy(program)} bytes as a copy, which is " <>
+                 "more than the 200000 bytes that the process of a run may have, and the " <>
+                 "storage that the runners share had no room for it"
+
+      assert error.report.message == error.message
+      refute_received {:effect, ^runner, _request}
+
+      # Nothing of it is in the storage, least of all the program without its code.
+      assert Programs.fetch(program.id) == nil
+      assert Programs.stored() == []
+
+      # A mistake in the context is still what such a run ends with. A run that
+      # cannot start is handed over without the code of its program, whatever
+      # the worker may take.
+      for memory <- [memory, 64 * 1024 * 1024] do
+        {:ok, runner} =
+          Runner.start(Weighed, self(),
+            program: program,
+            context: %{Toolbox.context() | level: 99},
+            memory: memory
+          )
+
+        assert_receive {:born, ^runner, born}, @wait
+        assert born < 100_000
+        assert_receive {:outcome, ^runner, {:error, %Ampule.Error{reason: :bad_context}}}, @wait
+      end
+
+      # A snapshot is refused as one that the worker had no memory to read.
+      {:waiting, _request, run} = Ampule.run(program, context: Toolbox.context())
+      {:ok, snapshot} = Ampule.dump(run)
+
+      assert Runner.start(Weighed, self(), program: program, snapshot: snapshot, memory: memory) ==
+               {:error, {:snapshot, :out_of_memory}}
+
+      # With room in the storage the program is in neither process, and the
+      # same run works.
+      Application.delete_env(:ampule, :shared_programs)
+
+      {:ok, runner} =
+        Runner.start(Weighed, self(),
+          program: program,
+          context: Toolbox.context(),
+          memory: memory
+        )
+
+      on_exit(fn -> Process.exit(runner, :kill) end)
+      assert_receive {:effect, ^runner, %Request{id: 1}}, @wait
+    end
+
+    # The storage can lose a program between the start of a runner and the
+    # moment that the runner says that it has a run of it. The runner looks
+    # again then, with the same rule.
+    test "is held to the memory of the worker by one rule, on both sides" do
+      program = program(40)
+      husk = Ampule.Program.without_code(program)
+      {:ok, run} = Ampule.start(program, context: Toolbox.context())
+      copied = {:copied, program, 500_000}
+
+      assert {:failed, %Ampule.Error{reason: :out_of_memory} = error, ^husk} =
+               Server.fitting({:run, run}, copied, 499_999)
+
+      assert error.message =~ "takes 500000 bytes as a copy, which is more than the 499999 bytes"
+
+      assert Server.fitting({:load, "a snapshot", program, nil, []}, copied, 499_999) ==
+               {:failed, {:snapshot, :out_of_memory}, husk}
+
+      # A copy that the worker may have, and a program that is stored, go on.
+      assert Server.fitting({:run, run}, copied, 500_000) == {:run, run}
+      assert Server.fitting({:run, run}, {:stored, program}, 1) == {:run, run}
+
+      # A run that cannot start for another reason keeps its reason.
+      mistake = %Ampule.Error{reason: :bad_context, message: "no", report: nil}
+      failed = {:failed, mistake, husk}
+      assert Server.fitting(failed, copied, 1) == failed
+
+      # The program without its code is known as the program is, and has what
+      # an answer is checked against.
+      assert {husk.id, husk.hash, husk.dialect} == {program.id, program.hash, program.dialect}
+      assert Ampule.door(husk) == Ampule.door(program)
+      assert copy(husk) < copy_of(program.dialect) + 4_000
+    end
+
+    # In version 0.1.0 a start with this script made five copies of 244.5 MB,
+    # and with 4,000 patterns the VM took 4.7 GB more for 1.8 seconds.
+    test "is started without more memory than a few copies of what it is" do
+      Application.put_env(:ampule, :shared_programs, 0)
+      program = program_with(String.duplicate("~r/(?:[a-z]{1000}){4}/\n", 1_000))
+      assert copy(program) < 1_000_000
+
+      before = :erlang.memory(:total)
+      watcher = Task.async(fn -> most(before) end)
+      {runner, _monitor} = start(program)
+      assert_receive {:effect, ^runner, %Request{id: 1}}, @wait
+      send(watcher.pid, :stop)
+      assert Task.await(watcher) - before < 16_000_000
+    end
+
+    # An answer copied the program into the process that answered: 8.3 ms an
+    # answer for a program of 20 MB.
+    test "is not copied for an answer or an event" do
+      Application.put_env(:ampule, :shared_programs, 0)
+      program = program(1_500)
+      {runner, _monitor} = start(program)
+      assert_receive {:effect, ^runner, %Request{id: 1}}, @wait
+
+      assert {:ok, {names, dialect} = door} = GenServer.call(runner, :door)
+      assert door == Ampule.door(program)
+      assert dialect == program.dialect
+      assert :erts_debug.flat_size(names) < 1_000
+
+      {:memory, before} = Process.info(self(), :memory)
+      assert Runner.signal(runner, :poke, 1) == :ok
+      assert_receive {:outcome, ^runner, {:done, nil}}, @wait
+      {:memory, later} = Process.info(self(), :memory)
+      assert later - before < div(copy(program), 2)
+    end
   end
 
   test "the VM tells how full its area for such terms is" do

@@ -287,6 +287,11 @@ defmodule Ampule.Test.Script do
   repeats it, and a copy has each of them. The patterns of a program have
   20,000 instructions at the most, so that is 0.8 MB and no more.
 
+  And none of its texts is a piece of a longer text, which the piece would hold
+  on to: the storage of the programs counts a text by its bytes. A text that was
+  made by adding to it has room to grow until the VM copies it, 256 bytes or as
+  much again as it is long, and that is all a text may hold on to.
+
   ## Examples
 
       iex> program = Ampule.Test.Script.compile!("x = [1, 2, 3]\\nx ++ x")
@@ -302,9 +307,23 @@ defmodule Ampule.Test.Script do
     instructions =
       patterns |> Tuple.to_list() |> Enum.map(&tuple_size(&1.code)) |> Enum.sum()
 
-    {memory, copy} = weight(%{program | dialect: nil})
-    copy <= 2 * memory + 5 * :erlang.system_info(:wordsize) * instructions
+    held = %{program | dialect: nil}
+    {memory, copy} = weight(held)
+
+    copy <= 2 * memory + 5 * :erlang.system_info(:wordsize) * instructions and
+      held |> Map.from_struct() |> texts([]) |> Enum.all?(&whole?/1)
   end
+
+  defp whole?(text) when is_binary(text),
+    do: :binary.referenced_byte_size(text) <= max(256, 2 * byte_size(text))
+
+  defp whole?(_bits), do: true
+
+  defp texts(term, found) when is_bitstring(term), do: [term | found]
+  defp texts([head | tail], found), do: texts(tail, texts(head, found))
+  defp texts(term, found) when is_tuple(term), do: texts(Tuple.to_list(term), found)
+  defp texts(term, found) when is_map(term), do: texts(Map.to_list(term), found)
+  defp texts(_term, found), do: found
 
   @doc """
   What a run that waits holds where it stands: the parts that were counted when

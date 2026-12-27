@@ -11,6 +11,7 @@ defmodule Ampule.Runner.Server do
   use GenServer
 
   alias Ampule.Error
+  alias Ampule.Program
   alias Ampule.Report
   alias Ampule.Request
   alias Ampule.Runner.Programs
@@ -49,11 +50,16 @@ defmodule Ampule.Runner.Server do
     reason: nil
   ]
 
-  @typedoc "How a run starts: with a run, with the error of one that cannot start, or with a snapshot."
+  @typedoc ~S"""
+  How a run starts: with a run, which has its program, or with a snapshot and
+  the program that it is a run of. A run that cannot start has the error that
+  it ends with, or why its snapshot is refused, and its program without the
+  code: nothing runs it.
+  """
   @type job ::
           {:run, Ampule.Run.t()}
-          | {:failed, Error.t()}
-          | {:load, snapshot :: binary, key :: binary | nil, limits :: keyword}
+          | {:load, snapshot :: binary, Program.t(), key :: binary | nil, limits :: keyword}
+          | {:failed, Error.t() | {:snapshot, :out_of_memory}, Program.t()}
 
   @typedoc "The settings of a runner, from the options of Ampule.Runner.start_link/3."
   @type config :: %{
@@ -69,10 +75,9 @@ defmodule Ampule.Runner.Server do
   # ------------------------------------------------------------ starting
 
   @impl true
-  def init({module, arg, program, job, config, metadata}) do
+  def init({module, arg, job, config, metadata}) do
     Process.flag(:trap_exit, true)
-    :ok = Programs.claim(program)
-    program = Programs.share(program)
+    {program, job} = taken(job, config.memory)
 
     case module.init(arg) do
       {:ok, host} ->
@@ -97,6 +102,67 @@ defmodule Ampule.Runner.Server do
     end
   end
 
+  @doc false
+  # A program that the shared storage has no room for is copied into the runner
+  # and into the worker. Where one copy is larger than the worker may be, the
+  # run cannot work, so nothing is copied: the runner gets the program without
+  # its code, and the run ends as one that the worker had no memory for. Once,
+  # the copies were made before the limit of the worker was looked at, and with
+  # a program of 269 MB as a copy the VM held 1.3 GB more for a moment.
+  @spec fitting(job, Programs.placed(), pos_integer) :: job
+  def fitting({:failed, _why, _program} = job, _placed, _memory), do: job
+
+  def fitting(job, {:copied, program, bytes}, memory) when bytes > memory do
+    why =
+      case job do
+        {:run, _run} -> too_large(bytes, memory)
+        {:load, _snapshot, _program, _key, _limits} -> {:snapshot, :out_of_memory}
+      end
+
+    {:failed, why, Program.without_code(program)}
+  end
+
+  def fitting(job, _placed, _memory), do: job
+
+  defp too_large(bytes, memory) do
+    message =
+      "the program of the run takes #{bytes} bytes as a copy, which is more than the " <>
+        "#{memory} bytes that the process of a run may have, and the storage that the " <>
+        "runners share had no room for it"
+
+    report = %Report{kind: :error, message: message}
+    %Error{reason: :out_of_memory, message: message, report: report}
+  end
+
+  # The program of the run and how the run starts. The program is the one of
+  # the shared storage when the storage has it or has room for it, and the run
+  # then has that one as well: neither process holds a copy.
+  #
+  # A run that cannot start has its program without the code, which is neither
+  # claimed nor stored: the storage would have it in the place of the program.
+  defp taken({:failed, why, program}, _memory), do: {program, {:failed, why}}
+
+  defp taken(job, memory) do
+    :ok = job |> program_of() |> Programs.claim()
+    placed = job |> program_of() |> Programs.place()
+
+    # The storage can have lost the program since the runner was started.
+    case fitting(job, placed, memory) do
+      {:failed, why, program} ->
+        :ok = Programs.release()
+        {program, {:failed, why}}
+
+      {:run, run} ->
+        {elem(placed, 1), {:run, %{run | program: elem(placed, 1)}}}
+
+      {:load, snapshot, _program, key, limits} ->
+        {elem(placed, 1), {:load, snapshot, key, limits}}
+    end
+  end
+
+  defp program_of({:run, run}), do: run.program
+  defp program_of({:load, _snapshot, program, _key, _limits}), do: program
+
   defp begin({:run, run}, state) do
     state = hire(%{state | limits: run.limits}, {:run, run})
     emit(state, [:start], %{system_time: System.system_time()}, %{snapshot: false})
@@ -105,10 +171,15 @@ defmodule Ampule.Runner.Server do
 
   # A run that cannot start has no worker. The host hears of it like of any
   # other run that ended with an error.
-  defp begin({:failed, error}, state) do
+  defp begin({:failed, %Error{} = error}, state) do
     emit(state, [:start], %{system_time: System.system_time()}, %{snapshot: false})
     {:ok, %{state | limits: state.program.dialect.limits}, {:continue, {:failed, error}}}
   end
+
+  # The storage had no room for the program, and a copy of it is larger than the
+  # worker may be: the snapshot is refused like one that the worker had no
+  # memory to read.
+  defp begin({:failed, {:snapshot, why}}, state), do: refused(state, why)
 
   # The snapshot is read in the worker, under its limit on memory, and the one
   # who starts the runner waits for it: a snapshot that is no run of this
@@ -507,7 +578,7 @@ defmodule Ampule.Runner.Server do
   def handle_call({:door, :signal}, _from, state),
     do: {:reply, {:ok, state.program.id, state.limits}, state}
 
-  def handle_call(:program, _from, state), do: {:reply, {:ok, state.program}, state}
+  def handle_call(:door, _from, state), do: {:reply, {:ok, Ampule.door(state.program)}, state}
 
   def handle_call({:reply, id, admitted}, _from, state) do
     if waits_for?(state, id),

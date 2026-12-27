@@ -870,6 +870,14 @@ defmodule Ampule.Program do
   end
 
   @doc false
+  # The program without its code: what it is known by, its dialect and what the
+  # dialect shares. A runner holds this for a run that cannot start because its
+  # program is too large to hand over, and nothing runs it.
+  @spec without_code(t) :: t
+  def without_code(%__MODULE__{code: {_nodes, _functions, _layout, shared, _tables}} = program),
+    do: %{program | code: {{}, {}, {0, 0, [], [], [], []}, shared, {{}, {}, {}}}, debug: %{}}
+
+  @doc false
   @spec debug(t) :: map
   def debug(%__MODULE__{debug: debug}), do: debug
 

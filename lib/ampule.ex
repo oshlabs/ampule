@@ -983,15 +983,29 @@ defmodule Ampule do
     answered(waiting!(run, "resume"), admit(run.program, run.limits, answer), slice)
   end
 
+  @typedoc false
+  @type door :: {names :: map, Dialect.t()}
+
   @doc false
   # What the door makes of a value of the host, for a run of this program with
   # these limits: the value as a script holds it and the number of its parts, or
   # why it is refused. The runner asks this in the process that has the value, so
   # that a value of any size is measured before it is sent to another process.
-  @spec admit(Program.t(), Limits.t(), term) ::
+  @spec admit(Program.t() | door, Limits.t(), term) ::
           {:ok, term, non_neg_integer} | {:error, Door.refusal()}
   def admit(%Program{} = program, %Limits{} = limits, value),
     do: Door.admit(value, elem(Program.code(program), 3), limits)
+
+  def admit({names, %Dialect{}}, %Limits{} = limits, value) when is_map(names),
+    do: Door.admit(value, names, limits)
+
+  @doc false
+  # What admit/3 and declared!/2 need of a program: what its dialect shares, and
+  # the dialect. A runner whose program is not in the shared storage hands this
+  # to a process that has an answer or an event. The program would be copied
+  # for every answer, and can be megabytes: 8.3 ms an answer for one of 20 MB.
+  @spec door(Program.t()) :: door
+  def door(%Program{dialect: dialect} = program), do: {elem(Program.code(program), 3), dialect}
 
   @doc false
   # resume/3 with an answer that admit/3 has seen already.
@@ -1114,9 +1128,12 @@ defmodule Ampule do
   @doc false
   # Raises for an event that the dialect of the program does not have, as
   # signal/4 does. The runner asks this in the process that sends the event.
-  @spec declared!(Program.t(), atom) :: :ok
-  def declared!(%Program{} = program, event) when is_atom(event) do
-    _type = event!(program.dialect, event)
+  @spec declared!(Program.t() | door, atom) :: :ok
+  def declared!(%Program{dialect: dialect}, event) when is_atom(event),
+    do: declared!({%{}, dialect}, event)
+
+  def declared!({_names, %Dialect{} = dialect}, event) when is_atom(event) do
+    _type = event!(dialect, event)
     :ok
   end
 

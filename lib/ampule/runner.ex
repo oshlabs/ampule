@@ -71,11 +71,19 @@ defmodule Ampule.Runner do
 
       config :ampule, shared_bytes: 512 * 1024 * 1024, shared_programs: 50_000
 
+  A program counts there as the bytes of a copy of it and the bytes of its texts,
+  which is what it takes, or a little more.
+
   A program that there is no room for is not stored. Its runs do what the others do,
-  and each of them has a copy of the program in its two processes: the copy of the
-  worker counts towards `:memory`, and every answer to the run takes the time of a
-  copy. That happens to a host that has more programs with a run than fit, or that
-  makes programs faster than they are taken out. A program is on its way out when it
+  and each of them has a copy of the program in its two processes. The copy of the
+  worker counts towards `:memory`. A run whose program is larger as a copy than
+  `:memory` allows cannot work, so nothing is copied for it: the run ends with the
+  error `:out_of_memory` as soon as its runner has started, and a snapshot of such a
+  program is refused with `{:snapshot, :out_of_memory}`.
+
+  A program is not stored for a host that has more programs with a run than fit, or
+  that makes programs faster than they are taken out. The room is one for all the
+  runners of the VM, and who comes first has it. A program is on its way out when it
   has had no run for a minute or two, and the programs on their way out go one at a
   time, a second apart: taking one out makes the VM look through the memory of every
   process, which is 0.2 ms of processor time for each megabyte that the processes
@@ -471,9 +479,13 @@ defmodule Ampule.Runner do
     }
 
     metadata = metadata!(opts[:metadata])
-    shared = Programs.share(program)
-    job = job!(shared, opts, given)
-    apply(GenServer, how, [Server, {module, arg, shared, job, config, metadata}, server])
+    placed = Programs.place(program)
+
+    # The runner is handed the program once: inside the run, when there is one.
+    # A program that the storage has no room for is copied on its way there, so
+    # one that is too large for the worker does not go.
+    job = placed |> elem(1) |> job!(opts, given) |> Server.fitting(placed, config.memory)
+    apply(GenServer, how, [Server, {module, arg, job, config, metadata}, server])
   end
 
   defp program!(%Program{} = program), do: program
@@ -515,7 +527,10 @@ defmodule Ampule.Runner do
   defp job!(program, opts, given) do
     case opts[:snapshot] do
       nil ->
-        started(Ampule.start(program, Keyword.take(opts, [:context, :entry, :limits])))
+        case Ampule.start(program, Keyword.take(opts, [:context, :entry, :limits])) do
+          {:ok, run} -> {:run, run}
+          {:error, %Error{} = error, _run} -> {:failed, error, Program.without_code(program)}
+        end
 
       snapshot when is_binary(snapshot) ->
         fresh = Enum.find([:context, :entry], &(&1 in given))
@@ -529,7 +544,7 @@ defmodule Ampule.Runner do
         # A mistake in the limits is one of the host, whatever the snapshot holds.
         _checked = Ampule.Limits.new(opts[:limits])
         key = key!(:verify, opts[:verify]) || key!(:sign, opts[:sign])
-        {:load, snapshot, key, opts[:limits]}
+        {:load, snapshot, program, key, opts[:limits]}
 
       other ->
         raise ArgumentError,
@@ -537,9 +552,6 @@ defmodule Ampule.Runner do
                 "got: #{shown(other)}"
     end
   end
-
-  defp started({:ok, run}), do: {:run, run}
-  defp started({:error, %Error{} = error, _run}), do: {:failed, error}
 
   defp whole!(_option, value, least) when is_integer(value) and value >= least, do: value
 
@@ -636,8 +648,8 @@ defmodule Ampule.Runner do
   @spec reply(runner, pos_integer, term) :: :ok | {:error, :not_waiting | :not_running}
   def reply(runner, request_id, answer) when is_integer(request_id) do
     with {:ok, id, limits} <- call(runner, {:door, :reply, request_id}),
-         {:ok, program} <- program(runner, id) do
-      call(runner, {:reply, request_id, Ampule.admit(program, limits, answer)})
+         {:ok, door} <- door(runner, id) do
+      call(runner, {:reply, request_id, Ampule.admit(door, limits, answer)})
     end
   end
 
@@ -702,9 +714,9 @@ defmodule Ampule.Runner do
   @spec signal(runner, atom, term) :: :ok | {:error, :full | :not_running}
   def signal(runner, event, value \\ nil) when is_atom(event) do
     with {:ok, id, limits} <- call(runner, {:door, :signal}),
-         {:ok, program} <- program(runner, id) do
-      :ok = Ampule.declared!(program, event)
-      call(runner, {:signal, event, Ampule.admit(program, limits, value)})
+         {:ok, door} <- door(runner, id) do
+      :ok = Ampule.declared!(door, event)
+      call(runner, {:signal, event, Ampule.admit(door, limits, value)})
     end
   end
 
@@ -828,13 +840,15 @@ defmodule Ampule.Runner do
           | {:error, :not_running}
   def info(runner), do: call(runner, :info)
 
-  # The program of a runner, to check a value against. It comes from the shared
-  # storage, where it costs nothing, and from the runner itself should the
-  # storage not have it.
-  defp program(runner, id) do
+  # What a value is checked against: what the dialect of the program of a
+  # runner shares, and the dialect. It comes from the program in the shared
+  # storage, where it costs nothing. Should the storage not have the program,
+  # the runner is asked for these two, and not for the program, which it would
+  # have to copy for every answer.
+  defp door(runner, id) do
     case Programs.fetch(id) do
-      %Program{} = program -> {:ok, program}
-      nil -> call(runner, :program)
+      %Program{} = program -> {:ok, Ampule.door(program)}
+      nil -> call(runner, :door)
     end
   end
 
