@@ -100,6 +100,107 @@ defmodule Ampule.Syntax do
     end
   end
 
+  # Elixir's parser takes memory that is many times the size of the text. Measured
+  # with the limit below as the memory of a process, the worst text that parses
+  # needed 896 bytes for each of its bytes, and the worst that does not, a row of
+  # one operator such as "-" or "^", 1,920. The time was 394 ms at the most, for
+  # a text of 262,144 bytes.
+  @read_base_bytes 16 * 1024 * 1024
+  @read_bytes_for_a_byte 1_536
+  @read_base_ms 5_000
+  @read_bytes_for_a_ms 50
+  @read_grace_ms 5_000
+
+  @doc ~S"""
+  Parses like `parse/3`, in a process of its own.
+
+  That process has a limit on its memory, which follows from the size of the
+  text, and a limit on its time. A text that needs more than either is refused
+  with a message, like a text with a mistake in it. So the process that compiles
+  a script does not get the memory that parsing takes, and no text can make it
+  take more than the limit says.
+
+  The two limits can be given, as `bytes: n` and `ms: n`. That is for the tests,
+  which could not reach them otherwise without a text of the largest size.
+  """
+  @spec read(binary, Limits.t(), String.t(), bytes: pos_integer, ms: non_neg_integer) ::
+          {:ok, [form]} | {:error, {position | nil, String.t(), String.t() | nil}}
+  def read(source, %Limits{} = limits, what \\ "script", room \\ [])
+      when is_binary(source) and is_list(room) do
+    if byte_size(source) > limits.source_bytes do
+      parse(source, limits, what)
+    else
+      bytes = @read_base_bytes + @read_bytes_for_a_byte * byte_size(source)
+      ms = @read_base_ms + div(byte_size(source), @read_bytes_for_a_ms)
+      apart(source, limits, what, Keyword.get(room, :bytes, bytes), Keyword.get(room, :ms, ms))
+    end
+  end
+
+  defp apart(source, limits, what, bytes, ms) do
+    reply_to = Process.alias()
+
+    {pid, monitor} =
+      :erlang.spawn_opt(fn -> send(reply_to, {reply_to, parsed(source, limits, what)}) end, [
+        :monitor,
+        max_heap_size: %{
+          size: div(bytes, :erlang.system_info(:wordsize)),
+          kill: true,
+          error_logger: false,
+          include_shared_binaries: true
+        }
+      ])
+
+    result =
+      receive do
+        {^reply_to, result} ->
+          true = Process.demonitor(monitor, [:flush])
+          result
+
+        {:DOWN, ^monitor, :process, ^pid, :killed} ->
+          {:error, {nil, "the #{what} needs more memory to be read than its size allows", nil}}
+
+        {:DOWN, ^monitor, :process, ^pid, _reason} ->
+          unreadable(what)
+      after
+        ms ->
+          stop(pid, monitor)
+          {:error, {nil, "the #{what} takes too long to read", nil}}
+      end
+
+    # After this, an answer that is still on its way is dropped by the VM. One
+    # that arrived between the time limit and this line is taken out of the
+    # mailbox.
+    _ = Process.unalias(reply_to)
+
+    receive do
+      {^reply_to, _late} -> result
+    after
+      0 -> result
+    end
+  end
+
+  # parse/3 does not raise. Should it ever, what it raised could hold a large
+  # piece of the text, and must not become the reason that this process ends with.
+  defp parsed(source, limits, what) do
+    parse(source, limits, what)
+  catch
+    _kind, _reason -> unreadable(what)
+  end
+
+  defp unreadable(what), do: {:error, {nil, "the #{what} could not be read", nil}}
+
+  defp stop(pid, monitor) do
+    true = Process.exit(pid, :kill)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^pid, _reason} -> :ok
+    after
+      @read_grace_ms ->
+        true = Process.demonitor(monitor, [:flush])
+        :ok
+    end
+  end
+
   # The place of the first byte that is not text.
   defp first_invalid(source) do
     good =

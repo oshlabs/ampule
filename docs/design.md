@@ -885,7 +885,7 @@ Ampule cannot see what host code does with a value. These points stay with the d
 `Ampule.compile/3` takes the text of a script, a dialect and options, and goes through these stages.
 
 1. **Limits first.** The text must be within the size limit (262,144 bytes in the trial, for a script and its modules together) and must be valid UTF-8. For invalid text the error gives the line and column of the first wrong byte.
-2. **Parsing, in a process of its own** with a memory limit and a time limit. Elixir's parser is the first thing that touches the untrusted text, and it needs far more memory than the text is long.
+2. **Parsing, in a process of its own** with a memory limit and a time limit. Elixir's parser is the first thing that touches the untrusted text, and it needs far more memory than the text is long. As built, the process may take 16 MB and 1,536 bytes for each byte of the text, and 5 seconds and a millisecond for every 50 bytes. A text that needs more is refused with a diagnostic, like a text with a mistake in it: `the script needs more memory to be read than its size allows`, or `the script takes too long to read`. What comes back to the process that compiles is the syntax tree as Ampule reads it, and none of the memory that parsing took. **(B123)**
 3. **Script modules.** For every `import` and every call such as `Routing.target(x)`, the loader of the host is asked for the text, which goes through stages 1 and 2 as well, and then for the modules that this text names. The size limit counts the script and its modules together, and a script is built from 16 modules at the most. The text of a module must be one `defmodule` with the name that was asked for.
 4. **Compiling.** One walk over the syntax tree resolves every name: a variable becomes a numbered slot, a function an entry in the function table, a call becomes a command, an effect or a library function of the dialect, an atom takes its form (section 5.3). The same walk checks the features of the dialect, the fields of structs, the events and the context names, compiles regular expressions, marks calls in tail position, and notes the place in the text of every node it makes. The functions of the modules are compiled into the same table as those of the script, each with the imports of its own module, so a call into a module is a call like any other. **(B104)**
 5. **The result** is a program: a table of numbered nodes with everything resolved.
@@ -899,6 +899,7 @@ The options of `Ampule.compile/3` are `file:`, the name that diagnostics and rep
 **Measured.**
 
 - The parser needs roughly 250 to 500 times the size of the text in memory: 16 to 32 MB for a script of 64 KB, 64 to 128 MB for 240 KB. The longest parse over 47 hostile shapes of 240 KB took 187 ms.
+- As built, with the limit as the memory of the parsing process and large binaries counted: of 35 hostile shapes of 262,144 bytes, the worst that parses needed 896 bytes for each byte of the text, and the worst that does not, a row of one operator such as `-` or `^`, 1,920, which is 480 MB. The slowest took 394 ms. The syntax tree that comes back took up to 17 MB. A sum of 32,768 numbers is parsed by a process that may have 16 MB when the parsing is done elsewhere, and not when it parses itself. A script of 107 KB that is mostly comments is compiled by a process that may have 1 MB, and parsing it there takes more than 4 MB.
 - With `static_atoms_encoder` the parser raises instead of returning an error for invalid UTF-8 and while wording some syntax errors (1,500 of 20,000 random inputs). A second pass in which every name becomes one fixed atom yields the error with its position.
 - Of 30,000 random and damaged texts, 7,162 made the first trial compiler raise. In the last trial version none did: 29,222 were refused with a message, 718 compiled and ran, and 60 were refused only by a catch-all that says `this piece of syntax is not part of the language` with the position. The goal for the real compiler is that the catch-all is never reached.
 
@@ -909,6 +910,7 @@ A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use 
 | Part | Content |
 |---|---|
 | `hash` | the identity of the program (7.3) |
+| `id` | 32 bytes that cover all of the program, also what the hash leaves out (7.3) **(B124)** |
 | `dialect` | the dialect module it was compiled for |
 | `file` | the name that diagnostics and reports show for the script |
 | nodes, functions, entries, handlers | the code. Opaque to the host. Behind the functions of the script come those of the library that it uses and that are written in the script language (section 5.10), and the code says where they begin and what they are called. |
@@ -942,6 +944,7 @@ Loading a program is a border, like loading a snapshot (section 8.6). The binary
 - **Atoms are stored as names.** A stored program and a stored run keep every atom as its name and give it its form again when loaded. The vocabulary can therefore change between storing and loading.
 - **The compiler gives every atom as its name, and the hash is made of that form.** **(B14)** A last pass, linking, gives each name its form in the dialect of the program: the Elixir atom for a name in the vocabulary, a script atom for any other. The same script has the same hash in every dialect, and the code that is hashed holds no atom that comes from a script. Linking can be undone, which is how a program is stored. For that, `:nil`, `:true` and `:false` compile to the same code as `nil`, `true` and `false`, which they are in Elixir. **(B39)**
 - **The hash is a SHA-256** over the code in Erlang's external term format, with the version of that format fixed and with the version of the form of the code. The code holds tuples, lists, numbers, text and a fixed set of atoms. It holds no maps, because the order of a map in that format is not fixed. **(B5)**
+- **A program has an `id` as well. (B124)** Two programs with one hash do the same, and can differ in everything else: in their dialect, and with it in the code as it runs and in their limits, in the name of their file, and in the places and the names that their reports show. The `id` is a SHA-256 over the hash, the dialect, the file, what reports need and the list of script modules. Whoever keeps one copy of a program for many users of it, as the runner does (section 8.8), knows the program by its `id`. A stored run still names its program by the hash: it can go on with any program that does the same. Making the `id` took 1.7 µs for a script of 13 lines and 0.6 ms for one of 3,000 functions, 1.5% of what compiling them took, and 12 µs more for a dialect of 30 declarations.
 
 ### 7.4 Diagnostics
 
@@ -1112,7 +1115,7 @@ end
 | Event that carries a process identifier, or a list of 300,000 elements | refused |
 | 20,000 random scripts with two random handlers each, events at random waits, 8,395 handler runs | no exception, nothing stopped from outside, slowest run 32 ms |
 
-**Tested.** The library has the first row as the test of section 4, the fifth as a test with two Erlang VMs, with a call that rings in place of the review, the sixth as unit tests, and the last as a fuzz test (section 12.3). Holding an event while a run computes is a job of the runner, and handlers on the side come later, so the second, the third and the fourth row have no test yet.
+**Tested.** The library has the first row as the test of section 4, the fifth as a test with two Erlang VMs, with a call that rings in place of the review, the sixth as unit tests, and the last as a fuzz test (section 12.3). The second and the fourth row are tests of the runner (section 8.8), which holds an event while a run computes: an event that is held takes the next wait without the host being asked, and a run that is sent events without end is paused when the steps of its life are used up. Handlers on the side come later, so the third row has no test yet.
 
 ### 8.6 Snapshots
 
@@ -1192,7 +1195,7 @@ Things change while a run waits, sometimes for weeks. Each kind of change has it
 The functional interface is all a host needs in tests and in a notebook. In production a run needs an owner, and Ampule ships one: `Ampule.Runner`. **(P21)** It does six jobs.
 
 1. **It runs the interpreter in a process of its own** with a memory limit, so that the limit that kills can only hit that process.
-2. **It keeps the last stored state.** When the worker is killed, the run is reported as failed with the last known place. It is not started again by itself, because it would do the same again.
+2. **It keeps the last known place.** When the worker is killed, the run is reported as failed with the place where it last was seen. It is not started again by itself, because it would do the same again. The last stored state is with the host, which was handed it at the savepoint.
 3. **It is the watchdog.** A worker that does not report within a time limit, for instance because a command never returns, is killed.
 4. **It holds events** until the run waits. The queue has a maximum length.
 5. **It calls the host:** to perform an effect, to store a snapshot, and to tell how the run ended.
@@ -1200,7 +1203,7 @@ The functional interface is all a host needs in tests and in a notebook. In prod
 
 ```text
 supervisor of the host
-└── Ampule.Runner        one for each active run: the queue of events, the last snapshot, the timers
+└── Ampule.Runner        one for each active run: the state of the host, the queue of events, the watchdog
     └── worker           runs the interpreter under the memory limit
 ```
 
@@ -1234,17 +1237,65 @@ defmodule MyPBX.CallFlow do
 end
 ```
 
-The answer to a request that waits comes later through `Ampule.Runner.reply(runner, request_id, answer)`, and an event through `Ampule.Runner.signal(runner, :hangup, cause)`. The exact callbacks are settled when the runner is built. The jobs above and the rules below are fixed.
+The answer to a request that waits comes later through `Ampule.Runner.reply(runner, request_id, answer)`, and an event through `Ampule.Runner.signal(runner, :hangup, cause)`. The callbacks as they were built are in a table further down. The jobs above and the rules below were fixed before.
 
 - **A parked run needs no process.** After a savepoint the host can stop the runner, and start one again from the snapshot when the answer is there.
-- **The worker never ends with a reason that holds a value of the script** (rule 5 in section 9.8). The runner watches it with a monitor and reads only a fixed set of reasons.
+- **The worker never ends with a reason that holds a value of the script** (rule 5 in section 9.8). The runner reads only a fixed set of reasons. As built the two are linked, and the runner traps exits.
 - **Values are checked in the process that sends them.** `reply` and `signal` run the door in the calling process, so that an oversized value never reaches the mailbox of the runner.
-- **The program is not copied for every piece of work.** The runner keeps the programs that are in use in storage that all processes share (`:persistent_term`), and a worker lives as long as its run is active. Taking a program out of that storage makes the VM look through every process, so it is done seldom and for several programs at once.
+- **The program is not copied for every piece of work.** The runner keeps the programs that are in use in storage that all processes share (`:persistent_term`), and a worker lives as long as its run is active. Taking a program out of that storage makes the VM look through every process, so it is done seldom and for several programs at once. The storage has a bound, and a program that it has no room for is copied. **(B130)**
 - **How many runs are active at once is the host's decision.** An active run costs two processes. A parked run costs none.
 
 **Measured.** Starting a process for one resume and copying the program into it cost 5.5 µs for a program of 21 nodes, 33 µs for 609 nodes (58 KB in memory), 245 µs for 4,809 nodes (457 KB) and 1.1 ms for 19,209 nodes (1.8 MB). With the program in shared storage it cost 3 µs whatever the size. In the same process a resume costs 0.3 to 0.5 µs.
 
 **Not in the trial:** the runner as a module. The trial has its parts as test drivers: the process with a memory limit, the watchdog, the budget for the life of a run, the quotas and the queue of events.
+
+**The runner as built. (B125)** A module of the host has these callbacks. `use Ampule.Runner` makes it a child that a supervisor can start, with `restart: :temporary`.
+
+| Callback | It is given | It answers |
+|---|---|---|
+| `init/1` | the second argument of `start_link/3` | `{:ok, state}` or `{:stop, reason}`. A module that uses `Ampule.Runner` has one already: the argument is the state. |
+| `handle_effect/2` | the request | `{:reply, answer, state}`, `{:wait, state}`, `{:park, state}` or `{:stop, reason, state}` |
+| `handle_savepoint/2` | the run as a binary | `{:ok, state}` or `{:stop, reason, state}`. Optional: a run of a module without it is not written out at its savepoints. |
+| `handle_outcome/2` | `{:done, value}`, `{:error, error}`, `{:paused, :budget}` or `{:paused, {:quota, effect}}` | `{:stop, state}`, and for a run that is paused also `{:grant, grants, state}` with what `Ampule.grant/2` takes |
+| `handle_info/2` | a message that the runner does not know | `{:noreply, state}`, `{:reply, request_id, answer, state}`, `{:signal, event, value, state}`, `{:park, state}` or `{:stop, reason, state}`. Optional. |
+
+The functions are `start_link/3` and `start/3`, `reply/3`, `signal/3`, `park/2` and `info/1`. A start takes these options, and those of `GenServer.start_link/3`:
+
+| Option | Default | What it is |
+|---|---|---|
+| `:program` | must be given | the program of the run |
+| `:context`, `:entry`, `:limits` | | for a new run, as `Ampule.run/2` takes them |
+| `:snapshot` | | a run to take up, in place of the three before |
+| `:sign`, `:verify` | | the key that the runner signs its snapshots with, and the key that the snapshot of the start must be signed with |
+| `:memory` | 64 MB | the most that the worker may take (section 9.3) |
+| `:watchdog` | 2 s | how long the worker may work without a report, or `:infinity` |
+| `:slice` | 100,000 steps | after which a worker that is working reports. They take 2 to 3 ms. |
+| `:max_events` | 32 | the events that the runner holds for a run that is working |
+| `:metadata` | `%{}` | goes into every telemetry event |
+
+- **The worker holds the run, and the runner never does.** A run that is paused holds values that nobody has measured (rule 1 in section 9.8). The worker reports with small messages: that a slice is done, with the steps and the number of the node where the run stands; that the run waits, with the request, which has passed the door; that it has ended, with the value, which has passed the door, or with the error, which is text. The runner keeps the last place for the report of a run that it loses, and no state of the run. Whatever is raised in the worker is caught there and reported as one atom, the run ends with the error `:internal`, and the worker ends normally. The two are linked, so that neither outlives the other, and the runner traps exits.
+- **A run that is lost ends with one of three errors. (B126)** `:out_of_memory` when the worker was killed, `:stalled` when the watchdog ended it, and `:worker_failed` when it ended in any other way. Their report has the place where the run stood when its worker reported last, and no variables. The VM says `killed` for a worker that went over its limit, and says the same when another process kills it, so that is `:out_of_memory` as well. The watchdog is a timer of the runner that looks at the time of the last report. A run that waits is not watched.
+- **A snapshot of the start is read by the worker,** under its limit, and `start_link/3` waits for it. One that is no run of the program gives `{:error, {:snapshot, why}}` with the reason of `Ampule.load/3`, and no callback but `init/1` has run. A run that is taken up asks `handle_effect/2` again for the request that it waited for, with the same number. So a host that parks runs makes its effects safe to ask for twice.
+- **A savepoint comes before its effect.** At a wait for an effect with `savepoint: true` the worker writes the run out and sends the binary with its report. `handle_savepoint/2` is given it before `handle_effect/2` is asked, and before an event that the runner holds takes the wait. **(B127)** So what the host has stored is a run that waits for that request, whatever happens next.
+- **Parking.** `{:park, state}` from a callback ends the runner at once, and the run is what the host stored last. `park/2` asks from outside, for a run of any dialect: a run that waits is written out by its worker now, a run that is working when it next waits, and the caller gets the binary as the runner ends. A run that ends first gives `{:error, :ended}`. Events that the runner holds at that moment are not in the binary. They are lost with the runner, and telemetry tells of each.
+- **Events.** A run that waits takes an event at once, and its request is given up. No callback tells the host of that: the host gave the event itself, and the telemetry event of the effect ends with `answered: false`. **(B128)** A run that is working has its events held, 32 at the most, and `signal/3` gives `{:error, :full}` for one more. At the next wait the first of them takes it, and `handle_effect/2` is not asked for that request. An event that the run did not come to is reported by telemetry with `taken: false` when the runner ends.
+- **The door is in the process that sends.** `reply/3` and `signal/3` ask the runner which program and which limits the run has, read the program from the shared storage, check the value in their own process, and send the runner what the check gave: the value as a script holds it, or a refusal of a few words. A value that is refused ends the run with `:bad_answer` or `:bad_event`, as it does with the functions of `Ampule`. What a callback answers is checked in the runner, where it already is.
+- **A runner that is gone gives `{:error, :not_running}`.** `reply/3`, `signal/3`, `park/2` and `info/1` do not exit for it: an answer that comes after a call was hung up is no mistake of the host.
+- **Other messages.** With `handle_info/2` the host is given what the runner is sent, such as the result of work that `handle_effect/2` started or a timer for a deadline, and the exits of the processes that the runner is linked to. Without it, such an exit ends the runner unless its reason is `:normal`, and any other message is logged and dropped.
+- **A run that waits gives its memory back.** A runner hibernates after a second without a message, and a worker that has waited for a second collects its garbage.
+- **Telemetry.** `[:ampule, :runner, :start]` and `[:ampule, :runner, :stop]`, with how the run ended and its steps; `[:ampule, :runner, :effect, :start]` and `[:ampule, :runner, :effect, :stop]`; `[:ampule, :runner, :savepoint]` with the bytes; `[:ampule, :runner, :event]` with how long the event was held and whether it was taken. The metadata has the runner, the module of the host, the hash of the program and what `:metadata` gave. The page of `Ampule.Runner` has the table.
+
+**The storage of programs, as built. (B129, B130)** Ampule is an OTP application with one process, which owns a small ETS table: a row for each runner with the `id` of its program (section 7.3), and a row for each program that is stored. A runner that starts puts its program into `:persistent_term` under that `id` unless it is there already, and works with the stored one from then on. The worker is started with it, and `reply/3` and `signal/3` read it, so no process has a copy. The process looks through the table once a minute. A program that had no runner at two looks in a row is taken out.
+
+The room of that storage is bounded, because the room of the VM for it is. The VM keeps such terms in an area of a fixed size, 1 GB unless it is started with another (`+MIscs`), and a VM whose area is full ends: `literal_alloc: Cannot allocate 1048576 bytes of memory (of type "literal")`. A first version of the storage had no bound, and the fuzz test of the runner ended its VM that way, with some 6,000 programs in 39 seconds. A program that is taken out is freed some time after `:persistent_term.erase/1` has returned, when the VM has gone through its processes. So the process that owns the table gives out the room as well. A program is stored when the bytes of the stored programs, of those that were taken out at the last look, and its own are within 256 MB, or within what the host sets with `config :ampule, shared_bytes:`, and when the area of the VM stays half empty. A program without room is not stored. Its runner and its worker then have a copy each, the run works as any other, the event `[:ampule, :programs, :full]` tells of it, and the next look comes within a second.
+
+**Measured, as built** (`bench/runner_bench.exs` for the runs).
+
+- A program of 18,002 nodes takes 1.75 MB. Putting it into the storage took 0.7 to 1.0 ms. Sending it to another process from there took under a microsecond and left the heap of that process at 1,864 bytes. Sending a copy took 1.1 ms and 2.5 MB.
+- Taking a program out while 200 processes had it copied it into each of them: 196 MB. That is why a program stays while it has a runner. An erase with 20,200 processes alive took 0.6 ms. 150 programs of 2.4 MB each, taken out among 2,000 idle processes, were freed 200 ms later. What the VM says about its area with `:erlang.system_info({:allocator, :erts_mmap})` is counted in pieces of about 10 MB.
+- 10,000 runs that wait for an answer: 13 to 17 µs to start each, 20.5 KB of memory for a run that has just come to its wait, and 8.5 KB two seconds later, for both processes together. The numbers are the same for a program of 15,046 nodes, which takes 2 MB. 40,000 runs, started by 16 processes, all waited after 66 to 69 ms.
+- From the answer to the end of such a run: 8.4 to 9.4 µs. `1 + 2` in a runner took 8.3 µs, and 0.61 µs with `Ampule.run/2`. A call of a dialplan that is started, answered and over took 20.9 µs.
+- A script that builds a list without end, and a command that takes 100 MB, ended as `:out_of_memory` within 342 ms at the most. The VM grew by 17 MB at the most under a limit of 16 MB, and by 70 MB under 64 MB.
 
 ## 9. Limits and safety
 
@@ -1378,6 +1429,8 @@ Further rules:
 | Feature on, 100 GB | refused before allocating |
 | Size computed while running, or hidden behind a function and arithmetic | refused before allocating |
 | `<<258::size(16)>>` | returns `<<1, 2>>` |
+
+**As built,** the worker of a runner has this limit as its option `:memory`, 64 MB by default, with large binaries counted (section 8.8). A script that builds a list without end and a command that takes 100 MB both ended as a run with the error `:out_of_memory`, within a third of a second, and the VM grew by 17 MB at the most under a limit of 16 MB. The process that parses a text has a limit of its own (section 7.1).
 
 **Known gap.** There is no graceful limit yet on the total memory that a run holds while it computes between two waits. The process limit covers that case by killing. Section 14 lists it.
 
@@ -1575,6 +1628,7 @@ The result of a replacement is put together in one text, whose size is worked ou
 | ETS memory | Not counted by the process limit. Commands must not fill tables with values from scripts (section 6.12). |
 | Logs, metrics, storage | Reached only through effects, which have quotas. |
 | The mailbox of the runner | The queue of events has a maximum length, and values are checked before they are sent (section 8.8). |
+| The area of the VM for terms that all processes share | The programs of runners are kept there, and the VM ends when it is full. A script cannot make a program: the host compiles. The storage still has a bound, 256 MB and half of the area at the most, because a host can compile a text for every request, and a program that it has no room for is copied (section 8.8). **(B130)** |
 
 Not examined yet: attacks through hash collisions in maps, and the timers that a host keeps for waiting runs. The written threat model of the plan goes through the resources of the VM one by one.
 
@@ -1587,8 +1641,8 @@ Each limit is a field of `%Ampule.Limits{}`. A dialect sets the limits for its r
 | Size of a script with its modules | compile error | 262,144 bytes |
 | Number of script modules | compile error | 16. As built this is a fixed number and no field of the limits. **(B107)** |
 | Regular expression: length, instructions, repeat count | compile error | 256 bytes; 5,000; 1,000. As built there is one more, 20,000 instructions for all the patterns of a program, and none of the four is a field. **(B115)** |
-| Memory and time of the compiling process | compile error | not in the trial |
-| Steps of one call | paused, `:slice` | 1,000 to 100,000 |
+| Memory and time of the compiling process | compile error | not in the trial. As built, for the process that parses: 16 MB and 1,536 bytes for each byte of the text, and 5 s and a millisecond for every 50 bytes. Not fields. **(B123)** |
+| Steps of one call | paused, `:slice` | 1,000 to 100,000. In a runner: its option `:slice`, 100,000. |
 | Steps of the life of a run | paused, `:budget` | 1,000,000 to 2,000,000 |
 | Quota of an effect | paused, `{:quota, name}` | 30 to 50 |
 | Depth of calls | script error | 10,000 |
@@ -1601,9 +1655,10 @@ Each limit is a field of `%Ampule.Limits{}`. A dialect sets the limits for its r
 | Bytes of one character, for the functions that count characters | script error | 4,096. Not a field. |
 | Text that one call of `Regex` gives, all of its pieces together | script error, before allocating | the size of one value: 1 MB **(B118)** |
 | Work of one piece of a search for a regular expression | the search goes on in the next step | 16,384 steps. Not a field. **(B113)** |
-| Memory of the worker process | worker killed, run failed | 8 MB and 32 MB. With the library: 64 MB or more (section 9.3). |
-| Time without a report from the worker | worker killed, run failed | 2 s |
-| Events held for a run | the event is refused | not in the trial |
+| Memory of the worker process | worker killed, run failed with `:out_of_memory` | 8 MB and 32 MB. With the library: 64 MB or more (section 9.3). As built: the option `:memory` of a runner, 64 MB. |
+| Time without a report from the worker | worker killed, run failed with `:stalled` | 2 s. As built: the option `:watchdog` of a runner. |
+| Events held for a run | the event is refused | not in the trial. As built: the option `:max_events` of a runner, 32. |
+| Programs that the runners share | the program is copied for its runs | not in the trial. As built: 256 MB, or `config :ampule, shared_bytes:`. **(B130)** |
 
 The fields that exist so far are `source_bytes`, `run_steps`, `call_depth`, `value_bytes`, `integer_bits`, `compare_parts` and `value_parts`. Their defaults are the trial values: 262,144 bytes, 1,000,000 steps, 10,000 calls, 1,048,576 bytes, 1024 bits, 300,000 parts and 100,000 parts. The steps of one call are not a field: each call is given them with `steps:`.
 
@@ -1870,17 +1925,17 @@ Elixir stays ahead in the last three rows. Warnings and several errors are plann
 |---|---|
 | `Ampule` | Compiling and running: `compile/3`, `run/2`, `resume/3`, `signal/4`, `continue/2`, `grant/2`, `where/1`, `dump/2`, `load/3`, `drive/3`, `eval/2` |
 | `Ampule.Dialect` | `use Ampule.Dialect` and its declarations, the struct that describes a dialect, `reference/1` |
-| `Ampule.Program` | A compiled script: `dump/1`, `load/3`, `entries/1` |
+| `Ampule.Program` | A compiled script, with its `hash` and its `id`: `dump/1`, `load/3`, `entries/1` |
 | `Ampule.Run` | The state of a run |
 | `Ampule.Request` | What a script asks of the host |
 | `Ampule.Error`, `Ampule.Report` | An error of a run, and the report that describes a place in a run: `Ampule.Report.format/2` |
 | `Ampule.Diagnostic` | A finding of the compiler: `format/1` |
 | `Ampule.Limits` | The limits of section 9.7: `new/1`, `merge/2`, `ceiling/1`, `valid?/1` |
 | `Ampule.Symbol` | A script atom as host code sees it |
-| `Ampule.Runner` | The process that owns a run (section 8.8) |
+| `Ampule.Runner` | The process that owns a run (section 8.8): `use Ampule.Runner` and its callbacks, `start_link/3`, `start/3`, `reply/3`, `signal/3`, `park/2`, `info/1` |
 | `Ampule.Regex` | The guarded regular expressions for commands (section 9.5): `match/3`, `run/3`, `named_captures/3`, `scan/3` |
 
-Everything else is internal and has `@moduledoc false`: the reader of Elixir's syntax tree, the compiler, the machine, the door, the library and the matcher for regular expressions.
+Everything else is internal and has `@moduledoc false`: the reader of Elixir's syntax tree, the compiler, the machine, the door, the library, the matcher for regular expressions, the worker of a runner, the storage of programs and the application that starts it.
 
 ### 11.2 Types and functions
 
@@ -2006,13 +2061,71 @@ defmodule Ampule.Regex do
           {:ok, %{String.t() => binary} | nil} | {:error, reason}
   @spec scan(Regex.t(), binary, [option]) :: {:ok, [[binary]]} | {:error, reason}
 end
+
+defmodule Ampule.Runner do
+  @type runner :: GenServer.server()
+  @type state :: term
+  @type outcome ::
+          {:done, term}
+          | {:error, Ampule.Error.t()}
+          | {:paused, :budget | {:quota, effect :: atom}}
+
+  @type option ::
+          {:program, Ampule.Program.t()}
+          | {:context, map | keyword}
+          | {:entry, term}
+          | {:limits, keyword}
+          | {:snapshot, binary}
+          | {:sign, binary}
+          | {:verify, binary}
+          | {:memory, pos_integer}
+          | {:watchdog, pos_integer | :infinity}
+          | {:slice, pos_integer}
+          | {:max_events, non_neg_integer}
+          | {:metadata, map}
+          | GenServer.option()
+
+  @type on_start :: {:ok, pid} | :ignore | {:error, {:already_started, pid} | term}
+
+  @callback init(arg :: term) :: {:ok, state} | {:stop, reason :: term}
+  @callback handle_effect(Ampule.Request.t(), state) ::
+              {:reply, answer :: term, state}
+              | {:wait, state}
+              | {:park, state}
+              | {:stop, reason :: term, state}
+  @callback handle_savepoint(snapshot :: binary, state) ::
+              {:ok, state} | {:stop, reason :: term, state}
+  @callback handle_outcome(outcome, state) :: {:stop, state} | {:grant, keyword, state}
+  @callback handle_info(message :: term, state) ::
+              {:noreply, state}
+              | {:reply, request_id :: pos_integer, answer :: term, state}
+              | {:signal, event :: atom, value :: term, state}
+              | {:park, state}
+              | {:stop, reason :: term, state}
+  @optional_callbacks handle_savepoint: 2, handle_info: 2
+
+  @spec start_link(module, term, [option]) :: on_start
+  @spec start(module, term, [option]) :: on_start
+  @spec reply(runner, pos_integer, term) :: :ok | {:error, :not_waiting | :not_running}
+  @spec signal(runner, atom, term) :: :ok | {:error, :full | :not_running}
+  @spec park(runner, timeout) :: {:ok, binary} | {:error, :ended | :not_running}
+  @spec info(runner) ::
+          %{
+            status: :working | :waiting,
+            request: Ampule.Request.t() | nil,
+            steps: non_neg_integer,
+            events: non_neg_integer,
+            program: binary
+          }
+          | {:error, :not_running}
+end
 ```
 
 `Ampule.eval/2` runs a script in the default dialect. Its option `enable:` switches features on that the default dialect has switched off, as in `Ampule.eval(script, enable: [:regex])`. **(B121)**
 
 The structs `Ampule.Program`, `Ampule.Report`, `Ampule.Limits` and `Ampule.Dialect` are described in sections 7.2, 10.3, 9.7 and 6.11.
 
-`Ampule.Error` is an exception, so a host can raise it and `Exception.message/1` works on it.
+`Ampule.Error` is an exception, so a host can raise it and `Exception.message/1` works on it. A run in a runner can end with three reasons that the functions of `Ampule` never give: `:out_of_memory`, `:stalled` and `:worker_failed` (section 8.8). **(B126)**
 
 ### 11.3 Rules of the interface
 
@@ -2020,6 +2133,8 @@ The structs `Ampule.Program`, `Ampule.Report`, `Ampule.Limits` and `Ampule.Diale
 - **No public function raises because of something a script does.** Raising is for misuse by the host (section 8.2).
 - **`inspect` shows no value of a script.** A run, a program and a function value have `Inspect` implementations of their own, such as `#Ampule.Run<paused, 50 steps>`. Whatever options `inspect` is given, and whatever a log line or a crash report prints, nothing that a script holds is walked or shown (rule 14 in section 9.8). **(B11)**
 - **The functions of `Ampule` start no process,** with one exception: `compile/3` parses in a process of its own (section 7.1).
+- **Ampule is an OTP application with one process,** which gives out the room for the programs that runners share (section 8.8). It has nothing to do for a host without a runner. Its one setting is `config :ampule, shared_bytes:`, the most that those programs take together. **(B129)**
+- **A function of `Ampule.Runner` does not exit because a runner is gone.** It gives `{:error, :not_running}`. What a callback gives back in a form that it cannot have raises `ArgumentError` in the runner, with a message that names the callback and the forms that it has.
 - **`Ampule.eval/2` is the bare language for a text from a stranger. (P16)** `Ampule.eval("@price * 1.21", context: %{price: 100})` returns `{:ok, 121.0}`. Without a dialect, the names of the context are those of the `context:` option. With the option `dialect:` the text is run in that dialect. A script that asks for an effect in it ends with an error, because nobody answers. A script that uses up the steps of its run gives an error with the reason `:out_of_steps`, whose report says where the script was. **(B27)** It is the shortest way to show the library, and most doctests use it.
 
 ## 12. Documentation, demo and testing
@@ -2070,6 +2185,7 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   | Error reports | 40,000 scripts |
   | Stored runs and stored programs that somebody changed | not in the trial |
   | Regular expressions against the BEAM's engine | 28,387 pairs of pattern and text. As built: see below. |
+  | A runner against the functions of `Ampule` | not in the trial. As built: see below. |
 
   A fuzz test passes when there is no exception, no internal error, nothing stopped from outside by the memory limit or the watchdog, every call of bounded steps within a time limit, no atom made from script text, every report small and with a place, and no broken value handed to the host.
 
@@ -2095,6 +2211,15 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   The generators of the other fuzz tests write regular expressions into their scripts: tests with `=~`, the functions of `Regex` and of `String` with 14 patterns, long searches, calls that are refused for their size, and a regular expression where none can stand. So they are in the scripts that are compared with Elixir, stored at every stop, and changed where they are stored, where a run can be in the middle of a search. The test of atoms has a name of its own choosing as the name of a group, as a modifier, as an option and in every place of a pattern where a name can stand.
 
   Nine mistakes were planted in the matcher: the order of two ways swapped, `$` at the wrong place before a last line feed, a match that took nothing counted twice, a search that forgets its best match when it goes on, threads that are not folded, the place between a carriage return and a line feed, a dot that takes a line feed, a character of three bytes counted as two, and a byte beyond ASCII as part of a word. The short run of every build found seven of them. The one about the carriage return was found at 30 times the size, and is found by `mix fuzz`. The threads that are not folded were found by a test with fixed patterns in the same file, as a process that ran out of the memory it was given. The unit tests had missed two of the nine, and have trials for them now. The fuzz test also found a mistake that was not planted, in the guard for commands and in the test's own comparison: Erlang's function fails with an error of its own when the engine gives up at a later match of a search for all of them (section 9.5). And a long run of the fuzz test of the library found one from milestone 7: `String.duplicate/2` of an empty text with a count of 2 to the power of 64 or more passed every check of its size, and Elixir's function then raised inside the interpreter. It is a script error now.
+  **The tests of the runner, as built. (B131)** The unit tests drive a runner with a module of the tests whose callbacks do what a test hands them as functions, and which tells the test of every call. They hold a runner to the sentences of section 8.8 one by one: what each callback can answer, and what a wrong answer raises; an event for a run that waits, one that is held, the order of several, one too many, and events without end against a budget; the savepoint before its effect, with its signature; parking from a callback and from outside, while the run waits and while it works; a grant; the three errors of a lost run with their reports; what arrives in the mailbox of the runner for an answer and for an event that no script can hold; a runner under a supervisor; every telemetry event. The memory bombs are a script that builds a list without end and commands that take a large binary and a long list, in a worker of 16 MB, and the test run has a limit of the operating system.
+
+  The storage of programs has tests that are not run beside others, because they look at what the whole VM has stored: a program is stored once for all its runs and taken out at the second look; one that is used again in between stays; a storage without room stores nothing, tells of it, and its runs work; 150 programs never take more than a bound of 2 MB; a look within a second makes room. The tests of reading a text hold a process of 16 MB that parses a long sum by itself and is killed against one that lets the text be read for it, and compile a script and a module of 2,500 lines of comments in a process of 2 MB.
+
+  **The fuzz test of the runner** has the functions of `Ampule` as its model. For a random script, or a script of blocks, under random limits, with a random number of steps for a slice and a random list of moves of the host, which at each wait answers, sends an event, or answers and sends an event that the runner must hold, the model says with `run/2`, `resume/3`, `signal/4`, `continue/2` and `grant/2` how the run goes. A runner is then held to it. It ends in the same way, with the same value, or the same error and report, after the same number of steps. It asks the host for the same requests in the same order, and pauses for the same budgets. The binary of each savepoint, and that of a run that is parked, is the run of the model at that wait. The telemetry events come in order and in the right number. A second runner that takes the run up from a savepoint ends as the first did. Two runs are compared by what can be seen of them, where they stand, their requests, quotas and limits, and how they go on after one more answer, and not with `==`: a run that was advanced in slices differs from one that was advanced in one call in a number that only the next call reads.
+
+  Fifteen mistakes were planted in the runner, one at a time: events that are held and never told, events taken last in first out, one event too many held, an event held for a run that waits, no snapshot at a savepoint that an event takes, the host asked before the run is handed over at a savepoint, a grant given twice, the steps of a finished run not kept, a request that an event takes left open in telemetry, a parked run written out one step off, a program known by its hash, a watchdog that never ends a worker, a worker that goes on without its slice, and an answer and an event that do not go through the door. The tests found thirteen as they stood. They did not find the answer that does not go through the door: no test gave a runner an answer that no script can hold. Tests were added that give a runner such answers and such events, and that look at what arrives in its mailbox, and the event was planted after them. One of the others left the fuzz test waiting for minutes for a runner that would not speak, and its waits were cut to ten seconds.
+
+  The long run of the fuzz tests, a hundred times the size of the run of every build, holds 24,000 runs in a runner to the model. A quarter of that took 42 seconds by itself.
 - **Tests that no step is long.** Scripts write the same costly comparison a thousand times into one choice of a clause, and the same long key into one map. They run in calls of 1,000 steps, and a test fails when one call takes more steps than the limit for one step, or when the run ends at another step than it does in a single call.
 - **The library against Elixir.** A file of 497 calls, 116 of them with regular expressions, is run as scripts and evaluated by Elixir, and both must give the same value or both an error. Every example on the pages of the library is a test. A property calls each function with random arguments of the kinds that it takes, and one time in ten with another kind, and gives Elixir the same text. Where a script gets a value, Elixir must give the same one. Where Elixir raises, the script must get an error. A script may get an error where Elixir gives a value for the reasons that section 5.13 names and for a limit, and no others. At least half of the calls must give a value in both, so that the test can tell. A second property does the same with texts of up to 60,000 bytes, made of the pieces that a cut at 4,096 bytes can go wrong on: letters whose other case is longer, characters of several code points, and a character of 4,081 bytes. Elixir's evaluator is given text that the tests made, and never text of a script author. It does what a call says with a number of any size, as in `List.duplicate(0, n)`, so it is asked in a process with a limit on its memory and its time, and never about a call that a script was refused for a limit. A long fuzz run found that out: it took 8 GB before the limit of the operating system stopped it.
 - **Tests of the time and the memory of the library.** Each function that is written in Elixir is called with six sets of the largest and most awkward values, and with the worst value that was found for it. Each call is made in a process of its own, limited to 32 MB. It may take 8 times as long as a script takes for the steps that the call charges, and 3 ms more. A call that is refused may take as long as the largest step.
@@ -2103,7 +2228,7 @@ The code of the notebooks is run by a test, so that the demo keeps working.
 - **A short fuzz run in every build,** with fixed seeds and one new seed. Long runs are started with `mix fuzz`, and run every night once the build runs on a server.
 - **Every supported version of Elixir and OTP** is in the build matrix, with a test of the shapes that the parser gives (section 5.1).
 - **Tests of memory run under a limit of the operating system** and with bounded sizes (rule 4 in section 9.8).
-- **Benchmarks are kept:** time per step for the standard loops, compile time, size of snapshots.
+- **Benchmarks are kept:** time per step for the standard loops, compile time, size of snapshots, and what a run in a runner costs: starting it, its memory while it waits, an answer, and a bomb.
 - **Before Ampule faces hostile input:** a written threat model, and a review by somebody outside.
 
 **Dependencies. (P24)** At run time Ampule depends on `:telemetry` and nothing else. For development and testing it uses `ex_doc`, `stream_data`, `dialyxir`, `credo` and `benchee`. The requirement for Elixir stays at `~> 1.20`, as the skeleton has it, until the build matrix shows which older versions work.
@@ -2277,6 +2402,15 @@ Milestone 6, the rest of the language:
 120. **The guarded form for commands runs the engine in a process of its own** (section 9.5). The design asked for limits on the engine. The measurement showed that those limits do not bound the time, because they count from every place in the text anew. So `Ampule.Regex` adds a process with a limit on its memory and a second one that ends it after a time, 100 ms unless the command says otherwise. That costs 5 µs for a call. The alternative, limits alone, leaves a command that can be kept busy for seconds by a text of 64 KB.
 121. **`Ampule.eval/2` takes `enable:`** (section 11.2). The examples of the pages of `Regex` are run with it, and a host that tries a script with a regular expression needs no dialect for it. An example on a page can say which features it needs.
 122. **The fuzz tests for regular expressions compare with the engine under limits, and were shown nine planted mistakes** (section 12.3). The engine is asked in a process of its own, with a limit on its tries, and Elixir's functions only for a pattern that the engine did not give up on. Of the nine mistakes, the short run of every build found seven and a longer run the eighth. The ninth was found by a test with fixed patterns, and the unit tests have trials now for the two that they had missed.
+123. **A text is parsed in a process of its own, whose limits grow with the text** (sections 7.1, 9.7). The design asked for a memory limit and a time limit, and the numbers are from measurement: 16 MB and 1,536 bytes for each byte, which is 400 MB for the largest text, and 5 seconds and a millisecond for every 50 bytes. A fixed limit would either refuse a long script that is honest or allow a short one what the longest needs. Which hostile texts of the largest size are refused is not the same from run to run, because the limit is looked at when the process collects its garbage: a row of `^` was refused and a row of `-` was not. In both cases the process that compiles keeps its memory, and that is what the limit is for. The reader takes the two numbers as options, for the tests alone.
+124. **A program has an `id` next to its hash** (sections 7.2, 7.3). The storage of the runners first knew a program by its hash, and a test was handed the program of another dialect: the same script, compiled for two dialects, has one hash by design (choice 14). The `id` covers the dialect, the file, the places and the names as well. It is a field of the struct that a host can read. The alternative, the hash with the dialect, would still hand a run the program of another file, whose reports name that file.
+125. **The callbacks of the runner** (section 8.8). The design left them open. Five were built: `init/1`, `handle_effect/2` and `handle_outcome/2`, and the optional `handle_savepoint/2` and `handle_info/2`. A module without `handle_savepoint/2` has runs that are never written out, which saves the work for a host that does not park. `{:park, state}` and `park/2` are the two ways to end a runner and keep the run. There is no `handle_call/3` and no `handle_cast/2`: a runner is not a server of the host, and what the host wants from it goes through the functions or through a message. The door of `reply/3` and `signal/3` costs a call of its own, to ask the runner for the program and the limits, before the checked value is sent with a second one. A snapshot that is refused is an error of the start, so a supervisor of the host sees it where it starts the child.
+126. **Three errors for a run whose process is lost** (sections 8.8, 11.2). `:out_of_memory`, `:stalled` and `:worker_failed` are reasons of `Ampule.Error` that only a runner gives, with a report of the last place that the worker told of. A worker that is killed by another process than its runner is reported as `:out_of_memory`, because the VM gives the same reason for both. No code of Ampule or of a host has cause to kill a worker, and the alternative, asking the VM why, does not exist.
+127. **A savepoint is handed over before anything else happens at its wait** (section 8.8). When the runner holds an event at a savepoint, the request of that wait is given up at once and the host is never asked for it. The snapshot is still handed over first. Leaving it out would save the host one write, and would leave a run that fails in the handler with nothing newer than the savepoint before. With it, what the host stores is always a run that waits for a request, and a runner that takes it up asks for that request.
+128. **No callback for a request that is given up** (section 8.8). When an event takes a wait, the host is not told through a callback that its request is over. The one that gave the event is the host, and what the script wants next is what its handler asks for. A host that has started work for the request, such as a phone that rings, ends it where it sends the event. Telemetry reports the request as not answered. A callback for it is in section 14.
+129. **Ampule is an application, for the programs that the runners share** (sections 8.8, 11.3). Until this milestone Ampule started nothing. Sharing a program between processes without copying it needs `:persistent_term`, and taking a program out again needs somebody who knows that no runner has it. That is one process and one ETS table, started by the application of Ampule. The alternatives: a table of ETS, which copies the program at every read, 1.1 ms for 1.8 MB; a process of the host, which every host would have to write; or no sharing, which costs a run the size of its program twice.
+130. **The storage of programs is bounded, and a program without room is copied** (sections 8.8, 9.6, 9.7). The fuzz test of the runner ended its VM: 6,000 programs in 39 seconds filled the area that the VM has for such terms, and a VM whose area is full does not raise, it ends. A host that compiles a text for every request does the same. So the storage counts its bytes, with those of the programs that were taken out at the last look and may not be freed yet, takes 256 MB at the most and never more than half of the area, and looks for programs to take out within a second when it is full. A program without room is not an error: its runs have copies. The alternative, refusing to start the run, would make a full storage a failure of the host.
+131. **The runner is tested against the functions, and was shown fifteen planted mistakes** (section 12.3). The functions of `Ampule` say how a run goes, so they are the model for a runner, as the script without modules is for the script with them (choice 108). Thirteen mistakes were found by the tests as they stood. An answer that does not go through the door was not, and it and the event have tests now.
 
 ## 14. Later
 
@@ -2286,6 +2420,8 @@ Not in the first version, in no particular order:
 - **A handler for errors,** so that a script can tidy up before a failed run ends.
 - **A handler that takes the value of its event apart in its head,** with a pattern in place of the variable.
 - **Storing the answer of an effect when it arrives,** so that a crash between an answer and the next savepoint does not repeat the effect.
+- **A callback of the runner for a request that is given up,** when an event takes its wait (section 8.8).
+- **The events that a runner holds, kept when its run is parked.** They are lost with the runner now.
 - **Structs defined by scripts.**
 - **A shorter name for a struct in scripts,** with `expose SIP.URI, as: URI`.
 - **`for`, `alias`, `import ... only:`, default arguments, more sigils.**

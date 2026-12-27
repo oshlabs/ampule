@@ -459,6 +459,12 @@ defmodule Ampule do
   Returns the program, or what is wrong with the script as a list of diagnostics. For
   now the list has one entry, the first mistake.
 
+  The text is read in a process of its own, which is started for it and has a limit on
+  its memory and on its time, both in proportion to the size of the text. Reading a text
+  takes many times its size in memory, and a text that needs more than a text of its
+  size can need is refused with a diagnostic. The process that calls this function
+  pays for the program alone.
+
   ## Options
 
   - `:file`: the name that diagnostics and reports show for the script.
@@ -556,7 +562,7 @@ defmodule Ampule do
   defp built(source, dialect, loader) do
     limits = dialect.limits
 
-    with {:ok, forms} <- Syntax.parse(source, limits),
+    with {:ok, forms} <- Syntax.read(source, limits),
          {:ok, modules} <- Modules.load(forms, loader, byte_size(source), limits) do
       case Compiler.compile(forms, dialect, limits, modules) do
         {:ok, %{code: code, debug: debug}} ->
@@ -632,15 +638,31 @@ defmodule Ampule do
   @spec run(Program.t(), keyword) :: outcome
   def run(%Program{} = program, opts \\ []) when is_list(opts) do
     opts = Keyword.validate!(opts, steps: nil, limits: [], context: %{}, entry: nil)
-    limits = Limits.merge(program.dialect.limits, opts[:limits])
     steps = steps!(opts[:steps])
+
+    case start(program, Keyword.delete(opts, :steps)) do
+      {:ok, run} -> advance(run, steps)
+      {:error, %Error{}, %Run{}} = failed -> failed
+    end
+  end
+
+  @doc false
+  # A run that has not taken a step of its script: the options are checked and the
+  # context is taken in, and that is all. The runner makes a run in the process
+  # that starts it, where a mistake of the host can be raised, and lets it go on
+  # in another one. A context that the dialect does not take gives the outcome of
+  # a run that cannot start.
+  @spec start(Program.t(), keyword) :: {:ok, Run.t()} | {:error, Error.t(), Run.t()}
+  def start(%Program{} = program, opts) when is_list(opts) do
+    opts = Keyword.validate!(opts, limits: [], context: %{}, entry: nil)
+    limits = Limits.merge(program.dialect.limits, opts[:limits])
     given = given!(program.dialect, opts[:context])
     start = start!(program, opts[:entry])
     names = elem(Program.code(program), 3)
 
     case context(program.dialect.context, given, names, limits, %{}, 0) do
       {:ok, values, parts} ->
-        advance(Run.new(program, limits, values, parts, start), steps)
+        {:ok, Run.new(program, limits, values, parts, start)}
 
       {:error, message} ->
         report = %Report{kind: :error, message: message}
@@ -948,17 +970,44 @@ defmodule Ampule do
   def resume(%Run{} = run, answer, opts \\ []) when is_list(opts) do
     opts = Keyword.validate!(opts, steps: nil)
     slice = steps!(opts[:steps])
+    answered(waiting!(run, "resume"), admit(run.program, run.limits, answer), slice)
+  end
 
-    if run.status != :waiting do
-      raise ArgumentError,
-            "resume is for a run that waits for an answer, and this run " <> status_words(run)
-    end
+  @doc false
+  # What the door makes of a value of the host, for a run of this program with
+  # these limits: the value as a script holds it and the number of its parts, or
+  # why it is refused. The runner asks this in the process that has the value, so
+  # that a value of any size is measured before it is sent to another process.
+  @spec admit(Program.t(), Limits.t(), term) ::
+          {:ok, term, non_neg_integer} | {:error, Door.refusal()}
+  def admit(%Program{} = program, %Limits{} = limits, value),
+    do: Door.admit(value, elem(Program.code(program), 3), limits)
 
+  @doc false
+  # resume/3 with an answer that admit/3 has seen already.
+  @spec resume_admitted(
+          Run.t(),
+          {:ok, term, non_neg_integer} | {:error, Door.refusal()},
+          keyword
+        ) :: outcome
+  def resume_admitted(%Run{} = run, admitted, opts \\ []) when is_list(opts) do
+    opts = Keyword.validate!(opts, steps: nil)
+    answered(waiting!(run, "resume"), admitted, steps!(opts[:steps]))
+  end
+
+  defp waiting!(%Run{status: :waiting} = run, _what), do: run
+
+  defp waiting!(%Run{} = run, what) do
+    raise ArgumentError,
+          "#{what} is for a run that waits for an answer, and this run " <> status_words(run)
+  end
+
+  defp answered(run, admitted, slice) do
     {{:wait, id, env, k, depth}, debt} = Run.kept(run)
     {nodes, _functions, _library, names} = Program.code(run.program)
     {:effect, {_name, _params, _defaults, type, _savepoint, label}, _arguments} = elem(nodes, id)
 
-    case Door.admit(answer, names, run.limits) do
+    case admitted do
       {:ok, value, parts} ->
         if Type.check(type, value) do
           machine = {:cont, id, value, env, k, depth}
@@ -1047,18 +1096,42 @@ defmodule Ampule do
       when is_atom(event) and is_list(opts) do
     opts = Keyword.validate!(opts, steps: nil)
     slice = steps!(opts[:steps])
-
-    if run.status != :waiting do
-      raise ArgumentError,
-            "signal is for a run that waits for an answer, and this run " <> status_words(run)
-    end
-
+    run = waiting!(run, "signal")
     type = event!(run.program.dialect, event)
+    signalled(run, event, type, admit(run.program, run.limits, value), slice)
+  end
+
+  @doc false
+  # Raises for an event that the dialect of the program does not have, as
+  # signal/4 does. The runner asks this in the process that sends the event.
+  @spec declared!(Program.t(), atom) :: :ok
+  def declared!(%Program{} = program, event) when is_atom(event) do
+    _type = event!(program.dialect, event)
+    :ok
+  end
+
+  @doc false
+  # signal/4 with a value that admit/3 has seen already.
+  @spec signal_admitted(
+          Run.t(),
+          atom,
+          {:ok, term, non_neg_integer} | {:error, Door.refusal()},
+          keyword
+        ) :: outcome
+  def signal_admitted(%Run{} = run, event, admitted, opts \\ [])
+      when is_atom(event) and is_list(opts) do
+    opts = Keyword.validate!(opts, steps: nil)
+    slice = steps!(opts[:steps])
+    run = waiting!(run, "signal")
+    signalled(run, event, event!(run.program.dialect, event), admitted, slice)
+  end
+
+  defp signalled(run, event, type, admitted, slice) do
     {{:wait, id, env, k, _depth}, debt} = Run.kept(run)
     names = elem(Program.code(run.program), 3)
     label = "the event #{inspect(event)}"
 
-    case Door.admit(value, names, run.limits) do
+    case admitted do
       {:ok, value, parts} ->
         if comes_with?(type, value) do
           handled(run, event, value, {id, k}, debt, run.steps + parts, slice)

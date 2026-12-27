@@ -171,7 +171,7 @@ defmodule Ampule.Modules do
 
   # What stands inside the defmodule of a text: imports and functions.
   defp body(%{name: name, source: source} = unit, limits) do
-    case Syntax.parse(source, limits, "module") do
+    case Syntax.read(source, limits, "module") do
       {:ok, [{:call, _at, "defmodule", [{:other, name_at, {:module, names}}], [{"do", body}]}]} ->
         written = Enum.join(names, ".")
 

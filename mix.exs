@@ -26,7 +26,8 @@ defmodule Ampule.MixProject do
   @spec application() :: keyword
   def application do
     [
-      extra_applications: [:logger, :crypto]
+      extra_applications: [:logger, :crypto],
+      mod: {Ampule.Application, []}
     ]
   end
 
@@ -46,7 +47,8 @@ defmodule Ampule.MixProject do
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
-      {:stream_data, "~> 1.4", only: [:dev, :test]}
+      {:stream_data, "~> 1.4", only: [:dev, :test]},
+      {:telemetry, "~> 1.0"}
     ]
   end
 

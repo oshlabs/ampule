@@ -60,6 +60,16 @@ defmodule Ampule.Error do
   refuses it, and when it has an atom in it that the vocabulary of the dialect does not
   have.
 
+  A run that `Ampule.Runner` owns can end with three more. They are errors of the
+  process that the run was in, and the run itself did not come to an end: the report
+  has the place where the run stood when its process reported last, and no variables.
+
+  | Reason | What happened |
+  |---|---|
+  | `:out_of_memory` | The process of the run was killed. That is what the VM does with a process that takes more memory than the option `:memory` of the runner gives it, whether a script took it or a command of the dialect. |
+  | `:stalled` | The process of the run did not report for longer than the option `:watchdog` of the runner allows, as with a command that does not return, and the runner ended it. |
+  | `:worker_failed` | The process of the run ended in another way, which only code of the host can make it do. |
+
   ## Examples
 
       iex> {:ok, program} = Ampule.compile("10 / 0", %Ampule.Dialect{})

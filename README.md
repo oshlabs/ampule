@@ -234,6 +234,53 @@ waiting for the host to answer log/1
     variables there: cause = :caller_left
 ```
 
+In an application a run needs an owner while it is active. `Ampule.Runner` is one: a process for
+each run, which asks a module of the application for the effects, holds events until the run can
+take them, and keeps the interpreter in a second process with a limit on its memory.
+
+```elixir
+defmodule MyApp.CallFlow do
+  use Ampule.Runner
+
+  @impl true
+  def handle_effect(%Ampule.Request{effect: :ring}, owner) do
+    # The answer comes later, from any process, with Ampule.Runner.reply/3.
+    {:wait, owner}
+  end
+
+  def handle_effect(%Ampule.Request{effect: :log, args: [line]}, owner) do
+    send(owner, {:log, line})
+    {:reply, :ok, owner}
+  end
+
+  @impl true
+  def handle_outcome(outcome, owner) do
+    send(owner, outcome)
+    {:stop, owner}
+  end
+end
+
+{:ok, runner} =
+  Ampule.Runner.start_link(MyApp.CallFlow, self(), program: program, entry: {:route, "sales"})
+
+# The caller hangs up, whatever the script is doing at that moment.
+:ok = Ampule.Runner.signal(runner, :hangup, :caller_left)
+
+receive do
+  {:log, "the call ended: caller_left"} -> :ok
+end
+
+receive do
+  {:done, "gone"} -> :ok
+end
+```
+
+A script that takes more memory than its runner allows, or a command of the dialect that does not
+return, ends its own run, with an error that says where the run was, and nothing else in the
+application. A run that waits costs two small processes, 9 KB together, whatever the size of its
+script. A run that was stored at a savepoint needs no process at all: its runner ends, and another
+takes the run up from the binary, in this VM or in another.
+
 Functions that many scripts share go into script modules. A module is a text of its own, which
 the host keeps under its name wherever it likes and hands to the compiler through a loader.
 
@@ -374,7 +421,7 @@ starts only by hand. The comment at its top says how to make it run for every pu
 | `lib/` | The library. |
 | `test/` | Unit tests, doctests and property tests, laid out like `lib/`. |
 | `test/fuzz/` | Fuzz tests. Each is a property that runs once for each seed and is tagged `:fuzz`. |
-| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. `Ampule.Test.Dialplan` is a dialect with structs, `Ampule.Test.StructGenerators` makes scripts and terms of a host for it, and `Ampule.Test.Intact` says whether what a script handed to the host is something the host could have made. `Ampule.Test.Blocks` is the toolbox with entries, for scripts that are made of blocks. `Ampule.Test.Patterns` makes regular expressions and texts at random, and asks the engine of the BEAM about them under limits. `MyPBX.Dialplan` is the dialect of section 4 of the design, which `test/ampule/dialplan_test.exs` runs from its start to its end. |
+| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. `Ampule.Test.Dialplan` is a dialect with structs, `Ampule.Test.StructGenerators` makes scripts and terms of a host for it, and `Ampule.Test.Intact` says whether what a script handed to the host is something the host could have made. `Ampule.Test.Blocks` is the toolbox with entries, for scripts that are made of blocks. `Ampule.Test.Patterns` makes regular expressions and texts at random, and asks the engine of the BEAM about them under limits. `Ampule.Test.Flow` is a runner whose callbacks do what a test hands it, and tell the test of every call. `MyPBX.Dialplan` is the dialect of section 4 of the design, which `test/ampule/dialplan_test.exs` runs from its start to its end. |
 | `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
 | `docs/` | The design and the plan. |
 

@@ -133,6 +133,13 @@ defmodule Ampule.Run do
   def kept(%__MODULE__{state: {kept, _context}}), do: kept
 
   @doc false
+  # The node at which a run that can go on stands, for a report that is made
+  # without the run, and nil for a run that has ended.
+  @spec node(t) :: non_neg_integer | nil
+  def node(%__MODULE__{state: {{machine, _debt}, _context}}), do: elem(machine, 1)
+  def node(%__MODULE__{}), do: nil
+
+  @doc false
   # The values of the context, which stay as they are for the whole of a run.
   @spec context(t) :: map
   def context(%__MODULE__{state: {_kept, context}}), do: context
