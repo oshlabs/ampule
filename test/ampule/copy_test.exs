@@ -40,6 +40,15 @@ defmodule Ampule.CopyTest.Desk do
             ) :: any
 end
 
+defmodule Ampule.CopyTest.Wide do
+  @moduledoc false
+  # A dialect that allows the largest whole numbers that a dialect can.
+  use Ampule.Dialect, limits: [integer_bits: 65_536]
+
+  @doc "Waits for the host."
+  defeffect pause() :: any
+end
+
 defmodule Ampule.CopyTest do
   @moduledoc false
   # What a host does with a program and with a run that waits is copy them: it
@@ -226,6 +235,32 @@ defmodule Ampule.CopyTest do
         assert {:error, error, _run} = Ampule.run(compile!(source))
         assert error.reason == :state_too_large
       end
+    end
+
+    # A number of 32,768 bits, and a list of ranges that each have two of them.
+    defp ranges(count) do
+      "b = 2\n" <>
+        String.duplicate("b = b * b\n", 15) <>
+        "l = Enum.map(1..#{count}, fn i -> (b + i)..(b + i + 1) end)\npause()\nlength(l)"
+    end
+
+    test "with ranges of the largest numbers that a dialect can allow" do
+      {:ok, program} = Ampule.compile(ranges(80), Ampule.CopyTest.Wide)
+      assert {:waiting, _request, run} = Ampule.run(program)
+      {parts, words} = held(run)
+
+      # A range was four parts, whatever its numbers were: 19,000 of these were
+      # 95,517 parts, 151 MB as a copy and 149 MB written out.
+      assert parts in 80_000..100_000
+      assert words <= 16 * parts
+
+      assert {:ok, snapshot} = Ampule.dump(run)
+      assert byte_size(snapshot) < 8 * parts
+      assert Ampule.load(snapshot, program) == {:ok, run}
+
+      {:ok, program} = Ampule.compile(ranges(120), Ampule.CopyTest.Wide)
+      assert {:error, error, _run} = Ampule.run(program)
+      assert error.reason == :state_too_large
     end
 
     test "and can be sent to another process" do

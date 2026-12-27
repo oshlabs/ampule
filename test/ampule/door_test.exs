@@ -131,12 +131,18 @@ defmodule Ampule.DoorTest do
       assert admit(%{1 => 1, 1.0 => 2}) == {:ok, %{1 => 1, 1.0 => 2}, 5}
     end
 
-    test "a range, which is four parts" do
+    test "a range, which is four parts when its numbers each fill a word at the most" do
       assert admit(1..3) == {:ok, 1..3, 4}
       assert admit(10..1//-3) == {:ok, 10..1//-3, 4}
       assert admit([1..2]) == {:ok, [1..2], 6}
       assert admit(1..3, value_parts: 4) == {:ok, 1..3, 4}
       assert admit(1..3, value_parts: 3) == {:error, :too_large}
+
+      # A larger number counts in a range as it counts by itself.
+      large = Integer.pow(2, 1_024) - 3
+      assert admit(large..(large + 1)) == {:ok, large..(large + 1), 36}
+      assert admit(1..9//large) == {:ok, 1..9//large, 20}
+      assert admit(large..(large + 1), value_parts: 35) == {:error, :too_large}
     end
 
     test "a map of more than 32 entries" do

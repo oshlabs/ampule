@@ -226,7 +226,7 @@ defmodule Ampule.Door do
     whole? = fn number -> is_integer(number) and number < limit and number > -limit end
 
     if map_size(range) == 4 and whole?.(first) and whole?.(last) and whole?.(step) and step != 0,
-      do: {range, left - 4},
+      do: {range, left - Walk.range_parts(range)},
       else: refuse(:invalid_range)
   end
 

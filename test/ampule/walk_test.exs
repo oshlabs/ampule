@@ -132,6 +132,18 @@ defmodule Ampule.WalkTest do
       assert Walk.equal(large, 1.0, 1_000, :loose) == {false, 999}
     end
 
+    test "comparing two ranges costs a part, and those of the large numbers in them" do
+      large = Integer.pow(2, 1_024) - 3
+
+      assert Walk.equal(1..3, 1..3, 1_000, :loose) == {true, 999}
+      assert Walk.equal(1..3, 1..4, 1_000, :strict) == {false, 999}
+
+      assert Walk.equal(large..(large + 1), large..(large + 1), 1_000, :loose) ==
+               {true, 1_000 - 33}
+
+      assert Walk.equal(1..9//large, 1..9//large, 1_000, :strict) == {true, 1_000 - 17}
+    end
+
     test "a value that is huge to walk through is given up on at the limit" do
       {micros, result} = :timer.tc(fn -> Walk.equal(huge(0), huge(0), 300_000, :loose) end)
 
@@ -190,6 +202,23 @@ defmodule Ampule.WalkTest do
         assert {bits, Walk.whole_parts(number)} == {bits, 1 + div(bytes, 8)}
         assert Walk.size(number, 10_000) == {:ok, 1 + div(bytes, 8)}
       end
+    end
+
+    # Counted as four parts each, 19,000 ranges of numbers of 32,768 bits were
+    # a waiting run of 151 MB as a copy and of 149 MB written out.
+    test "counts a range as one part and the parts of its three whole numbers" do
+      large = Integer.pow(2, 1_024) - 3
+
+      assert Walk.size(1..3, 100) == {:ok, 4}
+      assert Walk.size(10..1//-3, 100) == {:ok, 4}
+      assert Walk.size(large..(large + 1), 100) == {:ok, 1 + 17 + 17 + 1}
+      assert Walk.size(1..9//large, 100) == {:ok, 1 + 1 + 1 + 17}
+      assert Walk.size(-large..0, 100) == {:ok, 1 + 17 + 1 + 1}
+      assert Walk.size(large..(large + 1), 35) == :over
+      assert Walk.size(List.duplicate(large..(large + 1), 100), 3_000) == :over
+
+      assert Walk.range_parts(1..3) == 4
+      assert Walk.range_parts(large..(large + 1)//large) == 52
     end
 
     test "says that a value has a function value in it" do

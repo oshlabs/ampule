@@ -189,7 +189,7 @@ defmodule Ampule.Snapshot do
   defp held(%Pattern{source: source}, left) when is_binary(source),
     do: left - 1 - bsr(byte_size(source), 3)
 
-  defp held(%Range{}, left), do: left - 4
+  defp held(%Range{} = range, left), do: left - Walk.range_parts(range)
 
   defp held(value, left) when is_plain_map(value) or is_exposed(value),
     do: held_entries(:maps.next(:maps.iterator(value)), left - 1)
@@ -421,8 +421,8 @@ defmodule Ampule.Snapshot do
   defp put(%Pattern{source: source, modifiers: modifiers}, left),
     do: {{:x, source, modifiers}, left - 1 - bsr(byte_size(source), 3)}
 
-  defp put(%Range{first: first, last: last, step: step}, left),
-    do: {{:r, first, last, step}, left - 4}
+  defp put(%Range{first: first, last: last, step: step} = range, left),
+    do: {{:r, first, last, step}, left - Walk.range_parts(range)}
 
   defp put(value, left) when is_plain_map(value) do
     {entries, left} = put_pairs(:maps.next(:maps.iterator(value)), left - 1)
@@ -1048,9 +1048,12 @@ defmodule Ampule.Snapshot do
   defp get({:r, first, last, step}, left, d) do
     whole? = fn number -> is_integer(number) and number < d.whole and number > -d.whole end
 
-    if whole?.(first) and whole?.(last) and whole?.(step) and step != 0,
-      do: {%Range{first: first, last: last, step: step}, left - 4},
-      else: damaged("a range is not whole numbers within the limit with a step that is not 0")
+    if whole?.(first) and whole?.(last) and whole?.(step) and step != 0 do
+      range = %Range{first: first, last: last, step: step}
+      {range, left - Walk.range_parts(range)}
+    else
+      damaged("a range is not whole numbers within the limit with a step that is not 0")
+    end
   end
 
   defp get({:s, name, entries}, left, d) when is_binary(name) and is_list(entries) do
