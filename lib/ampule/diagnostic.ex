@@ -49,7 +49,13 @@ defmodule Ampule.Diagnostic do
   - `:line` and `:column`: the place in the text, counted from 1, or `nil` for a finding
     about the script as a whole.
   - `:excerpt`: that line of the script or of the module, cut off after 160 characters,
-    or `nil`.
+    or `nil`. A character of the line that does something to a terminal or to a log
+    is a space in it: a tab, the escape character and the other control characters,
+    and the characters that turn the direction of text around. So `:column` counts to
+    the same character of the excerpt as of the line.
+
+  The message and the hint have a space for such a character as well, so a diagnostic
+  can be printed and logged as it is, whatever the script holds.
   """
   @type t :: %__MODULE__{
           severity: :error | :warning,

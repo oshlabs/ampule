@@ -10,6 +10,12 @@ defmodule Ampule.Report do
   script are in it only as text, and that text is cut off: a variable that holds a
   megabyte of text is shown with its first characters and its size.
 
+  A report can be printed and logged as it is. Text that the script chose is in it
+  without the characters that do something to a terminal or to a log: the ends of
+  lines, the tab, the escape character and the other control characters, and the
+  characters that turn the direction of text around. Where the script wrote one, as
+  in a text that it raises, the report has a space.
+
   ## Examples
 
       iex> source = ~S\"""
@@ -337,7 +343,10 @@ defmodule Ampule.Report do
   end
 
   @doc false
-  # One line of a text, cut off, with every byte that is not text replaced.
+  # One line of a text, cut off, with every byte that is not text replaced, and
+  # with a space for every character that plain/1 takes out. A tab is one of
+  # them. So a column counts to the same character of the excerpt as of the
+  # line, and the marker stands under it.
   @spec excerpt(binary, pos_integer) :: String.t() | nil
   def excerpt(source, line) when is_binary(source) and is_integer(line) and line > 0 do
     case source |> String.split("\n", parts: line + 1) |> Enum.at(line - 1) do
@@ -347,7 +356,7 @@ defmodule Ampule.Report do
       text ->
         text = text |> start(8 * @excerpt_characters) |> String.trim_trailing("\r")
         text = if String.valid?(text), do: text, else: String.replace_invalid(text)
-        String.slice(text, 0, @excerpt_characters)
+        text |> String.slice(0, @excerpt_characters) |> plain()
     end
   end
 
@@ -362,6 +371,56 @@ defmodule Ampule.Report do
       _other -> binary_part(text, 0, bytes)
     end
   end
+
+  # ------------------------------------------------------------ text that can be shown
+
+  @doc false
+  # Whether a character must not reach a terminal or a log from the text of a
+  # script or of a stored program. Such a character does something where a
+  # person expects text: it ends a line, it steers the terminal, or it turns
+  # the order around in which the characters after it are shown.
+  #
+  # These are the control characters, which hold the tab, the ends of lines,
+  # the escape character and the forms of its sequences that are one character
+  # (U+0000 to U+001F and U+007F to U+009F), the separators of lines and of
+  # paragraphs (U+2028 and U+2029), and the characters that set the direction
+  # of text (U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069).
+  #
+  # This one function decides it for every text that a script or a stored
+  # program chooses: plain/1 makes the text of a report and of a diagnostic
+  # with it, and plain?/1 is what the loader holds a stored name to.
+  @spec control?(char) :: boolean
+  def control?(char)
+      when char in 0x00..0x1F or char in 0x7F..0x9F or char in [0x061C, 0x200E, 0x200F] or
+             char in 0x2028..0x202E or char in 0x2066..0x2069,
+      do: true
+
+  def control?(char) when is_integer(char), do: false
+
+  @doc false
+  # Whether a binary is text without such a character.
+  @spec plain?(binary) :: boolean
+  def plain?(<<char, rest::binary>>) when char >= 0x20 and char < 0x7F, do: plain?(rest)
+  def plain?(<<char::utf8, rest::binary>>), do: not control?(char) and plain?(rest)
+  def plain?(<<>>), do: true
+  def plain?(_not_text), do: false
+
+  @doc false
+  # The text with a space in the place of every such character. It is one
+  # space for one character, so a column counts to the same character as
+  # before. A byte that is not text becomes U+FFFD, the character that stands
+  # for one.
+  @spec plain(binary) :: String.t()
+  def plain(text) when is_binary(text), do: if(plain?(text), do: text, else: spaced(text, ""))
+
+  defp spaced(<<char::utf8, rest::binary>>, plain) do
+    if control?(char),
+      do: spaced(rest, <<plain::binary, " ">>),
+      else: spaced(rest, <<plain::binary, char::utf8>>)
+  end
+
+  defp spaced(<<_byte, rest::binary>>, plain), do: spaced(rest, <<plain::binary, 0xFFFD::utf8>>)
+  defp spaced(<<>>, plain), do: plain
 
   # ------------------------------------------------------------ making a report
 
@@ -512,7 +571,7 @@ defmodule Ampule.Report do
     |> Enum.sort_by(fn {_name, slot} -> slot end)
     |> Enum.take(@max_variables)
     |> Enum.map(fn {name, slot} ->
-      {String.slice(name, 0, 40), Render.text(Map.fetch!(env, slot), 70, shared)}
+      {String.slice(name, 0, 40), plain(Render.text(Map.fetch!(env, slot), 70, shared))}
     end)
   end
 
@@ -521,9 +580,14 @@ defmodule Ampule.Report do
   @doc false
   # What went wrong, as a sentence about the script. The values are those the
   # interpreter gave with the reason, and they become text of limited length.
+  #
+  # The sentence is one line, whatever a script puts into it: a text that it
+  # raises and a regular expression that it wrote are shown with a space for
+  # every character that plain/1 takes out. A script could otherwise write
+  # lines of its own into the log of the host, or steer its terminal.
   @spec words(atom, [term], Limits.t(), Exposed.shared()) :: String.t()
   def words(reason, values, %Limits{} = limits, shared \\ %{}) when is_map(shared),
-    do: sentence(reason, values, limits, shared)
+    do: reason |> sentence(values, limits, shared) |> plain()
 
   defp sentence(:not_numbers, [a, b], _limits, shared),
     do: "arithmetic needs numbers, but this is #{show(a, shared)} and #{show(b, shared)}"
@@ -599,12 +663,12 @@ defmodule Ampule.Report do
   defp sentence(:no_with_clause, [a], _limits, shared),
     do: "no clause of the else of this with matches #{show(a, shared)}"
 
-  # raise "text": the text is the message, as one line of limited length. A
-  # script could otherwise write lines of its own into the log of the host.
+  # raise "text": the text is the message, of limited length. words/4 makes
+  # one line of it.
   defp sentence(:raised, [text], _limits, _shared) when is_binary(text) do
     cut? = byte_size(text) > @raised_bytes
     start = binary_part(text, 0, min(byte_size(text), @raised_bytes))
-    shown = start |> whole_characters(cut?) |> String.replace_invalid() |> one_line()
+    shown = start |> whole_characters(cut?) |> String.replace_invalid()
 
     cond do
       text == "" -> "the script raised an error without a text"
@@ -816,16 +880,6 @@ defmodule Ampule.Report do
     end)
   end
 
-  # Every character that would start a new line or steer a terminal becomes a
-  # space.
-  defp one_line(text) do
-    for <<char::utf8 <- text>>, into: "" do
-      if char < 0x20 or (char >= 0x7F and char <= 0x9F) or char in [0x2028, 0x2029],
-        do: " ",
-        else: <<char::utf8>>
-    end
-  end
-
   @doc false
   # What may help, to be said after the sentence. For a key that a map does not
   # have, that is the key it does have that is most like it: the same name in
@@ -841,7 +895,7 @@ defmodule Ampule.Report do
 
     with true <- is_binary(name),
          {_name, other} <- List.keyfind(named, name, 0) || closest(name, named) do
-      "did you mean #{show(other, shared)}?"
+      "did you mean #{plain(show(other, shared))}?"
     else
       _nothing -> nil
     end

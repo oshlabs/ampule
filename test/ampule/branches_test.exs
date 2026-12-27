@@ -560,6 +560,11 @@ defmodule Ampule.BranchesTest do
       assert error.message == "ab\uFFFDc"
     end
 
+    test "shows the text without a character that turns the direction of text around" do
+      error = error!(~S|raise "a\u{202E}b\u{2066}c\u{200F}d\u{61C}e\u{2069}f\u{202C}"|)
+      assert error.message == "a b c d e f "
+    end
+
     test "needs a text" do
       for {value, shown} <- [{"5", "5"}, {":ok", ":ok"}, {"nil", "nil"}, {"[1]", "[1]"}] do
         error = error!("raise #{value}")

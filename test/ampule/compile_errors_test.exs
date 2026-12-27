@@ -8,6 +8,7 @@ defmodule Ampule.CompileErrorsTest do
 
   alias Ampule.Diagnostic
   alias Ampule.Dialect
+  alias Ampule.Report
 
   # {script, message, hint, {line, column}}
   @refused [
@@ -334,6 +335,64 @@ end|, ~S|a text in a pattern cannot have #{} in it|, nil, {2, 3}},
       assert byte_size(diagnostic!("^#{long} = 1").message) < 100
       assert byte_size(diagnostic!("#{long} = 1\n#{long}(2)").hint) < 250
       assert byte_size(diagnostic!("def #{long}(a), do: a\n#{long}").hint) < 250
+    end
+  end
+
+  describe "a character that does something to a terminal or to a log" do
+    # A diagnostic shows the line of the script, and a script is written by
+    # somebody who may want the terminal of the host cleared, a line of his own
+    # in its log, or a line that reads otherwise than it is written.
+    test "is a space in the excerpt and in the text of a diagnostic" do
+      steering =
+        Enum.concat([
+          0x00..0x1F,
+          0x7F..0x9F,
+          [0x061C, 0x200E, 0x200F],
+          0x2028..0x202E,
+          0x2066..0x2069
+        ])
+
+      # In a comment, where the parser takes most of them. It refuses the
+      # others, on the same line. The end of a line ends the excerpt.
+      for char <- steering, char != ?\n do
+        diagnostic = diagnostic!("nope # a" <> <<char::utf8>> <> "b")
+
+        assert {char, diagnostic.line, diagnostic.excerpt} == {char, 1, "nope # a b"}
+        assert {char, Report.plain?(diagnostic.message)} == {char, true}
+
+        lines = diagnostic |> Diagnostic.format() |> String.split("\n")
+        assert {char, length(lines), Enum.all?(lines, &Report.plain?/1)} == {char, 5, true}
+      end
+    end
+
+    test "is a space in a message of the parser that shows it" do
+      diagnostic = diagnostic!("x = \u{202E} 1")
+
+      assert diagnostic.message == ~S|unexpected token: " " (column 5, code point U+202E)|
+      assert diagnostic.excerpt == "x =   1"
+
+      for char <- [0x01, 0x9B, 0x200F, 0x2066] do
+        diagnostic = diagnostic!("x = " <> <<char::utf8>> <> " 1")
+
+        assert {char, diagnostic.message =~ "unexpected token: "} == {char, true}
+        assert {char, Report.plain?(diagnostic.message)} == {char, true}
+      end
+    end
+
+    test "leaves the marker under the place" do
+      diagnostic = diagnostic!("\"\e[2J\a\" <> nope")
+
+      assert diagnostic.excerpt == "\" [2J \" <> nope"
+      assert String.at(diagnostic.excerpt, diagnostic.column - 1) == "n"
+
+      [_head, _place, _bar, line, marker] =
+        diagnostic |> Diagnostic.format() |> String.split("\n")
+
+      assert String.at(line, String.length(marker) - 1) == "n"
+
+      # A tab is one character of the line. As a space it is one column too.
+      diagnostic = diagnostic!("\t\tnope")
+      assert {diagnostic.column, diagnostic.excerpt} == {3, "  nope"}
     end
   end
 end

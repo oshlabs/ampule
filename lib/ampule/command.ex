@@ -159,11 +159,13 @@ defmodule Ampule.Command do
   defp banner(kind, reason, _stack),
     do: "** (#{kind}) " <> inspect(reason, limit: 25, printable_limit: 200)
 
-  # One line of at most 300 characters.
+  # One line of at most 300 characters. The message of an exception can hold a
+  # text of the script, so the line has a space for every character that does
+  # something to a terminal or to a log.
   defp line(text) do
     start = binary_part(text, 0, min(byte_size(text), 4 * @max_message))
     start = if String.valid?(start), do: start, else: String.replace_invalid(start)
-    words = start |> String.split() |> Enum.join(" ")
+    words = start |> String.split() |> Enum.join(" ") |> Report.plain()
 
     if String.length(words) > @max_message or byte_size(text) > 4 * @max_message,
       do: String.slice(words, 0, @max_message) <> "...",

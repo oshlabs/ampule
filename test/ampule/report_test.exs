@@ -3,6 +3,7 @@ defmodule Ampule.ReportTest do
 
   import Ampule.Test.Script
 
+  alias Ampule.Dialect
   alias Ampule.Limits
   alias Ampule.Report
   alias Ampule.Test.Colliding
@@ -58,11 +59,25 @@ defmodule Ampule.ReportTest do
       refute text =~ "^"
     end
 
-    test "shows a line as it is, with tabs and with characters of several bytes" do
+    test "shows a tab of a line as a space, and a character of several bytes as it is" do
       source = "é = nil\n\t\"→\" <> é"
       text = Report.format(report(source), source: source)
 
-      assert text =~ "    2 | \t\"→\" <> é\n      |      ^\n"
+      # A tab is one character of the line, and a terminal makes it as wide as
+      # it likes. A space is one column, so the marker stands under the place.
+      assert text =~ "    2 |  \"→\" <> é\n      |      ^\n"
+    end
+
+    test "shows a line without the characters that steer a terminal, and the marker under the place" do
+      source = "x = nil\n\"\e[2J\a\x7F\u{9B}31m\" <> x"
+      text = Report.format(report(source), source: source)
+      [_head, _place, _bar, line, marker | _rest] = String.split(text, "\n")
+
+      # One space for each of them: the place is as far to the right as it is
+      # in the script.
+      assert line == "    2 | \" [2J   31m\" <> x"
+      assert String.at(line, String.length(marker) - 1) == "<"
+      assert text |> String.split("\n") |> Enum.all?(&Report.plain?/1)
     end
 
     test "works with a text that is not the text of the script" do
@@ -187,6 +202,24 @@ defmodule Ampule.ReportTest do
       assert ms <= 3 * other_ms + 50
     end
 
+    test "holds what a script wrote without the characters that steer a terminal" do
+      # A regular expression is shown as the script wrote it, and a script can
+      # write one with any character in it.
+      source = "x = ~r/a\e2J\a/\n1 + x"
+      error = error!(source, dialect: %Dialect{features: Dialect.features()})
+
+      assert [{"x", shown}] = error.report.variables
+      assert String.starts_with?(shown, "~r/a")
+      assert Report.plain?(shown)
+
+      assert error.message =~ "arithmetic needs numbers, but this is 1 and ~r/a"
+      assert Report.plain?(error.message)
+
+      lines = error.report |> Report.format(source: source) |> String.split("\n")
+      assert length(lines) == 6
+      assert Enum.all?(lines, &Report.plain?/1)
+    end
+
     test "has no place when the interpreter gives none" do
       program = compile!("1 + 2")
       report = Report.build(program, :error, "something", nil, nil)
@@ -218,7 +251,64 @@ defmodule Ampule.ReportTest do
     end
   end
 
+  describe "control?/1" do
+    test "is true for the characters that do something to a terminal or to a log, and for no other" do
+      steering =
+        Enum.concat([
+          # The control characters: the tab, the ends of lines, the escape
+          # character, and the forms of its sequences that are one character.
+          0x00..0x1F,
+          0x7F..0x9F,
+          # The Arabic letter mark and the marks for left to right and for
+          # right to left.
+          [0x061C, 0x200E, 0x200F],
+          # The separators of lines and of paragraphs, and the characters that
+          # embed, override and isolate a direction.
+          0x2028..0x202E,
+          0x2066..0x2069
+        ])
+
+      assert length(steering) == 79
+      assert Enum.filter(0..0x10FFFF, &Report.control?/1) == steering
+    end
+  end
+
+  describe "plain/1" do
+    test "puts one space in the place of every such character" do
+      assert Report.plain("a\e[2Jb\tc\u{85}d\u{202E}e\u{2028}") == "a [2Jb c d e "
+      assert Report.plain("two\r\nlines") == "two  lines"
+      assert Report.plain("") == ""
+
+      for char <- 0..0x2100, text = <<"a", char::utf8, "é">> do
+        plain = Report.plain(text)
+
+        assert {char, plain == "a é"} == {char, Report.control?(char) or char == ?\s}
+        assert {char, plain == text} == {char, not Report.control?(char)}
+        assert {char, Report.plain?(text)} == {char, not Report.control?(char)}
+        assert {char, Report.plain?(plain)} == {char, true}
+      end
+    end
+
+    test "leaves a text without such a character as it is" do
+      text = "é→ 日本語 \u{200D}\u{1F600} a b"
+
+      assert Report.plain?(text)
+      assert Report.plain(text) == text
+    end
+
+    test "takes a binary that is not text" do
+      refute Report.plain?(<<"a", 255>>)
+      refute Report.plain?(<<0xC3>>)
+      assert Report.plain(<<"a", 255, "\e", 0xC3>>) == "a\u{FFFD} \u{FFFD}"
+    end
+  end
+
   describe "excerpt/2" do
+    test "gives one line of a text, with a space for a character that steers a terminal" do
+      assert Report.excerpt("one\n\ttwo\e[2J\u{202E}\nthree", 2) == " two [2J "
+      assert Report.excerpt("one\rtwo\r\n", 1) == "one two"
+    end
+
     test "gives one line of a text" do
       assert Report.excerpt("one\ntwo\nthree", 1) == "one"
       assert Report.excerpt("one\ntwo\nthree", 2) == "two"

@@ -449,6 +449,13 @@ defmodule Ampule.CommandTest do
       assert String.starts_with?(thrown.report.host.message, "** (throw) [4999, 4998")
     end
 
+    test "says what was raised without the characters that steer a terminal" do
+      # The message of an exception often holds an argument, and a script
+      # chose that.
+      assert error(~S|raises("a\e[2Jb\u{202E}c\u{9B}31m\x7F")|).report.host.message ==
+               "** (ArgumentError) a [2Jb c 31m "
+    end
+
     test "can be paused before and not after" do
       program =
         compile!(~S|x = add(1, 2)

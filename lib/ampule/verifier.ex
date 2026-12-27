@@ -36,6 +36,7 @@ defmodule Ampule.Verifier do
   alias Ampule.Limits
   alias Ampule.Modules
   alias Ampule.Pattern
+  alias Ampule.Report
   alias Ampule.Symbol
 
   # The operators with one and with two operands. Those that a guard can use
@@ -991,16 +992,11 @@ defmodule Ampule.Verifier do
   defp variable!(_other), do: wrong("a variable has no name")
 
   # A name that reports show: text of the length that the compiler gives a
-  # name at the most, without a character that ends a line or moves a cursor.
+  # name at the most, without a character that does something to a terminal
+  # or to a log. Ampule.Report.control?/1 says which characters those are.
   defp shown!(text, most) do
-    if is_binary(text) and byte_size(text) <= most and String.valid?(text) and plain?(text),
+    if is_binary(text) and byte_size(text) <= most and Report.plain?(text),
       do: :ok,
       else: wrong("a name is not text that a report can show")
-  end
-
-  defp plain?(text) do
-    for <<byte <- text>>, reduce: true do
-      plain? -> plain? and byte >= 32 and byte != 127
-    end
   end
 end

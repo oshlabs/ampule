@@ -587,11 +587,14 @@ defmodule Ampule do
     end
   end
 
+  # The message and the hint can hold what the script wrote, as the parser
+  # does with a character that it does not know. Like the excerpt, they have a
+  # space for every character that does something to a terminal or to a log.
   defp diagnostic({line, column}, message, hint, {file, module}, source)
        when is_integer(line) and is_integer(column) do
     %Diagnostic{
-      message: message,
-      hint: hint,
+      message: Report.plain(message),
+      hint: hint && Report.plain(hint),
       file: file,
       module: module,
       line: line,
@@ -602,8 +605,14 @@ defmodule Ampule do
 
   # A mistake without a place. Whatever else the compiler should ever name as
   # the place of one is none either: compile/3 does not raise for a script.
-  defp diagnostic(_none, message, hint, {file, module}, _source),
-    do: %Diagnostic{message: message, hint: hint, file: file, module: module}
+  defp diagnostic(_none, message, hint, {file, module}, _source) do
+    %Diagnostic{
+      message: Report.plain(message),
+      hint: hint && Report.plain(hint),
+      file: file,
+      module: module
+    }
+  end
 
   @doc ~S"""
   Starts a run of a program and runs it.

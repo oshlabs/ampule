@@ -84,6 +84,7 @@ defmodule Ampule.Program do
   alias Ampule.Library
   alias Ampule.Limits
   alias Ampule.Modules
+  alias Ampule.Report
   alias Ampule.Symbol
   alias Ampule.Type
   alias Ampule.Verifier
@@ -587,11 +588,10 @@ defmodule Ampule.Program do
   end
 
   # The name of the file stands in every report, so it is text without a
-  # character that ends a line or moves a cursor.
+  # character that does something to a terminal or to a log.
+  # Ampule.Report.control?/1 says which characters those are.
   defp file?(nil), do: true
-
-  defp file?(file) when is_binary(file) and byte_size(file) <= 4096,
-    do: String.valid?(file) and for(<<byte <- file>>, byte < 32 or byte == 127, do: byte) == []
+  defp file?(file) when is_binary(file) and byte_size(file) <= 4096, do: Report.plain?(file)
 
   defp file?(_other), do: false
 

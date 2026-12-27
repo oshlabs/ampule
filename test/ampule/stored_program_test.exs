@@ -873,6 +873,63 @@ defmodule Ampule.StoredProgramTest do
       end
     end
 
+    test "refuses a name with a character that does something to a terminal or to a log", %{
+      stored: stored
+    } do
+      {file, code, debug, modules} = content(stored)
+
+      # Some of them are two and three bytes long, such as U+009B, which starts
+      # an escape sequence, and U+202E, which turns the text after it around.
+      steering =
+        Enum.concat([
+          0x00..0x1F,
+          0x7F..0x9F,
+          [0x061C, 0x200E, 0x200F],
+          0x2028..0x202E,
+          0x2066..0x2069
+        ])
+
+      # A report shows the name of the file, of a function and of a variable.
+      for char <- steering, name = <<"a", char::utf8, "b">> do
+        assert {char, Program.load(stored({name, code, debug, modules}), Toolbox)} ==
+                 {char, {:error, {:damaged, "the name of its file is not text"}}}
+
+        for changed <- [
+              %{debug | labels: put_elem(debug.labels, 0, name)},
+              %{debug | slots: %{0 => [{0, name, 0, 1}]}}
+            ] do
+          assert {char, Program.load(stored({file, code, changed, modules}), Toolbox)} ==
+                   {char, {:error, {:damaged, "a name is not text that a report can show"}}}
+        end
+      end
+
+      # Any other character is text that a report can show.
+      for name <- ["é→.amp", "日本語 1", "a\u{200D}\u{1F600}"] do
+        assert {:ok, %Program{file: ^name}} =
+                 Program.load(stored({name, code, debug, modules}), Toolbox)
+
+        for changed <- [
+              %{debug | labels: put_elem(debug.labels, 0, name)},
+              %{debug | slots: %{0 => [{0, name, 0, 1}]}}
+            ] do
+          assert {:ok, %Program{}} = Program.load(stored({file, code, changed, modules}), Toolbox)
+        end
+      end
+
+      # The name of the file of a script module stands in a report as well.
+      loader = fn "Shop" -> {:ok, "defmodule Shop do\n  def double(n), do: n * 2\nend"} end
+      program = compile!("Shop.double(2)", loader: loader)
+      {file, code, debug, [{"Shop", nil, digest}]} = content(Program.dump(program))
+
+      for name <- ["shop.amp\e[2J", "shop\u{9B}2J.amp", "shop\u{202E}pma.amp"] do
+        assert Program.load(stored({file, code, debug, [{"Shop", name, digest}]}), %Dialect{}) ==
+                 {:error, {:damaged, "its script modules are not those of its code"}}
+      end
+
+      assert {:ok, %Program{}} =
+               Program.load(stored({file, code, debug, [{"Shop", "é→.amp", digest}]}), %Dialect{})
+    end
+
     test "takes code that somebody else wrote if it is code, and runs it within the limits", %{
       stored: stored
     } do
@@ -1528,6 +1585,30 @@ defmodule Ampule.StoredProgramTest do
 
       for key <- [5, String.duplicate("k", 5_000), {:atom, "made_up"}] do
         assert {key, keyed.(key)} == {key, {:error, {:missing, [entry: "route"]}}}
+      end
+    end
+
+    test "have a label that a report can show, whatever their key holds" do
+      # The label of a block names its key, and a key is any text. The loader
+      # refuses a label with a character that steers a terminal, so the
+      # compiler writes such a character as a script writes it.
+      dialect = Blocks.dialect()
+
+      for {key, written, label} <- [
+            {"a\e[2J\tb", ~S|"a\e[2J\tb"|, ~S|route "a\e[2J\tb"|},
+            {"a\u{85}\u{9B}\u{202E}\u{2028}\u{200F}", ~S|"a\u{85}\u{9B}\u{202E}\u{2028}\u{200F}"|,
+             "route <<97, 194, 133, 194, 155, 226, 128, 174, 226, 128, 168, 226, 128, 143>>"}
+          ] do
+        program = compile!("route #{written} do\n  hd(1)\nend", dialect: dialect)
+
+        assert Program.entries(program) == [{:route, key}]
+        assert Program.load(Program.dump(program), dialect) == {:ok, program}
+
+        assert {:error, error, _run} =
+                 Ampule.run(program, entry: {:route, key}, context: @context)
+
+        assert error.report.at.in == label
+        assert Ampule.Report.plain?(label)
       end
     end
   end
