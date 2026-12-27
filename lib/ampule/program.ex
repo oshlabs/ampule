@@ -222,6 +222,9 @@ defmodule Ampule.Program do
     }
   end
 
+  # The name that the code has for the function behind the operator =~.
+  @matches "Regex.matches/2"
+
   # What the code uses of a dialect, read off the code as the compiler gives it.
   #
   # The features and the modules of the library are those that the code of the
@@ -248,10 +251,17 @@ defmodule Ampule.Program do
     defined = length(functions) - starts - length(made) - in_modules
     in_guards = for {_patterns, guard, _body} <- clauses, name <- read_by(guard), do: name
 
+    called = library_calls(nodes, script_functions, names)
+
     %{
       features:
-        features(nodes, patterns, %{fn: made != [], def: defined > 0, import: modules != []}),
-      library: modules(nodes, script_functions, names),
+        features(nodes, patterns, %{
+          fn: made != [],
+          def: defined > 0,
+          import: modules != [],
+          regex: regex?(nodes, called)
+        }),
+      library: modules(called),
       commands: called(all, :command),
       effects: called(all, :effect),
       context: Enum.sort(Enum.uniq(for({:context, name} <- all, do: name) ++ in_guards)),
@@ -259,6 +269,13 @@ defmodule Ampule.Program do
       events: Enum.sort(for {event, _index} <- handlers, do: event),
       entries: Enum.sort(for {name, key, _index} <- blocks, uniq: true, do: {name, key != nil})
     }
+  end
+
+  # The module Regex and the operator =~, which is a function of that module,
+  # work on what ~r writes, so they are a use of the same feature.
+  defp regex?(nodes, called) do
+    Enum.any?(nodes, &match?({:regex, _source, _modifiers}, &1)) or
+      Enum.any?(called, &String.starts_with?(&1, "Regex."))
   end
 
   # The features that the code of the script uses, in the order of the list of
@@ -272,6 +289,7 @@ defmodule Ampule.Program do
           def: functions.def,
           import: functions.import,
           raise: Enum.any?(nodes, &match?({:op1, :raise, _text}, &1)),
+          regex: functions.regex,
           bits:
             Enum.any?(nodes, &match?({:bits, _nodes, _segments}, &1)) or
               Enum.any?(patterns, &bits?/1)
@@ -333,23 +351,28 @@ defmodule Ampule.Program do
 
   defp guarded(_other), do: []
 
-  # The modules of the library that the code of the script calls. The functions
-  # without a module are not in a module that a dialect could leave out.
-  defp modules(nodes, script_functions, names) do
-    called =
-      Enum.flat_map(nodes, fn
-        {:lib, name, _arguments} ->
-          [name]
+  # The functions of the library that the code of the script calls, by the
+  # names that the code has for them.
+  defp library_calls(nodes, script_functions, names) do
+    Enum.flat_map(nodes, fn
+      {:lib, name, _arguments} ->
+        [name]
 
-        {:call, function, _arguments, _tail?} when function >= script_functions ->
-          [Enum.at(names, function - script_functions, "")]
+      {:call, function, _arguments, _tail?} when function >= script_functions ->
+        [Enum.at(names, function - script_functions, "")]
 
-        _other ->
-          []
-      end)
+      _other ->
+        []
+    end)
+  end
 
+  # The modules of those functions. The functions without a module are not in
+  # a module that a dialect could leave out, and neither is the function behind
+  # the operator =~, which a script cannot name.
+  defp modules(called) do
     modules =
       for name <- called,
+          name != @matches,
           [module, _function] <- [String.split(name, ".", parts: 2)],
           module != "Kernel",
           uniq: true,

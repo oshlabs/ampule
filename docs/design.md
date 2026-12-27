@@ -275,7 +275,7 @@ The suggested file extension for scripts is `.amp`. Where scripts are kept is th
 | Map | `%{name: "alice", "key" => 1}` | Keys are numbers, atoms or text. |
 | Range | `1..10`, `1..10//2` | Whole numbers only. **(P1)** |
 | Function | `fn x -> x + 1 end`, `&(&1 + 1)` | |
-| Regular expression | `~r/^\+31/` | Only in a dialect that switches it on. Section 9.5. |
+| Regular expression | `~r/^\+31/`, `~r{^/calls/(\d+)$}i` | Only in a dialect that switches it on. It stays inside its script. Section 9.5. |
 | Struct | `%SIP.URI{host: "example.com"}` | Only structs that the dialect exposes. Section 5.4. |
 
 Values are immutable, as in Elixir. There are no process identifiers, references, ports or native functions inside a script, and none can get in: the door refuses them (section 9.4).
@@ -356,6 +356,8 @@ Patterns mean what they mean in Elixir. **(B15)**
 | Logic | `and` `or` `not` `&&` `\|\|` `!` |
 | Text and lists | `<>` `++` `--` `in` |
 | Other | `\|>` (pipe), `..` (range), `=~` (text against a regular expression) |
+
+`=~` comes with regular expressions, so a dialect without the feature `:regex` does not have it. As in Elixir, it takes a text on its right as well, and then says whether the text on the left has that text in it. It cannot stand in a guard, where Elixir does not take it either: a search is many steps, and a guard is one. **(B119)**
 
 A field is read with `state.tries`, an entry of a map or of a list of options with `options[:timeout]`. `value[key]` gives `nil` when the map has no such key, when the list has no such name, and when the value is `nil`, so `settings[:retry][:delay]` needs no check in between. On anything else it is a script error. A value of the context is read with `@caller`.
 
@@ -519,18 +521,18 @@ The first version has this list. **(P3)**
 | Module | Functions |
 |---|---|
 | No module name | the `is_*` checks of section 5.6, `abs`, `div`, `rem`, `round`, `trunc`, `floor`, `ceil`, `min`, `max`, `length`, `hd`, `tl`, `elem`, `put_elem`, `tuple_size`, `map_size`, `byte_size`, `to_string`, `inspect`, `raise`, `then` |
-| `String` | `length`, `upcase`, `downcase`, `capitalize`, `trim`, `trim_leading`, `trim_trailing`, `split`, `replace`, `contains?`, `starts_with?`, `ends_with?`, `slice`, `at`, `first`, `last`, `pad_leading`, `pad_trailing`, `duplicate`, `reverse`, `to_integer`, `to_float` |
+| `String` | `length`, `upcase`, `downcase`, `capitalize`, `trim`, `trim_leading`, `trim_trailing`, `split`, `replace`, `match?`, `contains?`, `starts_with?`, `ends_with?`, `slice`, `at`, `first`, `last`, `pad_leading`, `pad_trailing`, `duplicate`, `reverse`, `to_integer`, `to_float` |
 | `Integer`, `Float` | `parse`, `to_string`, `Float.round`, `Float.floor`, `Float.ceil` |
 | `List` | `first`, `last`, `flatten`, `wrap`, `delete`, `delete_at`, `insert_at`, `replace_at`, `duplicate`, `to_tuple` |
 | `Tuple` | `to_list` |
 | `Map` | `new`, `get`, `fetch`, `fetch!`, `put`, `put_new`, `delete`, `has_key?`, `keys`, `values`, `merge`, `take`, `drop`, `to_list`, `update`, `update!` |
 | `Keyword` | `get`, `fetch`, `put`, `delete`, `has_key?`, `keys`, `values`, `merge` |
 | `Enum` | `map`, `filter`, `reject`, `reduce`, `each`, `find`, `find_index`, `any?`, `all?`, `count`, `sum`, `min`, `max`, `min_by`, `max_by`, `sort`, `sort_by`, `uniq`, `reverse`, `join`, `map_join`, `member?`, `at`, `take`, `drop`, `take_while`, `drop_while`, `zip`, `with_index`, `concat`, `flat_map`, `group_by`, `frequencies`, `chunk_every`, `split_with`, `empty?`, `to_list` |
-| `Regex` | `match?`, `run`, `named_captures`, `scan`, `replace`, `split`. Only with regular expressions switched on. |
+| `Regex` | `match?`, `run`, `named_captures`, `scan`, `replace`, `split`, `source`, `names`. Only with regular expressions switched on. |
 
 A function is added to the list when it has a price, a size check, documentation with a doctest, and a place in the generator of the fuzz tests (section 12.3).
 
-**As it is built.** All of the list is there except `Regex`, which comes with regular expressions: 141 functions, counting each number of arguments. Each module has a page, `Ampule.Library.String` and so on, that says for every function what it takes, what it costs and what it gives, with examples that are tests. **(B71)**
+**As it is built.** All of the list is there: 152 functions, counting each number of arguments. Each module has a page, `Ampule.Library.String` and so on, that says for every function what it takes, what it costs and what it gives, with examples that are tests. **(B71)**
 
 - **Two kinds of function. (B58)** A function that takes no function is written in Elixir. It checks what it is given, says what its work costs before it does it, and holds what it makes to the limits. A function that takes a function is written in the script language, and so are `then/2` and the forms of `Map.new`, `Map.merge`, `Enum.count`, `Enum.all?` and `Enum.any?` that take one. A dialect names the modules that its scripts can call with `library:`, and has them all unless it says so.
 - **The functions without a module name are words of the language. (B59)** Of the first row of the table, `round`, `trunc`, `floor`, `ceil`, `min`, `max`, `put_elem`, `to_string`, `inspect` and `then` are functions of the library, and the others are part of the language (section 5.6). Neither a function of a script nor a command can have one of these names. A variable can.
@@ -540,6 +542,8 @@ A function is added to the list when it has a price, a size check, documentation
 - **An atom is taken in both its forms.** An option such as `trim: true` or `:desc` is read whether the dialect has that atom in its vocabulary or not.
 - **A range is counted through where that is all a function needs.** `Enum.each/2`, `Enum.reduce/2,3`, `Enum.take/2`, `Enum.drop/2` and `Enum.zip` do not make a list of a range, and neither do the functions that can work out their answer, such as `Enum.sum/1`, `Enum.count/1`, `Enum.at/2` and `Enum.member?/2`. They take a range of any length, and the first two cost the steps of going through it. The other functions make the list, which has the limit below.
 - **What one call can do has limits (section 9.2).** One call makes or copies 65,536 elements at most, and does the work of 562,144 steps at most, with the default limits. So a text of more than about 140 KB cannot be reversed, and a map of more than about 35,000 entries cannot be listed, in one call. With long texts as keys it is fewer entries. A character has less than 4,096 bytes for the functions that count characters **(B65)**, `Float.parse/1` reads a number of 1,024 bytes at most **(B67)**, and a padding has 256 bytes at most.
+- **`Regex` comes with the feature, and `String` takes a regular expression. (B116)** The module `Regex` is there in a dialect that has the feature `:regex` and does not leave the module out with `library:`. `String.split/2,3`, `String.replace/3` and `String.match?/2` take a regular expression where Elixir's take one, and need the feature only. `Regex.source/1` and `Regex.names/1` are there beyond the designed list, because a script cannot look into a regular expression in another way. What is left out: `Regex.compile/2` and `Regex.escape/1`, since a pattern is written out and never made from a text, and the options `capture:`, `return:`, `offset:`, `include_captures:` and `on:`.
+- **A function that searches is written in the script language, and is its own loop. (B117)** A search is many steps, so a run has to be able to pause in the middle of one. The functions of `Regex`, `=~` and the three of `String` are therefore written in the script language, around a function that does a bounded piece of the search and that only the library can call (section 9.5). Each of them goes round in a function of its own name. A call from one function of the library to another leaves a frame behind, so that a report can say which function the script called, and a frame keeps what its function holds. With one loop for all of them, a run in the middle of a search would hold the text twice, in the function that the script called and in the loop, and a text of half the size that a run can be stored with could not be searched and stored. A call to a function of the same name takes the place of its caller. So `String.split("a,b", ",")` costs 23 steps where it cost a few before: it is a function of the script language now, which looks at its pattern first.
 - **An error names the function.** `String.to_integer needs a whole number in digits, but this is "4 apples"`. A function that is written in the script language says the same when it is given something that none of its clauses takes, at the place where the script called it.
 
 **Not in the trial:** the library itself. The trial has the mechanisms it rests on: charging by size, refusing before allocating, and the counted walk of section 9.4.
@@ -596,6 +600,10 @@ A script author who knows Elixir should expect these differences.
 - **A map hands out its entries in the order of its keys,** and atoms in the order of their names (section 5.10). In Elixir the order of atoms depends on the VM.
 - **Sorting, `min` and `max` follow `<`.** A list of numbers and texts mixed, of atoms or of tuples is put in order with a function that says how, as in `Enum.sort(list, fn a, b -> ... end)`.
 - **A character has less than 4,096 bytes** for the functions of `String` that count characters, and `Float.parse/1` reads a number of 1,024 bytes at most (section 9.3).
+- **A regular expression cannot ask for what a group matched, and cannot look ahead or behind** (section 9.5). A pattern that does is a compile error, and so are a few rarer things of Elixir's patterns. What a pattern is taken with, it means as in Elixir.
+- **A regular expression is written out.** There is no `Regex.compile/2`, and `~r` takes no `#{}`.
+- **Two regular expressions are equal when they are written the same,** with the same modifiers. In Elixir 1.20 on Erlang/OTP 29, `~r/a/ == ~r/a/` is false.
+- **What one call of `Regex` gives has a size:** the bytes of one value for its texts together, and 65,536 matches (section 9.5).
 
 ## 6. Dialects
 
@@ -836,18 +844,18 @@ use Ampule.Dialect, features: [:if, :case, :pipe]    # exactly these
 | `:def` | `def` and `defp` | on |
 | `:import` | script modules | on |
 | `:raise` | `raise` | on |
-| `:regex` | `~r` and `=~` | off |
+| `:regex` | `~r`, `=~` and the module `Regex` of the library | off |
 | `:bits` | `<<...>>` as a value and as a pattern | off |
 
 Values, variables, patterns with `=`, operators, guards, ranges, the functions of the language such as `length`, calls to commands and effects, the context and text interpolation are always there. **(P10)**
 
-A stored program names the features that its code uses, among them `:with`, `:raise` and `:bits`, and is refused by a dialect that has one of them switched off (section 7.2).
+A stored program names the features that its code uses, among them `:with`, `:raise`, `:regex` and `:bits`, and is refused by a dialect that has one of them switched off (section 7.2).
 
 A dialect without `:fn`, `:def` and `:import` has no way to repeat anything, so every script in it ends. That is a property worth having for a language of routing rules.
 
 Further options:
 
-- `library: [String, Map]` limits the library to these modules. Without the option, the whole library of section 5.10 is there.
+- `library: [String, Map]` limits the library to these modules. Without the option, the whole library of section 5.10 is there. `Regex` is there with the feature `:regex` only, whatever the option says. **(B116)**
 - `atoms: :declared` switches script atoms off (section 5.3).
 - `limits: [...]` sets the limits for runs of this dialect (section 9.7). The host can set others for a single run.
 
@@ -911,6 +919,8 @@ A program is immutable data, an `%Ampule.Program{}`. Any number of runs can use 
 | `format` | the version of the stored form |
 
 What a program needs is read off its code: the features whose constructs are in it, among them `:with`, `:raise` and `:bits`, the commands and the effects that it calls, the modules of the library that it calls, the names of the context that it reads, the structs that it names, each with the fields that it uses and whether it builds or changes one, in its nodes, its patterns and its guards, the events that it has handlers for, and the entries that it has blocks of, each with whether those blocks have keys. `unless` and `cond` are code of `if`, and `&` is code of `fn`. A program that was built from script modules needs `:import`, and it needs `:def` only for the functions that the script itself defines. **(B101)**
+
+**A regular expression is in the code as its text. (B115)** The node of a `~r` holds the pattern and the modifiers. When a program is linked to its dialect, after compiling and after loading, each pattern is compiled to the instructions of the matcher (section 9.5), and a pattern that stands twice in a script is compiled once. The instructions are not hashed and not stored.
 
 **The blocks and the handlers stand beside the code. (B85)** A block is a function without arguments, and a handler is one that takes the value of its event or nothing. The code lists each block with its name, its key and the number of its function, and each handler with its event. The list is part of what is hashed.
 
@@ -1110,7 +1120,7 @@ end
 
 A snapshot holds the version of its format, the hash of the program, the state of the machine (node numbers, variables, continuation), the context, the counters (steps used, effects asked for), the quotas, the limits and the arguments of the request that is open. It does not hold the program. The host keeps programs by their hash.
 
-**The form. (B37)** Four bytes that say what it is, `AMPR`. One byte for the version of the form. One byte that says whether it is signed. The 32 bytes of the hash. The 32 bytes of the signature, when there is one. Then the state, in Erlang's external term format. A value of a script is written in a form of its own: an atom of either kind as its name, and a tuple, a map and a function value each as a tagged tuple with a list. So no atom that comes from a script is in the binary, and no map, whose order in that format is not fixed.
+**The form. (B37)** Four bytes that say what it is, `AMPR`. One byte for the version of the form. One byte that says whether it is signed. The 32 bytes of the hash. The 32 bytes of the signature, when there is one. Then the state, in Erlang's external term format. A value of a script is written in a form of its own: an atom of either kind as its name, a tuple, a map and a function value each as a tagged tuple with a list, and a regular expression as its pattern and its modifiers. **(B115)** So no atom that comes from a script is in the binary, and no map, whose order in that format is not fixed.
 
 **Why snapshots are small.** The code is referred to by number, so a snapshot holds only values and node numbers.
 
@@ -1124,6 +1134,8 @@ A snapshot holds the version of its format, the hash of the program, the state o
 
 **A paused run is measured when it is stored. (B30)** It holds whatever its script was working on. `dump/2` counts first, with a walk that builds nothing, and gives `{:error, error}` with the reason `:state_too_large` for a run that holds too much. The run is as it was, and can go on to a place where it waits. So `dump/2` returns `{:ok, binary}` or that error. It raises for a run that has ended, which is a mistake of the host.
 
+**A text is counted once for every place that holds it.** The walk that measures a run counts what it would write, and a text that two variables hold is written twice. With the default limit of 100,000 parts, at 8 bytes of text for a part, a paused run can be stored while the texts in its variables and in its calls are under 800 KB together. A run in the middle of a search holds the text of the search in the function of the library that searches, and usually in a variable of the script as well. So a search through a text of over about 400 KB cannot be stored while it goes on, and `dump/2` says so with `:state_too_large`. The run is as it was and can go on. Counting and writing a text once is in section 14.
+
 **Measured.** A run that waits with one variable is written out in under 1 µs, as 203 bytes, and read back in 1.3 µs. One that waits with 5,000 rows in a variable is 484 KB, written out in 2 ms and read back in 6 ms. The signature adds 0.4 ms to each.
 
 **Measured.** Under the limit of 100,000 parts, a run that held nested tuples up to that limit was 476 KB written out. Writing it fitted into a process limited to 8 MB of memory, and writing it and reading it back into one limited to 32 MB. Refusing a paused run that holds a tuple of 2^60 parts fitted into 2 MB. Before `dump/2` counted first, a refusal built up to the limit and needed 32 MB.
@@ -1135,6 +1147,7 @@ A snapshot holds the version of its format, the hash of the program, the state o
 - **The frame of a block and the frame of a handler are checked like the others. (B91)** Such a frame is the last of what remains to be done, and nowhere else. It names a block or a handler of the program. That of a handler names a wait that is an effect, and at most 5 calls that are calls.
 - **A value is checked against the larger of two limits:** that of the run and that of the program. A run holds what its script writes out, which is within the limits that the program was compiled with, and what it makes, which is within its own. The two differ when the host gives one run limits of its own. **(B41)**
 - **The context is checked against the dialect as it is now.** A name that the dialect no longer declares is dropped. A name that the program reads must be there, with a value of its type.
+- **A regular expression must be one that the program has. (B115)** A snapshot names it by its pattern and its modifiers, and the run gets the one that the program was linked with. So loading a snapshot compiles nothing, and whoever changes a snapshot cannot put a pattern into a run. What a search stands at is a value like any other when it is loaded, and the matcher checks it before it goes on (section 9.5).
 - **A compressed binary is refused.** Its size says nothing about the size of what it holds.
 - `Ampule.dump(run, sign: key)` adds a signature (HMAC with SHA-256) over the hash and the state, and `Ampule.load(binary, program, verify: key)` checks it first, before anything is decoded. With `verify:`, a snapshot that is not signed is refused as well. Without it, a signed snapshot is read like any other.
 - **A struct of the host is stored by the name of its module and the names of its fields, as text. (B81)** It is loaded as the struct that the host has now. The dialect must expose it. The fields are those of its `defstruct` today, and the check of the host is asked again, because its rules may have changed while the run was stored. A struct that was stored with other fields goes to the function that the dialect names as `upgrade:` (section 8.7). The name of a field that the struct no longer has becomes an atom only when the VM has that atom already, which it has when that function names the field. A struct holds no function value, in a snapshot as anywhere.
@@ -1309,6 +1322,7 @@ The charges as they are built **(B9)**:
 | `<<>>` as a pattern | 1 for every segment, and 1 more for every 64 bytes of a whole number that is read |
 | A function of the library that is written in Elixir | what its page says, by the size of what it is given and of what it makes: for most of them 1 for every 2 to 16 bytes of a text, or 1 for every 1 to 8 elements of a list. Putting n values in order costs about n / 4 times the number of times that n can be halved, and more for texts by their bytes. Listing a map costs putting its keys in order. **(B70)** |
 | A function of the library that is written in the script language | the steps of its code, 10 to 18 for every element that it hands to the function it was given |
+| A search for a regular expression | 1 for every instruction of the pattern that the matcher looks at: a few for every character of the text, and more for a pattern with many ways to match. 32 for a question about a character beyond ASCII. The search goes on in pieces of 16,384 at the most, with a few steps of the script language between two (section 9.5). **(B113)** |
 
 An operation is charged when it is done, so the count can go below zero. The run then pauses before the next node, and the next call pays what is owed (section 8.1).
 
@@ -1459,25 +1473,97 @@ Ampule therefore has a matcher of its own that does not go back. It walks throug
 - **It can be paused.** A match on 64 KB under a budget of 50,000 steps took 13 calls, with the state stored in between, and gave the same answer.
 - **A compiled pattern is plain data** inside the program, so it survives being stored.
 
-What a script author gets:
+**As it is built.** The rest of this section says what the library has. The numbers above are those of the trial.
 
-| Script | Result |
+**The matcher. (B109)** A pattern is compiled to instructions: take a character, take one of a set, go on at two places, jump, note where a group starts or ends, hold at a place such as `^`. The matcher goes through the text once. At each character it has a list of threads, one for each instruction that a way through the pattern has reached, and each thread carries the places that its groups have noted. The list is in the order in which an engine that goes back would try those ways. So the first thread that reaches the end of the pattern is the match that the BEAM's engine finds, with the same groups. There are never more threads than instructions.
+
+**What a pattern can have.** Characters and sets of them (`[a-z]`, `[^0-9]`, `\d`, `\w`, `\s` and their opposites, `.`), characters by their number (`\x41`, `\x{20AC}`), groups (`(...)`, `(?:...)`, `(?<name>...)`), `|`, the counts `*`, `+`, `?`, `{3}`, `{3,}` and `{3,5}`, each also in the form that takes as little as it can, and the places `^`, `$`, `\A`, `\z`, `\Z`, `\b` and `\B`. The modifiers are `i`, `m`, `s`, `x` and `u`. A pattern is written between any of the delimiters that Elixir has for `~r`, or as a block between `"""`.
+
+**What it cannot have** is refused when the script is compiled. The diagnostic points at the place inside the pattern, and most of them have a hint.
+
+| Script | Message |
 |---|---|
-| `~r` in a dialect that has not switched it on | compile error |
-| `if number =~ ~r/^\+31(\d{2})(\d+)$/ do` | works; 87 steps for the whole script |
-| `~r/(ab)\1/`, `~r/a(?=b)/` | compile error: backreferences and lookaround are not supported |
-| `~r/(a{1000}){1000}/` | compile error: needs 1,002,003 instructions, the limit is 5,000 |
-| `~r/#{x}/` | compile error: a pattern must be written out |
-| 40 nested groups that each capture a subject of 64 KB | refused before allocating (2.7 MB of captures) |
+| `~r/a/` in a dialect that has not switched it on | `~r is switched off in this dialect` |
+| `~r/(ab)\1/` | `asking for what a group matched, as in \1, is not supported`, with the hint `a pattern of a script never goes back, so it cannot ask for the same text again` |
+| `~r/a(?=b)/` | `looking ahead is not supported`, with the hint `a pattern of a script goes through the text once, and never looks at a place twice` |
+| `~r/(a*)*/` | `a count around something that can match nothing is not supported, as in (a*)*`, with the hint `what is counted has to take a character at least, as in (a+)*` |
+| `~r/a++/` | `a count that keeps what it has taken, as in a++, is not supported` |
+| `~r/a\Cb/` | `\C is not supported`, with the hint `it takes one byte, which can be half of a character` |
+| `~r/[[:alpha:]]/` | `a named set such as [:alpha:] is not supported`, with the hint `the characters are written out, as in [A-Za-z]` |
+| `~r/(?i)a/` | `this kind of group is not supported`, with the hint `there are (...), (?:...) and (?<name>...), and the modifiers stand behind the pattern, as in ~r/a/i` |
+| `~r/\p{L}/`, `~r/\R/` and any other escape that is not in the list above | `\p is not supported in a pattern of a script` |
+| `~r/a{1001}/` | `a count is 1000 at the most` |
+| `~r/(a{1000}){1000}/` | `this pattern needs 1,002,003 instructions, and the limit is 5,000`, with the hint `a count such as {1000} repeats everything that it stands behind` |
+| A pattern of 257 bytes | `a pattern is 256 bytes long at the most, and this one has 257` |
+| `~r/a/q` | `the modifier q is not supported`, with the hint `the modifiers are i, m, s, x and u` |
+| `~r/#{x}/` | `a pattern is written out: ~r cannot have #{} in it` |
 
-The price is that backreferences and lookaround cannot be offered. A matcher of this kind cannot do them. That price was accepted in the discussion.
+An escape that the matcher does not know is refused, and never read as the letter behind the backslash. So a pattern never means something else in a script than it means in Elixir. The price is that backreferences and lookaround cannot be offered. A matcher of this kind cannot do them. That price was accepted in the discussion.
 
-Still to settle and to build:
+**A count around something that can match nothing. (B110)** Choice P22 refuses such patterns, because the trial matcher differed from the BEAM's engine on them. As built, the refusal is for a count without a highest number: `*`, `+` and `{2,}`. Those make a loop in the instructions, and the loop is where the two could differ. A count with a highest number, as in `(?:a?){3}`, is written out as that many copies. It has no loop, it agrees with the engine in every case that was compared, and it is allowed.
 
-- **Patterns in which a loop wraps something that can match nothing,** such as `(c*)*`. In 147 of 22,725 random cases of that kind, the trial matcher differed from the BEAM's engine, mostly in what a group captured. Such patterns are refused when the script is compiled. **(P22)**
-- **Modifiers** (`i`, `m`, `s`, `x`, `u`), **Unicode classes**, and **replace, scan and split,** which need the same size check as captures.
+**A pattern means what it means in Elixir, also where that is not what one expects. (B111)**
 
-**For commands,** Ampule ships a guarded way to call the BEAM's engine, because a dialect author will sometimes run a pattern of the host on text from a script. In it, errors are always reported, the step limit is low (the patterns above then failed in under 1 ms), the depth is limited (the 953 MB case then failed within 2 ms and used no extra memory), the subject has a size limit, and `\C` is refused. Compiling a pattern costs 0.7 µs, so it needs no cache.
+- **Bytes or characters.** Without `u` a pattern works on bytes, as in Elixir: `.` takes one byte, and an `é` in the pattern is two. With `u` it works on characters, `\d`, `\w`, `\s`, `\b` and `i` follow Unicode, and the text must be valid UTF-8. A text that is not ends the run with `:bad_argument`.
+- **The modifier `s`.** Elixir asks the engine for two things with it: a `.` that takes the end of a line, and lines that end at a carriage return, at a line feed, or at the two together. So `$`, `\Z` and `^` under `m` hold at each of those in a pattern with `s`. The matcher does the same. It also does two things that the engine does in that mode, which the random comparison found: a pattern that names neither of the two characters is not tried from the place between a carriage return and a line feed, and neither is one of which every way starts with `^` under `m`.
+- **Groups that took no part.** `Regex.run(~r/(a)?(b)/, "b")` gives `["b", "", "b"]`, and the groups behind the last one that took part are left out, as in Elixir.
+
+**The BEAM's engine is asked about one character at a time. (B112)** Which characters are letters, digits and blanks, and which are the same letter in another case, is knowledge about Unicode that the engine has and that Ampule does not repeat. For a character beyond ASCII, a pattern with `u` that needs to know asks the engine. The text of the question is that one character, 4 bytes at the most. The pattern of the question is one that Ampule writes from the numbers of characters and from the letters `d`, `w` and `s`, and never text of a script. A question takes about a microsecond and has no way to take longer. Rule 3 of section 9.8 says this now. A set of letters of ASCII needs no question: a test goes through every character that there is, and only U+017F, the long s, and U+212A, the Kelvin sign, are a letter of ASCII in another case. The parser knows those two.
+
+**The price. (B113)** One instruction that the matcher looks at is one step. Noting the place of a group copies the places of the thread, and costs one more for every 8 of them. A question to the engine costs 32, and a set with ranges beyond ASCII one more for every 8 ranges. The search itself is a function that is written in Elixir and that only the library can call. It does 16,384 steps of work at the most and then gives back where it stands: the place in the text, the best match so far, and the threads. The function that the script called, `Regex.run/2` or `=~`, is written in the script language and calls it again until the search is done (rule 3 of section 5.10). So a run that is asked to pause does so at most 16,384 steps late, and what the search stands at is a value in a variable of that function, which a snapshot takes like any other.
+
+**A pattern that can only match at the start of the text is tried there only.** That is one of which every way starts with `\A`, or with `^` without `m`. `number =~ ~r/^\+31/` costs the same for a number of 12 bytes and for a text of a megabyte.
+
+**Measured**, on the machine of the other measurements. The steps are those of the whole script, and the time in brackets is that of Elixir's `Regex` for the same pattern and text.
+
+| Script | Steps | Time |
+|---|---|---|
+| `"+31201234567" =~ ~r/^\+31/` | 45 | 2.6 µs (1.1 µs) |
+| `Regex.run(~r/^\+31(\d{2})(\d+)$/, "+31201234567")` | 110 | 6.1 µs (1.6 µs) |
+| `Regex.named_captures(~r/^(?<user>[^@]+)@(?<host>.+)$/, "ann@example.com")` | 142 | 6.1 µs (1.5 µs) |
+| `String.split("a, b,c ,d", ~r/\s*,\s*/)` | 148 | 6.5 µs (2.6 µs) |
+| `Regex.replace(~r/[^0-9]/, "+31 (20) 123-45-67", "")` | 166 | 9.9 µs (3.4 µs) |
+| `~r/ERROR\|WARN\|timeout \d+ms/` in a log line of 2 KB that has none of them | 18,600 | 600 µs (3.9 µs) |
+| `^(a+)+$` on 30 times `a` and a `b` | 341 | 16 µs. The BEAM's engine tries for about 100 ms and gives up. |
+| `^(a+)+$` on 1 MB of `a` | 10.1 million | 0.40 s |
+| `(a?){10}a{10}b` on 64 KB | 5.5 million | 0.16 s. The BEAM's engine: 2.2 s. |
+| `^((a\|b)(a\|b))*c` on 1 MB | 16.6 million | 0.45 s, in the memory of the process. The BEAM's engine: 953 MB outside of it. |
+
+- **A short pattern on a short text costs 3 to 4 times what it costs in Elixir.** That is the price of an interpreter around the search, and it is a few microseconds.
+- **A search through a long text for a pattern that can start anywhere is the slow case,** about 150 times slower than the engine for the log line. The matcher starts the pattern anew at every character, which is 9 instructions here, where the engine first looks for a character that a match can start with. Doing the same is in section 14. The steps are counted either way.
+- **The same answers.** Before the fuzz tests were written, 320,000 random pairs of pattern and text were compared with the BEAM's engine, for the first match and for all matches, with the place of every group, and none differed. The fuzz tests compare 1,200 more with every build and 120,000 with `mix fuzz` (section 12.3).
+- **Paused and stored.** A search for `(a\|b)*c` in 64 KB, in calls of 50,000 steps, stopped 17 times. Each time the run was stored, 66 KB at the most, and loaded again. It gave the same answer in the same 889,655 steps as in one call.
+
+**A regular expression is a value that stays in its script. (B114)** It is a sealed value (section 5.2): a variable can hold it, a function can take it, a list and a tuple can have it in them. Two are equal when they have the same pattern and the same modifiers. `inspect` shows it as it is written, `~r/a\/b/i`. It cannot be the key of a map, be put in order or be put into a text. It cannot leave: not as the result of a run, not as an argument of a command or an effect, not in a field of a struct, and none comes in through the context or an answer.
+
+**A program holds the text of its patterns. (B115)** The code has the pattern and its modifiers, and that is what is hashed and stored. The instructions are made from it when the program is linked to its dialect, after compiling and after loading, so a stored program has no instruction that somebody could have changed. A program that is loaded has every pattern compiled again under the same rules, and one with a pattern that does not compile is refused. All the patterns of a program together have 20,000 instructions at the most, since a program keeps each of them as the matcher walks it. In a snapshot a regular expression is its pattern and its modifiers, and it must be one that the program has: loading a snapshot compiles nothing, and no pattern comes out of one.
+
+**What a search stands at is checked when it comes back.** The state of a search that was stored is a value of the run, and whoever can change a snapshot can change it. The matcher looks at a state before it goes on from it: the place is in the text, no thread is at an instruction that the pattern has not, and each has a slot for every place. It looks at the match that comes of it as well: every place is in the text, and each start is before its end. A state that fails ends the run with the error `:bad_argument`. One that passes can give a match that the search would not have found, but not one that is not in the text.
+
+**What one call gives is counted together. (B118)** The texts that one call of `Regex` gives hold no more bytes together than one value can have, and one call finds 65,536 matches at the most, with the default limits. `Regex.scan/2` counts the matches and the pieces of every match together against that number. All of it is checked before anything is made.
+
+| Script | What happens |
+|---|---|
+| 40 nested groups around `.*` on a text of 64 KB | `what Regex.run gives would hold 2686976 bytes of text, and what one call gives can hold 1048576 at most` |
+| A replacement that would turn 10 KB into 50 MB | `Regex.replace is given more than it can work on in one call`, before anything is made |
+| `Regex.scan(~r/a/, text)` on 100,000 times `a` | `Regex.scan makes or copies 65536 elements at most in one call, and this would be more` |
+
+The result of a replacement is put together in one text, whose size is worked out first. The first version of `Regex.scan/2` and of `Regex.replace/3` did neither, and the test of section 12.3 that calls every function with the largest values found them at 32 MB of memory for one call.
+
+**For commands: `Ampule.Regex`. (B120)** A dialect author will sometimes run a pattern of the host on text from a script. That goes to the BEAM's engine, which is safe for the pattern, since the host wrote it, and not for the text. `Ampule.Regex.match/3`, `run/3`, `named_captures/3` and `scan/3` call the engine with a guard around it and give `{:ok, result}` or `{:error, reason}`.
+
+| Guard | Default | Reason when it is reached |
+|---|---|---|
+| The size of the text | 65,536 bytes | `:text_too_long` |
+| The tries of the engine from one place | 100,000 | `:match_limit` |
+| The depth of the engine, which its memory outside of the process grows with | 10,000 | `:depth_limit` |
+| The time of the whole search | 100 ms | `:timeout` |
+| The memory of the process that searches | 8 MB | `:too_large` |
+
+- **The search runs in a process of its own.** The limit of the engine counts its tries from every place in the text anew, so it does not bound the time: `(a?){10}a{10}b` on 64 KB ran 2.2 s under a limit of 100,000. The timeout does. A second process stops the search when the time is over, so the guard does not depend on the caller being alive.
+- **A search that was given up is an error,** and never "no match". One case needed care: when all the matches are asked for and the engine gives up at a later match, Erlang's `:re.run/3` fails with an error of its own instead of giving the reason (seen with Erlang/OTP 29.2). The guard reports that as `:match_limit`. The fuzz test found it, in the comparison and not in the matcher.
+- **What was matched comes back as pieces of the text,** so nothing is copied, and a pattern with `\C` raises, since it can give half of a character.
+- **Measured.** `^(a+)+$` on 31 bytes: `{:error, :match_limit}` after 1 ms. `^((a\|b)(a\|b))*c` on 1 MB, with a size limit that lets the text in: `{:error, :depth_limit}` after 0.3 ms, where the engine without the guard took 953 MB. `(a?){10}a{10}b` on 64 KB: `{:error, :timeout}` after 101 ms. A guarded call costs 5.5 µs, against 0.9 µs for `Regex.run/2`.
 
 ### 9.6 Other resources of the VM
 
@@ -1500,7 +1586,7 @@ Each limit is a field of `%Ampule.Limits{}`. A dialect sets the limits for its r
 |---|---|---|
 | Size of a script with its modules | compile error | 262,144 bytes |
 | Number of script modules | compile error | 16. As built this is a fixed number and no field of the limits. **(B107)** |
-| Regular expression: length, instructions, repeat count | compile error | 256 bytes; 5,000; 1,000 |
+| Regular expression: length, instructions, repeat count | compile error | 256 bytes; 5,000; 1,000. As built there is one more, 20,000 instructions for all the patterns of a program, and none of the four is a field. **(B115)** |
 | Memory and time of the compiling process | compile error | not in the trial |
 | Steps of one call | paused, `:slice` | 1,000 to 100,000 |
 | Steps of the life of a run | paused, `:budget` | 1,000,000 to 2,000,000 |
@@ -1513,6 +1599,8 @@ Each limit is a field of `%Ampule.Limits{}`. A dialect sets the limits for its r
 | Work of one call of the library (section 9.2) | script error | the limit for one step: 562,144 steps |
 | Elements that one call of the library makes or copies | script error, before allocating | the bytes of one value / 16: 65,536 |
 | Bytes of one character, for the functions that count characters | script error | 4,096. Not a field. |
+| Text that one call of `Regex` gives, all of its pieces together | script error, before allocating | the size of one value: 1 MB **(B118)** |
+| Work of one piece of a search for a regular expression | the search goes on in the next step | 16,384 steps. Not a field. **(B113)** |
 | Memory of the worker process | worker killed, run failed | 8 MB and 32 MB. With the library: 64 MB or more (section 9.3). |
 | Time without a report from the worker | worker killed, run failed | 2 s |
 | Events held for a run | the event is refused | not in the trial |
@@ -1529,7 +1617,7 @@ Each rule below was a hole in the trial until it was measured. None of them can 
 
 1. **Never apply an operation of the BEAM whose cost depends on the size of a value to a value of a script.** Use the counted walk (section 9.4).
 2. **The budget belongs to the run for its whole life.** The steps of one call are only scheduling. Quotas, the cap on depth, the cap on the state and the watchdog complete it (section 9.2).
-3. **A pattern from a script never reaches the BEAM's regular expression engine** (section 9.5).
+3. **A pattern from a script never reaches the BEAM's regular expression engine** (section 9.5). The matcher asks that engine what Unicode says about one character, with a pattern that Ampule writes from numbers and a text of 4 bytes at the most. **(B112)** A command that runs a pattern of the host on a text from a script calls the engine through `Ampule.Regex`.
 4. **The process memory limit is a backstop with known gaps** (section 9.3). Tests of memory always run with a limit of the operating system and with bounded sizes.
 5. **An exception inside the interpreter's process is a way to attack.** The reason of the exit and the stack trace hold values of the script, whole argument lists, and are copied in full to every process that is linked to the dying one or monitors it. The memory limit of the dying process does not apply to that copy. In the trial, a script of one line that made the interpreter raise while it held a tuple nested in itself 22 levels deep pushed the memory of the node up by between 100 MB and 1 GB. So every operation checks what it is given and returns an error value, a last rescue turns anything else into an error of fixed size, and nothing prints, sends or formats an exception or a stack trace that came out of the interpreter.
 6. **Charge all work whose cost depends on the size of a value,** including the interpreter's own measuring. An operation of bounded size may overdraw, and the debt is paid by the next call.
@@ -1586,6 +1674,11 @@ Section 4.6 shows the form. More messages of the trial:
 | A block that is written twice | `the block route "internal" is written twice` |
 | A block that is called | `route is a block of this dialect, and a block cannot be called`, with the hint `what two blocks share goes into a function` |
 | A mistake inside a script module | the same messages, with the place in the module: `routing.amp:13:29` |
+| A regular expression in a dialect without them | `~r is switched off in this dialect`, `=~ is switched off in this dialect` |
+| `Regex` in a dialect that leaves it out of its library | `the module Regex of the library is switched off in this dialect` |
+| Something in a pattern that the matcher cannot do | `looking ahead is not supported`, at the place inside the pattern, with the hint `a pattern of a script goes through the text once, and never looks at a place twice`. Section 9.5 has more of them. |
+| Patterns that are too large together | `the patterns of this script are too large together: they need more than 20000 instructions` |
+| `=~` in a guard | `this cannot stand in a guard` |
 
 ### 10.3 While a script runs
 
@@ -1785,7 +1878,7 @@ Elixir stays ahead in the last three rows. Warnings and several errors are plann
 | `Ampule.Limits` | The limits of section 9.7: `new/1`, `merge/2`, `ceiling/1`, `valid?/1` |
 | `Ampule.Symbol` | A script atom as host code sees it |
 | `Ampule.Runner` | The process that owns a run (section 8.8) |
-| `Ampule.Regex` | The guarded regular expressions for commands (section 9.5) |
+| `Ampule.Regex` | The guarded regular expressions for commands (section 9.5): `match/3`, `run/3`, `named_captures/3`, `scan/3` |
 
 Everything else is internal and has `@moduledoc false`: the reader of Elixir's syntax tree, the compiler, the machine, the door, the library and the matcher for regular expressions.
 
@@ -1895,7 +1988,27 @@ end
 defmodule Ampule.Error do
   @type t :: %__MODULE__{reason: atom, message: String.t(), report: Ampule.Report.t()}
 end
+
+defmodule Ampule.Regex do
+  @type reason ::
+          :text_too_long | :invalid_text | :match_limit | :depth_limit | :timeout | :too_large
+
+  @type option ::
+          {:max_bytes, pos_integer}
+          | {:match_limit, pos_integer}
+          | {:depth_limit, pos_integer}
+          | {:timeout, pos_integer}
+          | {:memory, pos_integer}
+
+  @spec match(Regex.t(), binary, [option]) :: {:ok, boolean} | {:error, reason}
+  @spec run(Regex.t(), binary, [option]) :: {:ok, [binary] | nil} | {:error, reason}
+  @spec named_captures(Regex.t(), binary, [option]) ::
+          {:ok, %{String.t() => binary} | nil} | {:error, reason}
+  @spec scan(Regex.t(), binary, [option]) :: {:ok, [[binary]]} | {:error, reason}
+end
 ```
+
+`Ampule.eval/2` runs a script in the default dialect. Its option `enable:` switches features on that the default dialect has switched off, as in `Ampule.eval(script, enable: [:regex])`. **(B121)**
 
 The structs `Ampule.Program`, `Ampule.Report`, `Ampule.Limits` and `Ampule.Dialect` are described in sections 7.2, 10.3, 9.7 and 6.11.
 
@@ -1956,6 +2069,7 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   | Atoms and structs | 200,000 random terms at the door; 40,000 scripts answered with random host values. As built: see below. |
   | Error reports | 40,000 scripts |
   | Stored runs and stored programs that somebody changed | not in the trial |
+  | Regular expressions against the BEAM's engine | 28,387 pairs of pattern and text. As built: see below. |
 
   A fuzz test passes when there is no exception, no internal error, nothing stopped from outside by the memory limit or the watchdog, every call of bounded steps within a time limit, no atom made from script text, every report small and with a place, and no broken value handed to the host.
 
@@ -1974,8 +2088,15 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   **The fuzz test of script modules, as built. (B108)** `Ampule.Test.Generators.modular/1` writes each script twice: once with its functions in it, and once with every function in one of three modules that import each other, where the script keeps its imports, its main flow, its blocks and its handlers. About half of the functions are called by the name of their module wherever they are called, and a function that only its own module names is written with `defp`. Both scripts run under the same random limits, and the one in modules is held to these rules. It compiles. The loader is asked once for each module and for nothing else. The program lists the modules with the digests of their texts, and needs `:import`. It does what the other script does: the same result after the same steps, the same request to the host, the same error with the same message, in the function of the same name and after the same calls. Every place of its reports names the module of the function that it is in, and none in the script itself. In calls of a few steps it ends where one call ends. Stored and loaded it is the same program, and a run of it that is written out and read back at its stops ends where the others end. A second property makes a function private that is called from outside of its module, and the script must be refused with a message that names that function.
 
   Half of the scripts of the fuzz tests of events and of stored runs are built from modules, and a script of those tests that does not compile now breaks a rule. The compiler is given scripts with a module that has gone wrong, and must answer with a diagnostic that points into the text of that module. The test of atoms has a name of its own choosing as the name of a module, of a function in one, of a module that is not there and of one that is no module, and a stored program whose modules were given that name. Seven mistakes were planted in Ampule one at a time: a module that sees the imports of the script, a module that is fetched each time it is named, a call by the name of a module that leaves no frame behind in the main flow, a private function that can be called from outside, a program that does not need `:import`, a function value of a module that reports place in the script, and function values with a name that modules share. The fuzz tests found the first six. The seventh needs two modules with a function of the same name, which the generator does not write, and a unit test finds it. The first long run of these tests found a mistake that was not planted: a module with clauses where its functions stand, as in `defmodule M do x -> 1 end`, made `Ampule.compile/3` raise.
+  **The fuzz test of regular expressions, as built. (B122)** `Ampule.Test.Patterns` makes patterns at random out of everything that a pattern can have and out of some things that it cannot, with random modifiers, and texts out of the characters that the patterns name, ends of lines of every kind and characters beyond ASCII. Five rules are held to them. The matcher finds what the BEAM's engine finds, for the first match and for all of them, with the place of every group, and a pattern that it does not take is refused with a message and a place inside the pattern. A search that is done in pieces of a random size, with what it stands at written out and read back between two pieces, finds the same. The work of a search is under a bound that grows with the length of the text and the size of the pattern and with nothing else. Each function of `Regex`, the three of `String` and `=~` give in a script what Elixir gives for the same text of a call. And a run that searches a long text, stopped every few hundred or thousand steps, stored and loaded each time, ends as it does in one call, in the same number of steps.
+
+  The engine can be made slow by a random pattern, which is why scripts do not get it. So the test asks it in a process with a limit on its memory and its time, with a limit on its tries, and leaves out a pair on which it gives up. Elixir's own functions have no such limit and are asked only about a pair that the engine did not give up on. Elixir's evaluator is given text that the test made, and never text of a script author.
+
+  The generators of the other fuzz tests write regular expressions into their scripts: tests with `=~`, the functions of `Regex` and of `String` with 14 patterns, long searches, calls that are refused for their size, and a regular expression where none can stand. So they are in the scripts that are compared with Elixir, stored at every stop, and changed where they are stored, where a run can be in the middle of a search. The test of atoms has a name of its own choosing as the name of a group, as a modifier, as an option and in every place of a pattern where a name can stand.
+
+  Nine mistakes were planted in the matcher: the order of two ways swapped, `$` at the wrong place before a last line feed, a match that took nothing counted twice, a search that forgets its best match when it goes on, threads that are not folded, the place between a carriage return and a line feed, a dot that takes a line feed, a character of three bytes counted as two, and a byte beyond ASCII as part of a word. The short run of every build found seven of them. The one about the carriage return was found at 30 times the size, and is found by `mix fuzz`. The threads that are not folded were found by a test with fixed patterns in the same file, as a process that ran out of the memory it was given. The unit tests had missed two of the nine, and have trials for them now. The fuzz test also found a mistake that was not planted, in the guard for commands and in the test's own comparison: Erlang's function fails with an error of its own when the engine gives up at a later match of a search for all of them (section 9.5). And a long run of the fuzz test of the library found one from milestone 7: `String.duplicate/2` of an empty text with a count of 2 to the power of 64 or more passed every check of its size, and Elixir's function then raised inside the interpreter. It is a script error now.
 - **Tests that no step is long.** Scripts write the same costly comparison a thousand times into one choice of a clause, and the same long key into one map. They run in calls of 1,000 steps, and a test fails when one call takes more steps than the limit for one step, or when the run ends at another step than it does in a single call.
-- **The library against Elixir.** A file of 381 calls is run as scripts and evaluated by Elixir, and both must give the same value or both an error. Every example on the pages of the library is a test. A property calls each function with random arguments of the kinds that it takes, and one time in ten with another kind, and gives Elixir the same text. Where a script gets a value, Elixir must give the same one. Where Elixir raises, the script must get an error. A script may get an error where Elixir gives a value for the reasons that section 5.13 names and for a limit, and no others. At least half of the calls must give a value in both, so that the test can tell. A second property does the same with texts of up to 60,000 bytes, made of the pieces that a cut at 4,096 bytes can go wrong on: letters whose other case is longer, characters of several code points, and a character of 4,081 bytes. Elixir's evaluator is given text that the tests made, and never text of a script author. It does what a call says with a number of any size, as in `List.duplicate(0, n)`, so it is asked in a process with a limit on its memory and its time, and never about a call that a script was refused for a limit. A long fuzz run found that out: it took 8 GB before the limit of the operating system stopped it.
+- **The library against Elixir.** A file of 497 calls, 116 of them with regular expressions, is run as scripts and evaluated by Elixir, and both must give the same value or both an error. Every example on the pages of the library is a test. A property calls each function with random arguments of the kinds that it takes, and one time in ten with another kind, and gives Elixir the same text. Where a script gets a value, Elixir must give the same one. Where Elixir raises, the script must get an error. A script may get an error where Elixir gives a value for the reasons that section 5.13 names and for a limit, and no others. At least half of the calls must give a value in both, so that the test can tell. A second property does the same with texts of up to 60,000 bytes, made of the pieces that a cut at 4,096 bytes can go wrong on: letters whose other case is longer, characters of several code points, and a character of 4,081 bytes. Elixir's evaluator is given text that the tests made, and never text of a script author. It does what a call says with a number of any size, as in `List.duplicate(0, n)`, so it is asked in a process with a limit on its memory and its time, and never about a call that a script was refused for a limit. A long fuzz run found that out: it took 8 GB before the limit of the operating system stopped it.
 - **Tests of the time and the memory of the library.** Each function that is written in Elixir is called with six sets of the largest and most awkward values, and with the worst value that was found for it. Each call is made in a process of its own, limited to 32 MB. It may take 8 times as long as a script takes for the steps that the call charges, and 3 ms more. A call that is refused may take as long as the largest step.
 - **A long loop through every branch.** 200,000 rounds through each of `if`, `unless`, `cond`, `case` with and without guards, `with` and its `else`, the clauses of a function and of a function value, `&`, `and`, `or`, `&&` and `||`, and through all of them in one loop, with a stack of two frames at most and a state that stays under 150 words.
 - **A test with two Erlang VMs.** A run is stored by the VM of the tests and finished by a second one, which is started for it and is given the files alone (section 4.4). In another test the second VM is told of an event: a call is stored while the phone rings, the caller hangs up in the second VM, which stores the run inside the handler, and the first VM loads that and finishes it (section 8.5).
@@ -2012,7 +2133,7 @@ These were not part of the discussion. They were reviewed with the rest of this 
 19. **The form of a snapshot** (section 8.6): a header with the version and the hash of the program, decoding with `:safe`, a full check, and a signature as an option. The discussion fixed only that snapshots are checked and signed or kept out of reach.
 20. **Versions of stored forms** (section 8.7): no promise before 1.0, readable within a major version afterwards.
 21. **The runner** (section 8.8): an owner and a worker for each active run, programs in shared storage, values checked in the process that sends them, no process for a parked run. The discussion fixed the jobs. The form follows from the measurement in that section.
-22. **Patterns in which a loop wraps something that can match nothing are refused** (section 9.5). The discussion left open whether they get a rule or are refused.
+22. **Patterns in which a loop wraps something that can match nothing are refused** (section 9.5). The discussion left open whether they get a rule or are refused. As built, this holds for a count without a highest number, and a count with one is allowed (choice 110).
 23. **Reports are always made** (section 10.1). The trial has a switch. The measured cost is small enough to drop it.
 24. **Dependencies and the Elixir requirement** (section 12.3): `:telemetry` as the only dependency at run time, the tools for development, and `~> 1.20` until the build shows that older versions work.
 
@@ -2142,6 +2263,20 @@ Milestone 6, the rest of the language:
 106. **A stored program cannot call a block, a handler or the main flow** (section 7.2). The check of a stored program took a call of any function of the script, and the functions of the blocks and the handlers are among those. No script compiles to such a call. No harm was shown with one, and it runs under the limits like any other call. But a report, and the check of the result at the last statement, count on a block being where a run starts, so the check now holds a stored program to it.
 107. **Sixteen modules is a fixed number** (sections 5.9, 9.7). The design has the number of modules among the limits. As built it is a constant of the library: a snapshot writes the limits of its run out as seven numbers, and an eighth would change the form of every stored run for a number that only compiling looks at. The size of the script and its modules together is under the limit `source_bytes`, which a dialect does set. Making the number a limit is in section 14.
 108. **The fuzz tests write their scripts a second time, in modules** (section 12.3). The plan asks for a fuzz test of events and script modules. A script in modules has to do what the same script does with its functions in it, step for step, and that rule needs no second opinion from outside: the script without modules is the second opinion. Seven mistakes were planted, six of which the fuzz tests found, and a long run found one that was not planted.
+109. **The matcher keeps its threads in the order in which the BEAM's engine tries the ways through a pattern** (section 9.5). The first thread that reaches the end is then the match of that engine, with the same groups, and nothing has to be compared afterwards. The alternative is a matcher that finds the longest match, which is simpler to make fast and gives other answers than Elixir for a pattern such as `a|ab`.
+110. **A count with a highest number can stand around something that can match nothing** (section 9.5). Choice P22 refuses a loop around something that can match nothing. A count such as `{3}` or `{0,3}` makes no loop: it is written out as copies, and on those the matcher and the engine agreed in every case that was compared. So `(?:a?){3}` is a pattern, and `(a*)*`, `(a|)+` and `(a*){2,}` are not.
+111. **A pattern means what it means in Elixir, with the modifier `s` as Elixir has it** (section 9.5). Elixir's `s` is more than the name says: it also makes a carriage return, and a carriage return with a line feed, an end of a line. The matcher does the same, and two things besides that the engine does in that mode about the place between those two characters. The alternative, an `s` that only changes the dot, would be easier to describe and would give other answers than Elixir for texts from Windows. Whatever the matcher cannot do as Elixir does it is refused when the script is compiled, an unknown escape among it.
+112. **The BEAM's engine is asked about single characters** (sections 9.5, 9.8). What Unicode says about a character, whether it is a letter and which letter it is in another case, is asked from the engine for one character at a time, with a pattern that Ampule writes from numbers. The alternatives are tables of Unicode inside Ampule, which have to be kept up with every version of Unicode and can then disagree with Elixir, or `\w` and `i` for ASCII only under `u`, which is not what Elixir does. Rule 3 of section 9.8 has a second sentence for it.
+113. **A search costs a step for every instruction that it looks at, and goes on in pieces of 16,384** (sections 9.2, 9.5). The price is the work of the matcher itself, and a step of it takes about as long as a step of a script: 25 to 40 of them in a microsecond. The size of a piece decides how late a run can pause. It is well under what one step may cost, and large enough that the steps of the script language between two pieces do not count. A pattern that can only match at the start of the text is tried there only.
+114. **A regular expression is a sealed value that stays in its script** (sections 5.2, 9.5). It can be held, handed to a function and compared, and it is shown as it is written. It cannot be a key, be put in order, go into a text, or go to a command, an effect or the host, and none comes in. A command that wants a pattern from a script takes it as a text and decides itself what to do with it. Handing regular expressions to commands is in section 14.
+115. **A program holds the text of its patterns, and a snapshot names them** (sections 7.2, 8.6, 9.7). The instructions of the matcher are made when a program is linked, so they are never read from a place where somebody could have changed them, and a snapshot cannot bring a pattern of its own. The price is that loading a program compiles its patterns again: 20,000 instructions at the most, which is why all the patterns of a program have that limit together. The four limits of a pattern are fixed numbers and not fields of the limits, for the reason of choice 107.
+116. **`Regex` is a module of the library that comes with the feature, and `String` takes a regular expression** (sections 5.10, 6.10). `=~`, `~r` and the functions of `String` need the feature `:regex`. The module `Regex` needs the feature and its place in `library:`, like any module. A stored program names both. `Regex.source/1` and `Regex.names/1` were added to the designed list. What makes a pattern from a text is left out, and so are five options.
+117. **Each function that searches is its own loop** (sections 5.10, 8.6). A first version had one loop for all of them. A run in the middle of a search then held the text in two frames of the library, and a search through 400 KB could not be stored. A function of the library that calls itself leaves no frame, so every function that searches now goes round under its own name, and a stored search has the text once: 400,489 bytes for a text of 400,000.
+118. **What one call of `Regex` gives is counted together** (sections 9.5, 9.7). A match hands out pieces of the text, and a pattern with 40 groups hands the same megabyte out 40 times. Each piece is within the limit for a value, and the list of them is not. So the texts of one call are added up against `value_bytes`, its matches against the elements that one call makes, and for `Regex.scan/2` the pieces of all matches as well. A replacement is checked by the size that the result will have. All of it is refused before it is made.
+119. **`=~` takes a text on its right as well, and cannot stand in a guard** (section 5.5). With a text it is `String.contains?/2`, as in Elixir. It is a function of the library that the compiler calls, so it is counted and can pause like the others.
+120. **The guarded form for commands runs the engine in a process of its own** (section 9.5). The design asked for limits on the engine. The measurement showed that those limits do not bound the time, because they count from every place in the text anew. So `Ampule.Regex` adds a process with a limit on its memory and a second one that ends it after a time, 100 ms unless the command says otherwise. That costs 5 µs for a call. The alternative, limits alone, leaves a command that can be kept busy for seconds by a text of 64 KB.
+121. **`Ampule.eval/2` takes `enable:`** (section 11.2). The examples of the pages of `Regex` are run with it, and a host that tries a script with a regular expression needs no dialect for it. An example on a page can say which features it needs.
+122. **The fuzz tests for regular expressions compare with the engine under limits, and were shown nine planted mistakes** (section 12.3). The engine is asked in a process of its own, with a limit on its tries, and Elixir's functions only for a pattern that the engine did not give up on. Of the nine mistakes, the short run of every build found seven and a longer run the eighth. The ninth was found by a test with fixed patterns, and the unit tests have trials now for the two that they had missed.
 
 ## 14. Later
 
@@ -2157,6 +2292,9 @@ Not in the first version, in no particular order:
 - **Entry blocks and handlers in script modules.**
 - **The number of script modules as a limit that a dialect sets.**
 - **Function values and regular expressions as arguments of commands.**
+- **A search that skips to where a match can start.** A pattern that can start anywhere is started anew at every character of a long text, which costs about 9 steps for a character where the BEAM's engine looks for a first character (section 9.5).
+- **A text that a run holds in several places, counted and stored once,** and a frame of the library that drops what it no longer needs. A run could then be stored in the middle of a search through a text of any size that a value can have (section 8.6).
+- **The options of `Regex` that are left out,** such as `capture:` and `include_captures:`.
 - **Warnings and several errors in one compilation. Type checks from the types of the dialect.**
 - **A graceful limit on the total memory of a run** while it computes (section 9.3).
 - **A choice of a clause that can pause between two clauses,** so that one which compares much takes its steps instead of ending the run (section 9.2).

@@ -572,9 +572,12 @@ defmodule Ampule.Test.StructGenerators do
   end
 
   # Every function of the library, with a struct where it takes something else.
+  # The module Regex comes with a feature that the dialects of these scripts
+  # do not have: String.split/3, String.replace/3 and String.match?/2 lead to
+  # its functions.
   defp library_call do
     calls =
-      for module <- ["Kernel" | Ampule.Library.modules()],
+      for module <- ["Kernel" | Ampule.Library.modules() -- ["Regex"]],
           entry <- Ampule.Library.entries(module),
           arity <- entry.arities,
           arity > 0,

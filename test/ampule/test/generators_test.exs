@@ -35,6 +35,7 @@ defmodule Ampule.Test.GeneratorsTest do
     "<>",
     "==",
     "===",
+    "=~",
     ">",
     ">=",
     "a binary segment",
@@ -76,6 +77,7 @@ defmodule Ampule.Test.GeneratorsTest do
     "a range",
     "a range in a guard",
     "a range with a step",
+    "a regular expression",
     "a script atom",
     "a struct",
     "a struct with changes",
@@ -219,7 +221,7 @@ defmodule Ampule.Test.GeneratorsTest do
       # then reached by a few scripts, and not by one script five times.
       ends =
         Generators.script()
-        |> Generators.sample(1_500, 1)
+        |> Generators.sample(2_000, 1)
         |> Enum.zip(Stream.cycle(@limits))
         |> Enum.map(fn {source, limits} ->
           outcome = Ampule.run(compile!(source), limits: limits, context: Toolbox.context())
@@ -600,11 +602,11 @@ defmodule Ampule.Test.GeneratorsTest do
     # The code of the library that a program calls comes after the code of its
     # script, and is not what the script wrote.
     {nodes, functions, layout, _names} = program.code
-    {script_nodes, script_functions, _library, blocks, handlers, _modules} = layout
+    {script_nodes, script_functions, library, blocks, handlers, _modules} = layout
 
     of_nodes =
       for node <- nodes |> Tuple.to_list() |> Enum.take(script_nodes),
-          operation <- words(own(node, script_functions)) do
+          operation <- words(own(node, script_functions, library)) do
         operation
       end
 
@@ -632,11 +634,16 @@ defmodule Ampule.Test.GeneratorsTest do
 
   # A function of the library that is written in the language of scripts is
   # called like a function of the script. For the script it is the library.
-  defp own({:call, function, arguments, _tail?}, script_functions)
-       when function >= script_functions,
-       do: {:lib, function, arguments}
+  # The operator =~ is a call of one of them.
+  defp own({:call, function, arguments, _tail?}, script_functions, library)
+       when function >= script_functions do
+    case Enum.at(library, function - script_functions) do
+      "Regex.matches/2" -> :matches
+      _other -> {:lib, function, arguments}
+    end
+  end
 
-  defp own(node, _script_functions), do: node
+  defp own(node, _script_functions, _library), do: node
 
   defp function(clauses) do
     several = if length(clauses) > 1, do: ["a function with several clauses"], else: []
@@ -678,6 +685,8 @@ defmodule Ampule.Test.GeneratorsTest do
   defp words({:lit, nil}), do: ["nil"]
   defp words({:lit, value}) when is_atom(value), do: ["an atom of the vocabulary"]
   defp words({:lit, %Ampule.Symbol{}}), do: ["a script atom"]
+  defp words({:lit, %Ampule.Pattern{}}), do: ["a regular expression"]
+  defp words(:matches), do: ["=~"]
   defp words({:tuple, _nodes}), do: ["a tuple"]
   defp words({:list, _nodes}), do: ["a list"]
   defp words({:cons, _nodes}), do: ["a list with a tail"]

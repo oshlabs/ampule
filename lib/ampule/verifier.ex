@@ -23,6 +23,7 @@ defmodule Ampule.Verifier do
   alias Ampule.Library
   alias Ampule.Limits
   alias Ampule.Modules
+  alias Ampule.Pattern
   alias Ampule.Symbol
 
   # The operators with one and with two operands. Those that a guard can use
@@ -194,10 +195,34 @@ defmodule Ampule.Verifier do
     modules!(v.modules, elem(library, 1), v.starts)
 
     nodes |> Tuple.to_list() |> Enum.each(&node!(&1, v))
+    regexes!(Tuple.to_list(nodes))
     v
   end
 
   defp code!(_other, _limits), do: wrong("it is not code")
+
+  # The patterns of ~r: each is one that the matcher of Ampule can work with,
+  # and together they are within what one program can have. The count stops at
+  # the first pattern that is over, so no more is compiled than a program can
+  # hold.
+  defp regexes!(nodes) do
+    most = Pattern.program_instructions()
+
+    for({:regex, _source, _modifiers} = node <- nodes, uniq: true, do: node)
+    |> Enum.reduce(0, fn {:regex, source, modifiers}, total ->
+      total = total + regex!(source, modifiers)
+      if total > most, do: wrong("its patterns are too large together"), else: total
+    end)
+  end
+
+  defp regex!(source, modifiers) when is_binary(source) and is_binary(modifiers) do
+    case Pattern.compile(source, modifiers) do
+      {:ok, pattern} -> tuple_size(pattern.code)
+      {:error, _problem} -> wrong("it has a pattern that Ampule cannot work with")
+    end
+  end
+
+  defp regex!(_source, _modifiers), do: wrong("a pattern is not a text with its modifiers")
 
   # Where the code of the script ends and the functions of the library that it
   # brings along begin, and the names of those functions.
@@ -387,6 +412,8 @@ defmodule Ampule.Verifier do
 
   defp node!({:lit, value}, v), do: literal!(value, v)
   defp node!({:atom, name}, _v), do: atom!(name)
+  # What a pattern of ~r is made of is looked at once for all of them: regexes!/1.
+  defp node!({:regex, _source, _modifiers}, _v), do: :ok
   defp node!({:var, slot}, _v), do: slot!(slot)
   defp node!({kind, ids}, v) when kind in [:tuple, :list, :interp], do: ids!(ids, v)
 

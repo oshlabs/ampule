@@ -23,7 +23,9 @@ scripts: a script reads, matches, builds and changes them, and the application i
 structs that its own rule has checked. A dialect can say that its scripts are made of blocks, such
 as `route "internal" do ... end`, and declare events, such as a hangup, that the host tells a run
 while it waits. Functions that many scripts share go into script modules, which the host keeps
-under their names, and a run stays on the modules that it was started with.
+under their names, and a run stays on the modules that it was started with. A dialect can switch
+regular expressions on, which are looked for by a matcher of Ampule's own that no pattern can make
+slow.
 
 ```elixir
 defmodule MyApp.Dialplan do
@@ -291,6 +293,58 @@ error inside a module says where, here for the caller `"112"`:
     variables there: number = "112"
 ```
 
+A dialect can switch regular expressions on. A script then has `~r`, `=~` and the functions of
+`Regex`, with what they mean in Elixir. Ampule looks for a pattern with a matcher of its own, which
+goes through the text once and never goes back, so no pattern and no text can make a search take
+longer than its size says. A search is counted in steps, and a run can be paused and stored in the
+middle of one. For a pattern of the host on a text from a script, `Ampule.Regex` puts a guard
+around Elixir's `Regex`.
+
+```elixir
+defmodule MyApp.Numbers do
+  use Ampule.Dialect, enable: [:regex]
+
+  context caller: text(max: 32)
+
+  @doc "The digits that a caller typed, found with a pattern of the host."
+  defcommand digits(typed :: text(max: 64)) :: text | nil do
+    case Ampule.Regex.run(~r/^\s*(\d+)\s*#?$/, typed) do
+      {:ok, [_whole, digits]} -> digits
+      _no_match_or_refused -> nil
+    end
+  end
+end
+
+source = ~S"""
+case Regex.named_captures(~r/^\+(?<country>31|32)(?<rest>\d+)$/, @caller) do
+  %{"country" => "31", "rest" => rest} -> "nl " <> rest
+  %{"country" => "32", "rest" => rest} -> "be " <> rest
+  nil -> if @caller =~ ~r/^0\d{9}$/, do: "national", else: digits(@caller)
+end
+"""
+
+{:ok, program} = Ampule.compile(source, MyApp.Numbers)
+{:done, "nl 201234567", _run} = Ampule.run(program, context: %{caller: "+31201234567"})
+{:done, "national", _run} = Ampule.run(program, context: %{caller: "0201234567"})
+{:done, "1234", _run} = Ampule.run(program, context: %{caller: " 1234 #"})
+
+# A pattern and a text that keep Elixir's Regex busy until it gives up: 342 steps.
+slow = ~S|String.duplicate("a", 30) <> "b" =~ ~r/^(a+)+$/|
+{:ok, program} = Ampule.compile(slow, MyApp.Numbers)
+{:done, false, %Ampule.Run{steps: 342}} = Ampule.run(program, context: %{caller: ""})
+```
+
+The price is what such a matcher cannot do. A pattern that asks for it does not compile, and the
+message points into the pattern:
+
+```text
+** (compile error) asking for what a group matched, as in \1, is not supported, a pattern of a script never goes back, so it cannot ask for the same text again
+    numbers.amp:1:20
+      |
+    1 | @caller =~ ~r/^(\d)\1+$/
+      |                    ^
+```
+
 ## Development
 
 Ampule is developed on Elixir 1.20 and Erlang/OTP 29.
@@ -320,7 +374,7 @@ starts only by hand. The comment at its top says how to make it run for every pu
 | `lib/` | The library. |
 | `test/` | Unit tests, doctests and property tests, laid out like `lib/`. |
 | `test/fuzz/` | Fuzz tests. Each is a property that runs once for each seed and is tagged `:fuzz`. |
-| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. `Ampule.Test.Dialplan` is a dialect with structs, `Ampule.Test.StructGenerators` makes scripts and terms of a host for it, and `Ampule.Test.Intact` says whether what a script handed to the host is something the host could have made. `Ampule.Test.Blocks` is the toolbox with entries, for scripts that are made of blocks. `MyPBX.Dialplan` is the dialect of section 4 of the design, which `test/ampule/dialplan_test.exs` runs from its start to its end. |
+| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. `Ampule.Test.Dialplan` is a dialect with structs, `Ampule.Test.StructGenerators` makes scripts and terms of a host for it, and `Ampule.Test.Intact` says whether what a script handed to the host is something the host could have made. `Ampule.Test.Blocks` is the toolbox with entries, for scripts that are made of blocks. `Ampule.Test.Patterns` makes regular expressions and texts at random, and asks the engine of the BEAM about them under limits. `MyPBX.Dialplan` is the dialect of section 4 of the design, which `test/ampule/dialplan_test.exs` runs from its start to its end. |
 | `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
 | `docs/` | The design and the plan. |
 

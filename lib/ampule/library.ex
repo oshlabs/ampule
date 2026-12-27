@@ -14,6 +14,7 @@ defmodule Ampule.Library do
   | `Ampule.Library.List`, `Ampule.Library.Tuple` | lists and tuples |
   | `Ampule.Library.Map`, `Ampule.Library.Keyword` | maps and lists of options |
   | `Ampule.Library.Enum` | lists, maps and ranges, element by element |
+  | `Ampule.Library.Regex` | text, with the regular expressions of a script |
 
   Each of those pages lists the functions of one module, with examples that are
   run as tests. None of these modules is called by a host: they describe what a
@@ -26,7 +27,8 @@ defmodule Ampule.Library do
 
   A dialect gives its scripts the whole library, or the modules that it names:
   `use Ampule.Dialect, library: [String, Map]`. The functions without a module
-  are part of the language and always there.
+  are part of the language and always there. `Regex` is there in a dialect that
+  has switched regular expressions on, with `enable: [:regex]`.
 
   ## What holds for all of them
 
@@ -100,7 +102,8 @@ defmodule Ampule.Library do
     {"Tuple", Ampule.Library.Tuple},
     {"Map", Ampule.Library.Map},
     {"Keyword", Ampule.Library.Keyword},
-    {"Enum", Ampule.Library.Enum}
+    {"Enum", Ampule.Library.Enum},
+    {"Regex", Ampule.Library.Regex}
   ]
 
   # What only the code of the library itself can call.

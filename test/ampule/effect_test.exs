@@ -481,7 +481,7 @@ defmodule Ampule.EffectTest do
                start("fetch([1, fn x -> x end])")
 
       assert message ==
-               "fetch/1: what is [1, #Function<fn/1>], and a function cannot be handed to the host"
+               "fetch/1: what is [1, #Function<fn/1>], and neither a function nor a regular expression can be handed to the host"
     end
 
     test "cannot be larger than what goes through the door" do

@@ -648,6 +648,13 @@ defmodule Ampule.Report do
        when is_integer(size) and is_integer(limit),
        do: "this text would have #{size} bytes, and a value can have #{limit} at most"
 
+  # What a function of the library gives in one call, counted together.
+  defp sentence(:value_too_large, [size, limit, name], _limits, _shared)
+       when is_integer(size) and is_integer(limit) and is_binary(name) do
+    "what #{name} gives would hold #{size} bytes of text, and what one call gives can hold " <>
+      "#{limit} at most"
+  end
+
   defp sentence(:comparison_too_large, [parts], _limits, _shared) when is_integer(parts),
     do: "this comparison goes through more than #{parts} parts"
 
@@ -713,7 +720,7 @@ defmodule Ampule.Report do
          "this #{name} would have more than #{parts} parts, and a struct can have that many at most"
 
   defp sentence(:struct_cannot_hold, [name], _limits, _shared) when is_binary(name),
-    do: "a #{name} cannot hold a function"
+    do: "a #{name} cannot hold a function or a regular expression"
 
   defp sentence(:check_failed, [name, _host], _limits, _shared) when is_binary(name),
     do: "the check of #{name} failed inside the host application"
@@ -725,7 +732,9 @@ defmodule Ampule.Report do
     do: "the script ends with a value of more than #{parts} parts"
 
   defp sentence(:result_cannot_leave, [a], _limits, shared),
-    do: "the script ends with #{show(a, shared)}, and a function cannot leave a script"
+    do:
+      "the script ends with #{show(a, shared)}, and neither a function nor a regular expression " <>
+        "can leave a script"
 
   defp sentence(:bad_argument, [label, name, type, value], _limits, shared)
        when is_binary(label) and is_atom(name),
@@ -739,7 +748,8 @@ defmodule Ampule.Report do
 
   defp sentence(:argument_cannot_leave, [label, name, value], _limits, shared)
        when is_binary(label) and is_atom(name) do
-    "#{label}: #{name} is #{show(value, shared)}, and a function cannot be handed to a command"
+    "#{label}: #{name} is #{show(value, shared)}, and neither a function nor a regular " <>
+      "expression can be handed to a command"
   end
 
   defp sentence(:argument_too_large, [label, name, :effect], limits, _shared)
@@ -750,7 +760,8 @@ defmodule Ampule.Report do
 
   defp sentence(:argument_cannot_leave, [label, name, value, :effect], _limits, shared)
        when is_binary(label) and is_atom(name) do
-    "#{label}: #{name} is #{show(value, shared)}, and a function cannot be handed to the host"
+    "#{label}: #{name} is #{show(value, shared)}, and neither a function nor a regular " <>
+      "expression can be handed to the host"
   end
 
   defp sentence(:bad_argument, [label, name, type, value, :effect], limits, shared),

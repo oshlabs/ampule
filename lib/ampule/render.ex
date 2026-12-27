@@ -17,6 +17,7 @@ defmodule Ampule.Render do
 
   alias Ampule.Exposed
   alias Ampule.Function
+  alias Ampule.Pattern
   alias Ampule.Symbol
 
   @doc ~S"""
@@ -109,6 +110,9 @@ defmodule Ampule.Render do
 
   defp render(%Function{arity: arity}, left, _shared) when is_integer(arity),
     do: cut("#Function<fn/#{arity}>", left)
+
+  # As a script writes it.
+  defp render(%Pattern{} = pattern, left, _shared), do: cut(Pattern.written(pattern), left)
 
   # As Elixir shows it: an empty range that counts up says so with its step.
   defp render(%Range{first: first, last: last, step: 1}, left, _shared)

@@ -24,8 +24,18 @@ defmodule Ampule.Library.Internal do
     {"sort", 2},
     {"sort_keyed", 1},
     {"sort_keyed", 2},
-    {"refuse", 3}
+    {"refuse", 3},
+    {"string_replace", 3},
+    {"string_split", 3}
   ]
+
+  # The search for a regular expression in pieces, and what is made of what it
+  # finds: Ampule.Library.Regex has them.
+  @regex Library.Regex.__internal__()
+
+  @functions @functions ++ for({name, arity} <- @regex, do: {Atom.to_string(name), arity})
+
+  @regex_names Map.new(@regex, fn {name, _arity} -> {name, true} end)
 
   @doc false
   @spec __library__() :: %{functions: [{String.t(), non_neg_integer}]}
@@ -116,6 +126,15 @@ defmodule Ampule.Library.Internal do
   # it was given gave back. The words are those of Tools.refuse/3.
   def call(:refuse, [name, needs, value], _limits) when is_binary(name) and is_binary(needs),
     do: {:error, :bad_argument, [name, needs, value]}
+
+  # String.replace/3 and String.split/3 with a pattern that is a text.
+  def call(:string_replace, arguments, limits),
+    do: Library.String.call(:replace, arguments, limits)
+
+  def call(:string_split, arguments, limits), do: Library.String.call(:split, arguments, limits)
+
+  def call(name, arguments, limits) when is_map_key(@regex_names, name),
+    do: Library.Regex.internal(name, arguments, limits)
 
   def call(name, arguments, _limits),
     do: {:error, :bad_argument, ["Ampule.#{name}", "other arguments than these", arguments]}

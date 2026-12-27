@@ -163,7 +163,7 @@ defmodule Ampule.Dialect do
   | `:def` | `def` and `defp` | on |
   | `:import` | script modules | on |
   | `:raise` | `raise` | on |
-  | `:regex` | `~r` and `=~` | off |
+  | `:regex` | `~r`, `=~` and the module `Regex` | off |
   | `:bits` | `<<...>>`, as a value and as a pattern | off |
 
   Values, variables, `=`, patterns and guards, the operators, ranges, calls of commands
@@ -171,8 +171,12 @@ defmodule Ampule.Dialect do
   which a guard can use as well: `abs`, `div`, `rem`, `length`, `hd`, `tl`, `elem`,
   `tuple_size`, `map_size`, `byte_size`, `is_map_key`, and the tests `is_integer`,
   `is_float`, `is_number`, `is_binary`, `is_atom`, `is_boolean`, `is_nil`, `is_list`,
-  `is_tuple`, `is_map`, `is_struct` and `is_function`. A command cannot have one of their names. Of
-  the features in the table, `:regex` has nothing behind it yet.
+  `is_tuple`, `is_map`, `is_struct` and `is_function`. A command cannot have one of their names.
+
+  `:regex` gives a script regular expressions: patterns that it writes with `~r`, the
+  operator `=~`, and the module `Regex` of the library, which `Ampule.Library.Regex`
+  describes together with what such a pattern can have. Ampule looks for them with a
+  matcher of its own, so a pattern of a script never reaches the engine of the BEAM.
 
   `:import` is for script modules, which `Ampule.compile/3` describes. Without it a
   script cannot use one, and the loader of the host is not asked. A module can define
@@ -264,7 +268,7 @@ defmodule Ampule.Dialect do
     def: "`def` and `defp`",
     import: "script modules",
     raise: "`raise`",
-    regex: "`~r` and `=~`",
+    regex: "`~r`, `=~` and the module `Regex`",
     bits: "`<<>>`"
   }
 
@@ -2486,8 +2490,10 @@ defmodule Ampule.Dialect do
 
   # The library: the functions without a module, which are always there, and
   # the modules that the dialect gives its scripts.
-  defp library_section(%__MODULE__{library: library}, level) do
-    {there, missing} = Enum.split_with(Library.modules(), &(library == :all or &1 in library))
+  defp library_section(%__MODULE__{library: library, features: features}, level) do
+    # The module Regex comes with the feature that it belongs to.
+    modules = if :regex in features, do: Library.modules(), else: Library.modules() -- ["Regex"]
+    {there, missing} = Enum.split_with(modules, &(library == :all or &1 in library))
 
     [
       heading(level, "Library"),

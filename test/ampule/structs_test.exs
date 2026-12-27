@@ -592,7 +592,7 @@ defmodule Ampule.StructsTest do
       error = error("%SIP.URI{host: fn -> 1 end}")
 
       assert error.reason == :struct_cannot_hold
-      assert error.message == "a SIP.URI cannot hold a function"
+      assert error.message == "a SIP.URI cannot hold a function or a regular expression"
 
       assert error("%PBX.Note{tags: [%{f: &is_atom/1}]}").reason == :struct_cannot_hold
       assert error("%{%PBX.Note{} | tags: {fn -> 1 end}}").reason == :struct_cannot_hold

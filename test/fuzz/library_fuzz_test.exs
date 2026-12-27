@@ -214,14 +214,17 @@ defmodule Ampule.LibraryFuzzTest do
   # Elixir could not do it within the limits of the test. Then a script must
   # not have got a value either.
   defp stopped(source, how) do
-    case Fuzz.guarded(fn -> match?({:error, _error}, Ampule.eval(source)) end) do
+    case Fuzz.guarded(fn -> match?({:error, _error}, eval(source)) end) do
       {:ok, true, _micros} -> :both_fail
       _other -> {:too_much_for_elixir, how}
     end
   end
 
+  # The calls are in the bare language with its regular expressions.
+  defp eval(source), do: Ampule.eval(source, enable: [:regex])
+
   defp compare(source) do
-    case Ampule.eval(source) do
+    case eval(source) do
       {:error, %Ampule.Error{reason: reason}} when reason in @limits -> :over_a_limit
       given -> compare(given, elixir(source))
     end
@@ -317,6 +320,20 @@ defmodule Ampule.LibraryFuzzTest do
     fixed_list([one_of([any_scalar(), listed, a_tuple(:int), a_map(@ordered_keys)])])
   end
 
+  # What Regex.replace/4 puts in the place of a match: a text, in which \\1
+  # stands for a group, or a function. Its only option is global:.
+  defp together("Regex", "replace", arity, _kind) do
+    replacement =
+      member_of(
+        [~S|""|, ~S|"-"|, ~S|"\\0\\0"|, ~S|"[\\1]"|, ~S|"\\g{2}!\\9"|, ~S|"a\\\\b"|] ++
+          ["fn x -> x <> x end", "fn a, b -> b <> a end", "fn _a, _b, c -> c end"] ++
+          ["fn _x -> 1 end", "1"]
+      )
+
+    options = member_of(["[]", "[global: false]", "[global: true]"])
+    fixed_list(Enum.take([a_regex(), text(), replacement, options], arity))
+  end
+
   defp together(_module, _name, _arity, _kind), do: nil
 
   defp folds(:int) do
@@ -353,6 +370,7 @@ defmodule Ampule.LibraryFuzzTest do
   end
 
   defp by_name("text", _function, _kind), do: text()
+  defp by_name("regex", _function, _kind), do: a_regex()
   defp by_name("number", _function, _kind), do: one_of([an_int(), a_float()])
   defp by_name("integer", _function, _kind), do: an_int()
   defp by_name("float", _function, _kind), do: a_float()
@@ -515,9 +533,30 @@ defmodule Ampule.LibraryFuzzTest do
     |> map(&"[#{Enum.join(&1, ", ")}]")
   end
 
+  # Patterns that are the same in a script and in Elixir. The random ones are
+  # in the test of the regular expressions.
+  @regexes [
+    ~S"~r/a/",
+    ~S"~r/b+/",
+    ~S"~r/\d+/",
+    ~S"~r/\s+/",
+    ~S"~r/(a)(b)?/",
+    ~S"~r/^a|b$/i",
+    ~S"~r/é/u",
+    ~S"~r//",
+    ~S"~r/(?<first>\w)(?<rest>\w*)/u",
+    ~S"~r/[,;-]/",
+    ~S"~r/x*/",
+    ~S"~r/./s",
+    ~S"~r/\b/"
+  ]
+
+  defp a_regex, do: member_of(@regexes)
+
   defp pattern do
     frequency([
       {5, short_text()},
+      {2, a_regex()},
       {3, map(list_of(short_text(), min_length: 1, max_length: 3), &"[#{Enum.join(&1, ", ")}]")},
       {1, constant(~S|""|)}
     ])
@@ -613,6 +652,9 @@ defmodule Ampule.LibraryFuzzTest do
     # Elixir takes a list of small numbers for a text. A script has no such text.
     assert {:different, ~S|"[97, 98]"|, _charlist} = verdict("inspect([97, 98])")
     assert {:not_compiled, 1} = verdict("Enum.sum(")
+    assert verdict(~S'Regex.run(~r/(a)|(b)/, "b")') == :same
+    assert verdict(~S|String.split("a1b", ~r/\d/)|) == :same
+    assert verdict(~S|Regex.run(~r/a/, 1)|) == :both_fail
   end
 
   test "every function of the library is called" do

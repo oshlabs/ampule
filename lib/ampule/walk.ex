@@ -18,6 +18,7 @@ defmodule Ampule.Walk do
   #   - a tuple: 1, and the parts of its elements
   #   - a map: 1, and the parts of its keys and its values
   #   - a function value: 1, and the parts of the variables it keeps
+  #   - a regular expression: 1, and 1 for every 8 bytes of its pattern
   #   - a range: 4
   #   - a struct of the host: what the map has that it is, which is 3 and, for
   #     every field, 1 and the parts of its value
@@ -25,6 +26,7 @@ defmodule Ampule.Walk do
   import Bitwise, only: [bsr: 2]
 
   alias Ampule.Function
+  alias Ampule.Pattern
   alias Ampule.Symbol
 
   @typedoc "How numbers are compared: `:loose` as `==` does, `:strict` as a pattern does."
@@ -47,16 +49,17 @@ defmodule Ampule.Walk do
   @doc ~S"""
   Whether a value is a struct of the host that a dialect shares with its scripts.
 
-  A script holds four kinds of maps that have the key `:__struct__`: a script
-  atom, a range, a function value, and the structs of the host. Only the door
-  and the struct syntax make one of the last kind, and both make it of a struct
-  that the dialect exposes.
+  A script holds five kinds of maps that have the key `:__struct__`: a script
+  atom, a range, a function value, a regular expression, and the structs of the
+  host. Only the door and the struct syntax make one of the last kind, and both
+  make it of a struct that the dialect exposes.
   """
   defguard is_exposed(value)
            when is_map(value) and is_map_key(value, :__struct__) and
                   :erlang.map_get(:__struct__, value) != Symbol and
                   :erlang.map_get(:__struct__, value) != Range and
-                  :erlang.map_get(:__struct__, value) != Function
+                  :erlang.map_get(:__struct__, value) != Function and
+                  :erlang.map_get(:__struct__, value) != Pattern
 
   @doc ~S"""
   What looking a key up in a map costs beyond a step: the map compares or hashes
@@ -106,6 +109,14 @@ defmodule Ampule.Walk do
     if a.index == b.index and map_size(a.env) == map_size(b.env),
       do: equal_entries(:maps.next(:maps.iterator(a.env)), b.env, left - 1, mode),
       else: {false, left - 1}
+  end
+
+  # Two regular expressions are equal when they are written in the same way.
+  def equal(%Pattern{} = a, %Pattern{} = b, left, _mode) do
+    case same_bytes(a.source, b.source, left) do
+      {true, left} -> {a.modifiers == b.modifiers, left}
+      stop -> stop
+    end
   end
 
   def equal(
@@ -172,8 +183,8 @@ defmodule Ampule.Walk do
   Counts the parts of a value, up to `cap`.
 
   Gives `:over` for a value of more parts, without walking further than that, and
-  `:sealed` for a value with a function value in it, which has no meaning outside
-  of its run.
+  `:sealed` for a value with a function value or a regular expression in it,
+  which have no meaning outside of their run.
   """
   @spec size(term, non_neg_integer) :: {:ok, non_neg_integer} | :over | :sealed
   def size(value, cap) when is_integer(cap) and cap >= 0 do

@@ -32,6 +32,7 @@ defmodule Ampule.Snapshot do
   #     a tuple                                {:t, elements}
   #     a map                                  {:m, [key, value, ...]}
   #     a function value                       {:f, function, arity, [slot, value, ...]}
+  #     a regular expression                   {:x, pattern, modifiers}
   #     a struct of the host                   {:s, name, [field, value, ...]},
   #                                            with the name of each field as text
   #
@@ -64,6 +65,7 @@ defmodule Ampule.Snapshot do
   alias Ampule.Exposed
   alias Ampule.Function
   alias Ampule.Limits
+  alias Ampule.Pattern
   alias Ampule.Program
   alias Ampule.Request
   alias Ampule.Run
@@ -165,6 +167,9 @@ defmodule Ampule.Snapshot do
 
   defp held(%Function{env: env}, left) when is_map(env),
     do: variables(:maps.next(:maps.iterator(env)), left - 1)
+
+  defp held(%Pattern{source: source}, left) when is_binary(source),
+    do: left - 1 - bsr(byte_size(source), 3)
 
   defp held(%Range{}, left), do: left - 4
 
@@ -384,6 +389,11 @@ defmodule Ampule.Snapshot do
     {{:f, index, arity, env}, left}
   end
 
+  # A regular expression is written as a script writes it. What the matcher
+  # walks is in the program, and is found there again.
+  defp put(%Pattern{source: source, modifiers: modifiers}, left),
+    do: {{:x, source, modifiers}, left - 1 - bsr(byte_size(source), 3)}
+
   defp put(%Range{first: first, last: last, step: step}, left),
     do: {{:r, first, last, step}, left - 4}
 
@@ -516,6 +526,7 @@ defmodule Ampule.Snapshot do
       blocks: for({_name, _key, index} <- blocks, into: %{}, do: {index, true}),
       handlers: for({_event, index} <- handlers, into: %{}, do: {index, true}),
       made: made(nodes),
+      patterns: patterns(nodes),
       bytes: max(limits.value_bytes, written.value_bytes),
       whole: bsl(1, max(limits.integer_bits, written.integer_bits)),
       depth: limits.call_depth
@@ -595,6 +606,14 @@ defmodule Ampule.Snapshot do
   # their arguments.
   defp made(nodes) do
     for {:fn, index, arity, _kept} <- Tuple.to_list(nodes), into: %{}, do: {index, arity}
+  end
+
+  # The regular expressions that the program has, by the way they are written.
+  # A run holds no others: only ~r makes one.
+  defp patterns(nodes) do
+    for {:lit, %Pattern{source: source, modifiers: modifiers} = pattern} <- Tuple.to_list(nodes),
+        into: %{},
+        do: {{source, modifiers}, pattern}
   end
 
   # The values of the context that the dialect still declares, each checked
@@ -953,6 +972,15 @@ defmodule Ampule.Snapshot do
 
     {env, left} = get_env(entries, left - 1, d)
     {%Function{index: index, arity: arity, env: env}, left}
+  end
+
+  defp get({:x, source, modifiers}, left, d) do
+    if d.plain, do: damaged("a struct holds a regular expression")
+
+    case d.patterns do
+      %{{^source, ^modifiers} => pattern} -> {pattern, left - 1 - bsr(byte_size(source), 3)}
+      _none -> damaged("a regular expression is not one that the program has")
+    end
   end
 
   defp get({:r, first, last, step}, left, d) do

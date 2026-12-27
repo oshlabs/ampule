@@ -29,7 +29,10 @@ defmodule Ampule.DialectTest do
       dialect = Toolbox.__dialect__()
 
       assert %Dialect{module: Toolbox, atoms: :any, limits: %Limits{}} = dialect
-      assert dialect.features == [:if, :case, :with, :pipe, :fn, :def, :import, :raise, :bits]
+
+      assert dialect.features ==
+               [:if, :case, :with, :pipe, :fn, :def, :import, :raise, :bits, :regex]
+
       assert Dialect.fetch!(Toolbox) == dialect
       assert Dialect.fetch!(dialect) == dialect
 
@@ -258,11 +261,11 @@ defmodule Ampule.DialectTest do
           {"feature: [:if]",
            "use Ampule.Dialect has no option :feature. Its options are :features, :enable, :library, :limits and :atoms"},
           {"library: [String, File]",
-           "File is not a module of the library. Its modules are String, Integer, Float, List, Tuple, Map, Keyword, Enum"},
+           "File is not a module of the library. Its modules are String, Integer, Float, List, Tuple, Map, Keyword, Enum, Regex"},
           {"library: String",
            "the option :library is :all or a list of modules of the library, as in library: [String, Map]"},
           {"library: [\"String\"]",
-           "\"String\" is not a module of the library. Its modules are String, Integer, Float, List, Tuple, Map, Keyword, Enum"},
+           "\"String\" is not a module of the library. Its modules are String, Integer, Float, List, Tuple, Map, Keyword, Enum, Regex"},
           {"features: [:if], enable: [:regex]",
            "give :features for exactly these features, or :enable for the default set and more, and not both"},
           {"features: [:loops]",
@@ -633,7 +636,7 @@ vocabulary [:a, "b"]|)
 
                Switched on: `if`, `unless`, `cond`, `case`.
 
-               Switched off: `with`, `|>`, `fn`, `&`, `def` and `defp`, script modules, `raise`, `~r` and `=~`, `<<>>`.
+               Switched off: `with`, `|>`, `fn`, `&`, `def` and `defp`, script modules, `raise`, `~r`, `=~` and the module `Regex`, `<<>>`.
 
                The host application knows the atoms `:deep`, `:weekend`. A script can make up others of its own.
 
@@ -669,7 +672,7 @@ vocabulary [:a, "b"]|)
       refute reference =~ "## Context"
       refute reference =~ "## Commands"
       refute reference =~ "Switched off: `with`"
-      assert reference =~ "Switched off: `~r` and `=~`, `<<>>`."
+      assert reference =~ "Switched off: `~r`, `=~` and the module `Regex`, `<<>>`."
       assert reference =~ "A script can make up atoms of its own."
     end
 

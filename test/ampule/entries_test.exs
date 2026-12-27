@@ -585,7 +585,7 @@ defmodule Ampule.EntriesTest do
       assert error.reason == :result_cannot_leave
 
       assert Report.format(error.report, source: @source) <> "\n" == ~S"""
-             ** (script error) the script ends with #Function<fn/0>, and a function cannot leave a script
+             ** (script error) the script ends with #Function<fn/0>, and neither a function nor a regular expression can leave a script
                  flows.amp:25:3: in tag :holiday
                     |
                  25 |   fn -> 1 end

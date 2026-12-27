@@ -55,9 +55,11 @@ defmodule Ampule.ErrorsTest do
     {"f = fn x -> x end\nf.()", :wrong_arity,
      ~S|#Function<fn/1> cannot be called with 0 arguments|, {2, 2}},
     {"fn x -> x end", :result_cannot_leave,
-     ~S|the script ends with #Function<fn/1>, and a function cannot leave a script|, {1, 1}},
+     ~S|the script ends with #Function<fn/1>, and neither a function nor a regular expression can leave a script|,
+     {1, 1}},
     {"x = 1\nf = fn -> x end\nf", :result_cannot_leave,
-     ~S|the script ends with #Function<fn/0>, and a function cannot leave a script|, {3, 1}}
+     ~S|the script ends with #Function<fn/0>, and neither a function nor a regular expression can leave a script|,
+     {3, 1}}
   ]
 
   for {{source, reason, message, {line, column}}, index} <- Enum.with_index(@mistakes) do

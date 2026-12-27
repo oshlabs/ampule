@@ -373,7 +373,7 @@ defmodule Ampule.ValuesTest do
       assert error.reason == :result_cannot_leave
 
       assert error.message ==
-               "the script ends with {:ok, [#Function<fn/0>]}, and a function cannot leave a script"
+               "the script ends with {:ok, [#Function<fn/0>]}, and neither a function nor a regular expression can leave a script"
 
       assert error.report.at.line == 2
     end

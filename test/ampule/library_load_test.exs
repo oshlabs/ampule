@@ -22,6 +22,7 @@ defmodule Ampule.LibraryLoadTest do
   alias Ampule.Library.Internal
   alias Ampule.Library.Tools
   alias Ampule.Limits
+  alias Ampule.Pattern
   alias Ampule.Test.Fuzz
 
   @memory 32 * 1024 * 1024
@@ -67,8 +68,15 @@ defmodule Ampule.LibraryLoadTest do
     "first" => :text,
     "second" => :value,
     "range" => :range,
-    "options" => :options
+    "options" => :options,
+    "regex" => :regex
   }
+
+  # A regular expression of this file, as a script holds it.
+  defp regex(source, modifiers) do
+    {:ok, pattern} = Pattern.compile(source, modifiers)
+    pattern
+  end
 
   defp sets do
     [
@@ -94,7 +102,8 @@ defmodule Ampule.LibraryLoadTest do
           integer: Integer.pow(10, 300),
           value: 0,
           range: 2..-2//1,
-          options: []
+          options: [],
+          regex: regex("(a|b)*c", "")
         }
       end,
       words: fn ->
@@ -120,7 +129,8 @@ defmodule Ampule.LibraryLoadTest do
           integer: -Integer.pow(10, 300),
           value: String.duplicate("語", 300_000),
           range: 0..-1//2,
-          options: [trim: true]
+          options: [trim: true],
+          regex: regex("(\\w+) (\\w+)", "u")
         }
       end,
       wide: fn ->
@@ -145,7 +155,8 @@ defmodule Ampule.LibraryLoadTest do
           integer: 7,
           value: 1.0e300,
           range: -5..-1//1,
-          options: [parts: 60_000]
+          options: [parts: 60_000],
+          regex: regex("\\w+$", "iu")
         }
       end,
       marks: fn ->
@@ -171,7 +182,8 @@ defmodule Ampule.LibraryLoadTest do
           integer: 0,
           value: mixed,
           range: 1..-1//3,
-          options: [trim: true, parts: 2]
+          options: [trim: true, parts: 2],
+          regex: regex("e(.*)x|\\b", "su")
         }
       end,
       spaces: fn ->
@@ -196,7 +208,8 @@ defmodule Ampule.LibraryLoadTest do
           integer: Integer.pow(2, 1_023),
           value: {1, [1, 1]},
           range: 0..1_000_000//1,
-          options: [parts: 2]
+          options: [parts: 2],
+          regex: regex("^( +)+$", "")
         }
       end,
       hangul: fn ->
@@ -221,7 +234,8 @@ defmodule Ampule.LibraryLoadTest do
           integer: -1,
           value: "한",
           range: -3..-1//1,
-          options: [trim: false]
+          options: [trim: false],
+          regex: regex("[가-힣]+(?<last>어)? ", "u")
         }
       end
     ]
@@ -270,7 +284,85 @@ defmodule Ampule.LibraryLoadTest do
       for(
         function <- ~w(length first last capitalize reverse)a,
         do: {Library.String, function, [giant]}
-      )
+      ) ++ searches() ++ matches()
+  end
+
+  # A search for a regular expression is made of calls that each do a piece of
+  # it. Here are the patterns that make a piece as slow as it gets: many ways
+  # to match, many groups, long counts, sets of characters that are not of
+  # ASCII, and questions about such characters. Each is called at the start of
+  # a text and from where the call before it stopped.
+  defp searches do
+    letters = String.duplicate("ab", 500_000)
+    wide = String.duplicate("語", 300_000)
+
+    cases = [
+      {"^(a+)+$", "", String.duplicate("a", 1_000_000) <> "b"},
+      {"(a|b)*c", "", letters},
+      {"a{500}b", "", String.duplicate("a", 1_000_000)},
+      {"(?:a?){200}a{200}", "", String.duplicate("a", 1_000_000)},
+      {"(?:a|b|ab|ba|aba|bab)*c", "i", letters},
+      {String.duplicate("(", 40) <> ".*" <> String.duplicate(")", 40), "s", letters},
+      {String.duplicate("(a)?", 60) <> "c", "", letters},
+      {"needle", "i", letters},
+      {"", "", letters},
+      {"\\w+$", "u", wide},
+      {"\\bé\\b|\\B語{3}x", "iu", wide},
+      {"[ĀĂĄĆĈĊČĎĐĒĔĖĘĚĜĞĠĢĤĦĨĪĬĮİĲĴĶĹĻĽĿŁŃŅŇŊŌŎŐ]+x", "u", wide},
+      {"[^ĀĂĄĆĈĊČĎĐĒĔĖĘĚĜĞĠĢĤĦĨĪĬĮİĲĴĶĹĻĽĿŁŃŅŇŊŌŎŐ]+x", "iu", wide},
+      {"(?:é|É|e)+$", "iu", String.duplicate("éÉe", 200_000)}
+    ]
+
+    for {source, modifiers, text} <- cases,
+        pattern = regex(source, modifiers),
+        function <- [:regex_first, :regex_all],
+        state <- [nil, later(function, pattern, text)],
+        do: {Internal, function, [pattern, text, "Regex.scan", state]}
+  end
+
+  # Where a search stands after its first piece, or nil when that was all of it.
+  defp later(function, pattern, text) do
+    case Internal.call(function, [pattern, text, "Regex.scan", nil], Limits.new()) do
+      {:ok, {state}, _cost} -> state
+      _done -> nil
+    end
+  end
+
+  # What is made of the matches that a search found: as many of them as one
+  # call takes, with as many groups as a pattern can have.
+  defp matches do
+    commas = String.duplicate("a,", 32_768)
+    comma = regex("(,)", "")
+    {:ok, found} = Pattern.scan(comma, commas)
+
+    nested = regex(String.duplicate("(", 60) <> "a*" <> String.duplicate(")", 60), "")
+    letters = String.duplicate("a", 16_000) <> "b"
+    {:ok, runs} = Pattern.scan(nested, String.duplicate("ab", 4_000))
+    {:ok, [whole | _rest]} = Pattern.scan(nested, letters)
+    function = %Ampule.Function{index: 1, arity: 8, env: %{}}
+
+    [
+      {Internal, :regex_scan, [comma, commas, found, "Regex.scan"]},
+      {Internal, :regex_scan, [nested, String.duplicate("ab", 4_000), runs, "Regex.scan"]},
+      {Internal, :regex_split, [comma, commas, found, {0, false}, "Regex.split"]},
+      {Internal, :regex_split, [comma, commas, found, {0, true}, "Regex.split"]},
+      {Internal, :regex_replace, [comma, commas, found, "\\1\\1--\\0", "Regex.replace"]},
+      {Internal, :regex_replace,
+       [comma, commas, found, String.duplicate("\\1", 5), "Regex.replace"]},
+      {Internal, :regex_replace,
+       [comma, "a,", Enum.take(found, 1), String.duplicate("\\1x", 250_000), "Regex.replace"]},
+      {Internal, :regex_replace,
+       [comma, "a,", Enum.take(found, 1), String.duplicate("\\", 1_000_000), "Regex.replace"]},
+      {Internal, :regex_arguments, [comma, commas, found, function, "Regex.replace"]},
+      {Internal, :regex_arguments,
+       [nested, String.duplicate("ab", 4_000), runs, function, "Regex.replace"]},
+      {Internal, :regex_put,
+       [comma, commas, found, List.duplicate("xyz", 32_768), "Regex.replace"]},
+      {Internal, :regex_captures, [nested, letters, whole, "Regex.run"]},
+      {Internal, :regex_named, [nested, letters, whole, "Regex.named_captures"]},
+      {Internal, :regex_split_options, [[trim: true, parts: 2], "Regex.split"]},
+      {Internal, :regex_replace_options, [[global: false], function, "Regex.replace"]}
+    ]
   end
 
   test "no call takes longer than its steps stand for, or more memory than a run has" do
@@ -329,17 +421,29 @@ defmodule Ampule.LibraryLoadTest do
   defp calls(:others, calls), do: calls
 
   defp calls(_name, values) do
-    for module <- @modules,
-        entry <- Library.entries(module),
-        entry.kind == :native,
-        arity <- entry.arities do
-      arguments =
-        entry.parameters
-        |> Enum.take(arity)
-        |> Enum.map(&Map.fetch!(values, Map.fetch!(@values, String.replace(&1, ~r/\d$/, ""))))
+    natives =
+      for module <- @modules,
+          entry <- Library.entries(module),
+          entry.kind == :native,
+          arity <- entry.arities do
+        arguments =
+          entry.parameters
+          |> Enum.take(arity)
+          |> Enum.map(&Map.fetch!(values, Map.fetch!(@values, String.replace(&1, ~r/\d$/, ""))))
 
-      {Module.safe_concat(Library, module), String.to_existing_atom(entry.name), arguments}
-    end
+        {Module.safe_concat(Library, module), String.to_existing_atom(entry.name), arguments}
+      end
+
+    # What is written in Elixir behind a function that is written in the
+    # language of scripts: String.split/3 and String.replace/3 with a pattern
+    # that is a text, and the first piece of a search for a regular expression.
+    natives ++
+      [
+        {Internal, :string_split, [values.text, values.pattern, values.options]},
+        {Internal, :string_replace, [values.text, values.pattern, values.joiner]},
+        {Internal, :regex_first, [values.regex, values.text, "Regex.run", nil]},
+        {Internal, :regex_all, [values.regex, values.text, "Regex.scan", nil]}
+      ]
   end
 
   # Nil, or what is wrong with a call. A call that is too slow is made again:

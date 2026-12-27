@@ -160,6 +160,42 @@ defmodule Ampule.AtomsFuzzTest do
   end
   """
 
+  # Scripts with a name in a regular expression or next to one: the name of a
+  # group, a name where a pattern has none, a modifier, an option.
+  @patterns [
+    ~S'Regex.named_captures(~r/(?<NAME>a)(?P<NAME2>b)?/, "ab")',
+    ~S'Regex.names(~r/(?<NAME>a)(?<bNAME>b)/)',
+    ~S'inspect(~r/NAME(?<NAME>x)/)',
+    ~S'~r/a/NAME',
+    ~S'Regex.run(~r/(?<NAME>a)\k<NAME>/, "a")',
+    ~S'Regex.replace(~r/(?<NAME>a)/, "a", "\\g{NAME}")',
+    ~S'"a" =~ ~r/[[:NAME:]]/',
+    ~S'"a" =~ ~r/\p{NAME}/u',
+    ~S'"a" =~ ~r/(?NAME)/',
+    ~S'String.split("a,b", ~r/(?<NAME>,)/, NAME: 1)',
+    ~S'Regex.NAME(~r/a/, "a")',
+    ~S'Regex.replace(~r/a/, "a", "x", NAME: true)',
+    ~S'~r/(?<NAME>a/',
+    ~S'~r/(?<NAME>a)(?<NAME>b)/',
+    ~S'{~r/(?<NAME>a)/, :NAME}',
+    ~S'x = ~r/(?<NAME>a)/; x.NAME',
+    ~S'Regex.scan(~r/(?<NAME>a|b)+?/, String.duplicate("ab", 3000))',
+    ~S'Regex.named_captures(~r/(?<NAME>a|b)*c/, String.duplicate("ab", 3000))'
+  ]
+
+  test "no name of a group and no other name in a regular expression becomes an atom" do
+    ends =
+      for pattern <- @patterns do
+        template = "main do\n  " <> pattern <> "\nend"
+        assert counted(template, &blocks/2) == :same, pattern
+        template |> blocks(fresh("ending")) |> String.split(":", parts: 2) |> hd()
+      end
+
+    # Some of them are refused by the compiler, and some run.
+    assert Enum.count(ends, &(&1 == "refused")) > 5
+    assert Enum.count(ends, &(&1 == "ran")) > 5
+  end
+
   test "no name of a script module and no name in one becomes an atom" do
     ends =
       for script <- @modules do

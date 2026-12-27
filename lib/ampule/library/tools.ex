@@ -13,6 +13,7 @@ defmodule Ampule.Library.Tools do
 
   alias Ampule.Function
   alias Ampule.Limits
+  alias Ampule.Pattern
   alias Ampule.Symbol
   alias Ampule.Walk
 
@@ -338,7 +339,8 @@ defmodule Ampule.Library.Tools do
     "range" => :range,
     "enumerable" => :enumerable,
     "enumerables" => :list,
-    "function" => :function
+    "function" => :function,
+    "regex" => :regex
   }
 
   @doc ~S"""
@@ -408,10 +410,12 @@ defmodule Ampule.Library.Tools do
   defp kind?(:precision, value), do: is_integer(value) and value >= 0 and value <= 15
   defp kind?(:range, value), do: is_struct(value, Range)
   defp kind?(:function, value), do: is_struct(value, Function)
+  defp kind?(:regex, value), do: is_struct(value, Pattern)
 
   defp kind?(:enumerable, value),
     do: is_list(value) or is_plain_map(value) or is_struct(value, Range)
 
+  defp needed(:regex), do: "a regular expression"
   defp needed(:text), do: "a text"
   defp needed(:pattern), do: "a text or a list of texts"
   defp needed(:list), do: "a list"

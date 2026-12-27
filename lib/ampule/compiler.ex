@@ -11,6 +11,7 @@ defmodule Ampule.Compiler do
   # ## Nodes
   #
   #     {:lit, value}
+  #     {:regex, source, modifiers}        ~r, becomes {:lit, pattern} when the program is linked
   #     {:atom, name}                      becomes {:lit, atom} when the program is linked
   #     {:var, slot}
   #     {:tuple, nodes}, {:list, nodes}
@@ -108,6 +109,7 @@ defmodule Ampule.Compiler do
   alias Ampule.Library
   alias Ampule.Limits
   alias Ampule.Modules
+  alias Ampule.Pattern
   alias Ampule.Render
   alias Ampule.Suggest
   alias Ampule.Symbol
@@ -142,19 +144,22 @@ defmodule Ampule.Compiler do
             commands: %{},
             effects: %{},
             vocabulary: nil,
-            # the structs of the dialect, by the names that a script writes
-            structs: %{},
+            # the patterns that the script has written with ~r, each once,
+            # with the number of instructions that it takes
+            patterns: %{},
             # more of the dialect: the features that are switched on, the
             # modules of the library that it has, the names of its context,
             # its entries and its events by name, each with the type of its
-            # key or of its value, and its whole vocabulary by name
+            # key or of its value, its whole vocabulary by name, and its
+            # structs by the names that a script writes
             dialect: %{
               features: [],
               allowed: :all,
               context: %{},
               entries: %{},
               events: %{},
-              names: %{}
+              names: %{},
+              structs: %{}
             },
             # the script modules: the number and the name of the one that is
             # being compiled, with 0 and nil for the script itself, the
@@ -272,8 +277,8 @@ defmodule Ampule.Compiler do
       commands: Dialect.calls(dialect),
       effects: Dialect.asks(dialect),
       vocabulary: if(dialect.atoms == :declared, do: Dialect.names(dialect)),
-      structs: Map.new(dialect.structs, &{&1.name, &1}),
       dialect: %{
+        structs: Map.new(dialect.structs, &{&1.name, &1}),
         features: dialect.features,
         allowed: dialect.library,
         context: Map.new(dialect.context, fn {name, _type} -> {Atom.to_string(name), true} end),
@@ -331,6 +336,13 @@ defmodule Ampule.Compiler do
         {{:struct, name}, module}
       end
 
+    # Every pattern is compiled once, however often the code has it.
+    names =
+      for {:regex, source, modifiers} = node <- Tuple.to_list(nodes), uniq: true, into: names do
+        {:ok, pattern} = Pattern.compile(source, modifiers)
+        {node, pattern}
+      end
+
     nodes =
       nodes
       |> Tuple.to_list()
@@ -360,6 +372,7 @@ defmodule Ampule.Compiler do
   defp link_call(node, _commands, _effects), do: node
 
   defp link_node({:atom, name}, names), do: {:lit, atom(name, names)}
+  defp link_node({:regex, _source, _modifiers} = node, names), do: {:lit, Map.fetch!(names, node)}
   defp link_node({:field, node, name}, names), do: {:field, node, atom(name, names)}
 
   defp link_node({kind, ids, {name, fields}}, names) when kind in [:struct, :restruct] do
@@ -478,6 +491,10 @@ defmodule Ampule.Compiler do
 
   defp unlink_node({:lit, atom}) when is_named(atom), do: {:atom, Atom.to_string(atom)}
   defp unlink_node({:lit, %Symbol{name: name}}), do: {:atom, name}
+
+  defp unlink_node({:lit, %Pattern{source: source, modifiers: modifiers}}),
+    do: {:regex, source, modifiers}
+
   defp unlink_node({:field, node, key}), do: {:field, node, name(key)}
 
   defp unlink_node({kind, ids, {module, fields}}) when kind in [:struct, :restruct],
@@ -1165,6 +1182,13 @@ defmodule Ampule.Compiler do
       module not in Library.modules() ->
         unavailable(module, at, st)
 
+      module == "Regex" and :regex not in st.dialect.features ->
+        fail(
+          at,
+          "the module Regex is switched off in this dialect",
+          "it works on the patterns that ~r writes, which are switched off as well"
+        )
+
       st.dialect.allowed != :all and module not in st.dialect.allowed ->
         fail(at, "the module #{module} of the library is switched off in this dialect")
 
@@ -1643,6 +1667,29 @@ defmodule Ampule.Compiler do
     emit({:op2, operator, left, right}, at, st)
   end
 
+  # text =~ pattern. The work is that of a function of the library, since a
+  # long match is many steps.
+  defp expr({:binary, at, :=~, left, right}, tail?, _statement?, st) do
+    feature(:regex, "=~", at, st)
+    {number, st} = want({"Regex", "matches", 2}, st)
+    {ids, st} = Enum.map_reduce([left, right], st, &expression(&1, false, &2))
+    emit({:call, number, ids, library_tail?("Regex", "matches", tail?, st)}, at, st)
+  end
+
+  # ~r/pattern/modifiers
+  defp expr({:regex, at, source, modifiers, origin}, _tail?, _statement?, st) do
+    feature(:regex, "~r", at, st)
+    key = {source, modifiers}
+
+    st =
+      case st.patterns do
+        %{^key => _count} -> st
+        patterns -> %{st | patterns: Map.put(patterns, key, sized(key, at, origin, patterns))}
+      end
+
+    emit({:regex, source, modifiers}, at, st)
+  end
+
   # first..last and first..last//step
   defp expr({:binary, at, :.., first, last}, _tail?, _statement?, st) do
     {ids, st} = Enum.map_reduce([first, last], st, &expression(&1, false, &2))
@@ -1948,7 +1995,9 @@ defmodule Ampule.Compiler do
     fail(
       at,
       "#{cut(name)} is the name of a module, and a module is not a value",
-      if(is_map_key(st.structs, name), do: "a struct is written with %, as in %#{name}{}")
+      if(is_map_key(st.dialect.structs, name),
+        do: "a struct is written with %, as in %#{name}{}"
+      )
     )
   end
 
@@ -2379,7 +2428,7 @@ defmodule Ampule.Compiler do
   defp exposed(names, at, st) do
     name = Enum.join(names, ".")
 
-    case st.structs do
+    case st.dialect.structs do
       %{^name => exposed} ->
         exposed
 
@@ -2491,6 +2540,66 @@ defmodule Ampule.Compiler do
     do: "#{cut(name)}/#{arity} is a #{kind}, and is called as #{cut(name)}(...)"
 
   # ------------------------------------------------------------ values
+
+  # The number of instructions that a pattern takes. A pattern that Ampule
+  # cannot work with is an error of the script, at the place in the pattern
+  # where it goes wrong. So are more patterns than a program can have: each of
+  # them is kept in the program as the matcher walks it.
+  defp sized({source, modifiers}, at, origin, patterns) do
+    case Pattern.compile(source, modifiers) do
+      {:ok, pattern} ->
+        count = tuple_size(pattern.code)
+        total = patterns |> Map.values() |> Enum.sum()
+
+        if total + count > Pattern.program_instructions() do
+          fail(
+            at,
+            "the patterns of this script are too large together: they need more than " <>
+              "#{Pattern.program_instructions()} instructions",
+            "a count such as {100} repeats everything that it stands behind"
+          )
+        end
+
+        count
+
+      {:error, {offset, message, hint}} ->
+        fail(inside(at, origin, source, offset), message, hint)
+    end
+  end
+
+  # The place in the script of a byte of a pattern. Elixir has taken the
+  # backslash out in front of every character that ends the pattern, so each of
+  # those stands one column further in the script.
+  defp inside(_at, {{line, column}, closing}, source, offset)
+       when is_integer(offset) and offset <= byte_size(source) do
+    before = binary_part(source, 0, offset)
+
+    case :binary.matches(before, "\n") do
+      [] ->
+        {line, column + characters(before, closing)}
+
+      breaks ->
+        {last, 1} = List.last(breaks)
+        rest = binary_part(before, last + 1, offset - last - 1)
+
+        # Every line of a pattern between three quotes starts where the
+        # pattern starts. The lines of any other pattern start at the first
+        # column.
+        start = if closing == nil, do: column, else: 1
+        {line + length(breaks), start + characters(rest, closing)}
+    end
+  end
+
+  defp inside(at, _origin, _source, _offset), do: at
+
+  # The columns that a piece of a pattern takes in the script.
+  defp characters(text, closing) do
+    for <<byte <- text>>, reduce: 0 do
+      count when byte == closing -> count + 2
+      count when Bitwise.band(byte, 0xC0) == 0x80 -> count
+      count -> count + 1
+    end
+  end
 
   defp literal(value, at, st) when is_integer(value) do
     limit = Bitwise.bsl(1, st.limits.integer_bits)

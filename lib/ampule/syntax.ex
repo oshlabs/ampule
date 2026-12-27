@@ -63,6 +63,9 @@ defmodule Ampule.Syntax do
   - `{:bits, position, segments}`: `<<...>>`. A segment is
     `{:segment, position, form, modifiers}`, and a modifier is `{name, form}` or
     `{name, nil}`.
+  - `{:regex, position, source, modifiers, origin}`: `~r/source/modifiers`. The origin
+    says where the text of the pattern starts and which character ends it, or is `nil`
+    when the places in the pattern cannot be told.
   - `{:other, position, kind}`: something Elixir can parse that is no part of the
     language, with a word for what it is
   - `{:invalid, position, message}`: a construct of the language in a wrong shape
@@ -310,6 +313,27 @@ defmodule Ampule.Syntax do
 
   defp text(text) when is_binary(text), do: text
 
+  # The letters behind a pattern.
+  defp modifiers(letters),
+    do: for(letter <- letters, is_integer(letter), into: "", do: <<letter>>)
+
+  # Where the text of a pattern starts: behind ~r and the character that opens
+  # it, or on the next line for one that is written between three quotes.
+  defp origin(meta, inner, {line, column}) when is_list(inner) do
+    case Keyword.get(meta, :delimiter) do
+      <<quote, quote, quote>> ->
+        {{line + 1, Keyword.get(inner, :indentation, 0) + 1}, nil}
+
+      <<opens>> ->
+        {{line, column + 3}, Map.get(%{?( => ?), ?[ => ?], ?{ => ?}, ?< => ?>}, opens, opens)}
+
+      _other ->
+        nil
+    end
+  end
+
+  defp origin(_meta, _inner, _nowhere), do: nil
+
   defp position(meta, inherited) when is_list(meta) do
     case {meta[:line], meta[:column]} do
       {line, column} when is_integer(line) and is_integer(column) and line > 0 and column > 0 ->
@@ -455,6 +479,21 @@ defmodule Ampule.Syntax do
       {:interpolation, at, Enum.map(parts, &text_part(&1, at))}
     else
       {:bits, at, Enum.map(parts, &segment(&1, at))}
+    end
+  end
+
+  # ~r/pattern/modifiers. Elixir hands the text over as it was written, with
+  # only the backslash in front of the character that ends the pattern taken
+  # out.
+  defp form({:sigil_r, meta, [{:<<>>, inner, parts}, modifiers]}, at) when is_list(modifiers) do
+    at = position(meta, at)
+
+    case parts do
+      [source] when is_binary(source) ->
+        {:regex, at, source, modifiers(modifiers), origin(meta, inner, at)}
+
+      _values_in_it ->
+        {:invalid, at, "a pattern is written out: ~r cannot have \#{} in it"}
     end
   end
 

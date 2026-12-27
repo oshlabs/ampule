@@ -305,10 +305,10 @@ defmodule Ampule.CommandTest do
       assert error.reason == :argument_cannot_leave
 
       assert error.message ==
-               "echo/1: value is #Function<fn/1>, and a function cannot be handed to a command"
+               "echo/1: value is #Function<fn/1>, and neither a function nor a regular expression can be handed to a command"
 
       assert error("both(1, [1, fn x -> x end])").message ==
-               "both/2: right is [1, #Function<fn/1>], and a function cannot be handed to a command"
+               "both/2: right is [1, #Function<fn/1>], and neither a function nor a regular expression can be handed to a command"
 
       refute_received {:ran, _name, _arguments}
     end

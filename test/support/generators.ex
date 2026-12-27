@@ -935,13 +935,13 @@ defmodule Ampule.Test.Generators do
   defp structs_of(_kind), do: [:parcel_inside, :parcel_handed]
 
   # Calls into the library.
-  defp library_of(:int), do: [:lib_count, :lib_fold, :lib_number]
+  defp library_of(:int), do: [:lib_count, :lib_fold, :lib_number, :lib_regex_count]
   defp library_of(:float), do: [:lib_float]
-  defp library_of(:text), do: [:lib_text, :lib_text_of, :lib_joined]
-  defp library_of(:bool), do: [:lib_test]
+  defp library_of(:text), do: [:lib_text, :lib_text_of, :lib_joined, :lib_regex_text]
+  defp library_of(:bool), do: [:lib_test, :lib_regex_test]
   defp library_of(:null), do: [:lib_nothing]
   defp library_of(:atom), do: [:lib_atom]
-  defp library_of(:list), do: [:lib_list, :lib_list_each, :lib_sorted]
+  defp library_of(:list), do: [:lib_list, :lib_list_each, :lib_sorted, :lib_regex_list]
   defp library_of(:pair), do: [:lib_pair]
   defp library_of(:map), do: [:lib_map]
   defp library_of(:fun), do: [:lib_fun]
@@ -1130,7 +1130,7 @@ defmodule Ampule.Test.Generators do
   defp shapes_that_can_fail(:bool, _context) do
     failing_anywhere() ++
       [:same_function, :same_nest, :pinned_nest, :and_with_number, :member_of_number] ++
-      [:member_of_nest, :guard_on_nest, :lib_failing_bool]
+      [:member_of_nest, :guard_on_nest, :lib_failing_bool, :lib_regex_failing]
   end
 
   defp shapes_that_can_fail(:text, _context) do
@@ -2576,6 +2576,117 @@ defmodule Ampule.Test.Generators do
     ])
   end
 
+  # Regular expressions. The patterns are written here, and are ones that the
+  # engine of the BEAM goes through as fast as the matcher of Ampule does, so
+  # Elixir can be asked what a script with one gives.
+  @regexes [
+    ~S"~r/a/",
+    ~S"~r/[0-9]+/",
+    ~S"~r/\s+/",
+    ~S"~r/^(\w)(\w*)/",
+    ~S"~r/e|o/i",
+    ~S"~r/(a)|(b)/",
+    ~S"~r//",
+    ~S"~r/[aeiou]/",
+    ~S"~r/\bq/",
+    ~S"~r/.$/m",
+    ~S"~r/x*/",
+    ~S"~r{-|,}",
+    ~S"~r/ a | b /x",
+    ~S"~r/./s"
+  ]
+
+  @named ~S"~r/(?<first>\w)(?<rest>\w*)/"
+
+  defp shape(:lib_regex_test, _kind, depth, context) do
+    one_of([
+      searched(depth, context, &"(#{&2} =~ #{&1})"),
+      searched(depth, context, &"Regex.match?(#{&1}, #{&2})"),
+      searched(depth, context, &"String.match?(#{&2}, #{&1})"),
+      searched(depth, context, &"(Regex.run(#{&1}, #{&2}) == nil)"),
+      two(:text, :text, depth, context, &"(#{&1} =~ #{&2})"),
+      # Two regular expressions that are written the same are equal in a
+      # script, and in Elixir they are not: there each is a value of its own.
+      # One is equal to itself in both.
+      map(regex(), &"(fn q -> q == q end).(#{&1})"),
+      map(regex(), &"(fn q -> q != q end).(#{&1})"),
+      map(fixed_list([regex(), regex()]), fn [one, other] ->
+        "(Regex.source(#{one}) != Regex.source(#{other}))"
+      end)
+    ])
+  end
+
+  defp shape(:lib_regex_text, _kind, depth, context) do
+    one_of([
+      searched(depth, context, &~s|Regex.replace(#{&1}, #{&2}, "-")|),
+      searched(depth, context, &~s|String.replace(#{&2}, #{&1}, "")|),
+      searched(depth, context, &"Regex.replace(#{&1}, #{&2}, fn q -> String.upcase(q) end)"),
+      searched(depth, context, &~s|Regex.replace(#{&1}, #{&2}, "<\\\\0>", global: false)|),
+      searched(depth, context, &~s|Enum.join(Regex.split(#{&1}, #{&2}), "+")|),
+      searched(depth, context, &~s|Enum.join(String.split(#{&2}, #{&1}, trim: true), ",")|),
+      searched(depth, context, &~s'hd(Regex.run(#{&1}, #{&2}) || ["none"])'),
+      searched(depth, context, &~s|Enum.map_join(Regex.scan(#{&1}, #{&2}), "/", &hd/1)|),
+      map(regex(), &"Regex.source(#{&1})"),
+      map(
+        of_kind(:text, depth, context),
+        &~s'Map.get(Regex.named_captures(#{@named}, #{&1}) || %{}, "rest", "none")'
+      ),
+      map(
+        of_kind(:text, depth, context),
+        &~s|Regex.replace(#{@named}, #{&1}, fn _all, first, rest -> rest <> first end)|
+      )
+    ])
+  end
+
+  defp shape(:lib_regex_count, _kind, depth, context) do
+    one_of([
+      searched(depth, context, &"length(Regex.scan(#{&1}, #{&2}))"),
+      searched(depth, context, &"length(String.split(#{&2}, #{&1}))"),
+      searched(depth, context, &"length(Regex.run(#{&1}, #{&2}) || [])"),
+      searched(depth, context, &"length(Regex.split(#{&1}, #{&2}, parts: 2))"),
+      map(
+        of_kind(:text, depth, context),
+        &"map_size(Regex.named_captures(#{@named}, #{&1}) || %{})"
+      ),
+      constant("length(Regex.names(#{@named}))")
+    ])
+  end
+
+  defp shape(:lib_regex_list, _kind, depth, context) do
+    one_of([
+      searched(depth, context, &"Enum.map(Regex.split(#{&1}, #{&2}), &byte_size/1)"),
+      searched(depth, context, &"Enum.map(Regex.scan(#{&1}, #{&2}), &length/1)"),
+      searched(depth, context, &"Enum.map(String.split(#{&2}, #{&1}, parts: 2), &byte_size/1)")
+    ])
+  end
+
+  # Searches that take many steps, so that a run pauses and is stored in the
+  # middle of one, and calls that are refused.
+  defp shape(:lib_regex_failing, _kind, depth, context) do
+    one_of([
+      constant(~S'Regex.match?(~r/(a|b)*c/, String.duplicate("ab", 4000))'),
+      constant(~S|(String.duplicate("a", 3000) =~ ~r/^(a+)+$/)|),
+      constant(~S|(Regex.scan(~r/(a)(b)?/, String.duplicate("ab", 2000)) == [])|),
+      constant(~S|(Regex.replace(~r/\w/u, String.duplicate("é", 2000), "\\0\\0") == "")|),
+      constant(~S|(Regex.scan(~r//, String.duplicate("a", 70000)) == [])|),
+      constant(~S|(Regex.run(~r/é/u, <<255>>) == nil)|),
+      map(any_kind(depth, context), &"Regex.match?(~r/a/, #{&1})"),
+      map(any_kind(depth, context), &"(#{&1} =~ ~r/a/)"),
+      map(any_kind(depth, context), &~s|Regex.match?(#{&1}, "a")|),
+      map(any_kind(depth, context), &~s|("a" =~ #{&1})|),
+      map(any_kind(depth, context), &~s|(String.split("a b", #{&1}) == [])|),
+      map(
+        of_kind(:text, depth, context),
+        &~s|(Regex.replace(~r/a/, #{&1}, fn _q -> 1 end) == "")|
+      ),
+      map(of_kind(:text, depth, context), &"(Regex.split(~r/a/, #{&1}, parts: 0) == [])"),
+      map(of_kind(:text, depth, context), &~s|(Regex.replace(~r/a/, #{&1}, "\\\\g{x}") == "")|),
+      constant("(inspect(~r/a/) == ~r/a/)"),
+      constant("(%{~r/a/ => 1} == %{})"),
+      constant("is_map(~r/a/)")
+    ])
+  end
+
   defp shape(:lib_nothing, _kind, depth, context) do
     one_of([
       constant("List.first([])"),
@@ -2813,6 +2924,12 @@ defmodule Ampule.Test.Generators do
       map(of_kind(:pair, depth, context), &"Enum.member?([nest(#{&1}, 30)], nest(#{&1}, 30))")
     ])
   end
+
+  defp regex, do: member_of(@regexes)
+
+  # A text and a pattern, put into a piece of script.
+  defp searched(depth, context, format),
+    do: map(fixed_list([regex(), of_kind(:text, depth, context)]), fn [r, t] -> format.(r, t) end)
 
   defp two(first, second, depth, context, format) do
     map(fixed_list([of_kind(first, depth, context), of_kind(second, depth, context)]), fn [a, b] ->

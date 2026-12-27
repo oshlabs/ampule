@@ -19,7 +19,7 @@ defmodule Ampule.Test.Toolbox do
       ["ab", 2]
 
   """
-  use Ampule.Dialect, enable: [:bits]
+  use Ampule.Dialect, enable: [:bits, :regex]
 
   context user: text(max: 20),
           level: 0..10,

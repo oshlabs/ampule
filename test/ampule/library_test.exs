@@ -23,6 +23,7 @@ defmodule Ampule.LibraryTest do
   doctest Ampule.Library.Map
   doctest Ampule.Library.Keyword
   doctest Ampule.Library.Enum
+  doctest Ampule.Library.Regex
 
   @modules ["Kernel" | Library.modules()]
 
@@ -58,9 +59,21 @@ defmodule Ampule.LibraryTest do
 
   defp message(script, opts \\ []), do: Script.error!(script, opts).message
 
+  # The functions that look for a regular expression in a text.
+  defp searches?("Regex", entry), do: "text" in entry.parameters
+
+  defp searches?("String", entry),
+    do: entry.name in ~w(split replace match?) and length(entry.parameters) > 1
+
+  defp searches?(_module, _entry), do: false
+
+  # The features that the examples of a module need beyond the default ones.
+  defp enabled("Regex"), do: [:regex]
+  defp enabled(_module), do: []
+
   describe "the tables" do
     test "the modules are those of the documentation" do
-      assert Library.modules() == ~w(String Integer Float List Tuple Map Keyword Enum)
+      assert Library.modules() == ~w(String Integer Float List Tuple Map Keyword Enum Regex)
 
       for module <- Library.modules() do
         assert Code.ensure_loaded?(Module.safe_concat(Ampule.Library, module))
@@ -92,9 +105,12 @@ defmodule Ampule.LibraryTest do
 
     test "a function that is written in Elixir says what it costs" do
       for module <- @modules, entry <- Library.entries(module) do
+        # A function that is written in the language of scripts costs the
+        # steps of what it does. One that looks for a regular expression says
+        # what the search costs.
         case entry.kind do
           :native -> assert is_binary(entry.steps), "#{module}.#{entry.signature}"
-          :script -> assert entry.steps == nil, "#{module}.#{entry.signature}"
+          :script -> assert is_nil(entry.steps) != searches?(module, entry), entry.signature
         end
       end
     end
@@ -106,10 +122,17 @@ defmodule Ampule.LibraryTest do
     test "every example gives in Elixir what it gives here" do
       for module <- @modules, entry <- Library.entries(module), example <- entry.examples do
         case example do
+          {script, value, enable: features} ->
+            assert {:ok, expected} = elixir(value), script
+            assert elixir(script) == {:ok, expected}, script
+            assert {:ok, given} = Ampule.eval(script, enable: features), script
+            assert plain(given) === expected, script
+            assert {:error, [_diagnostic]} = Ampule.eval(script), script
+
           {script, value} ->
             assert {:ok, expected} = elixir(value), script
             assert elixir(script) == {:ok, expected}, script
-            assert {:ok, given} = Ampule.eval(script), script
+            assert {:ok, given} = Ampule.eval(script, enable: enabled(module)), script
             assert plain(given) === expected, script
 
           {script, :error, text} ->
@@ -125,20 +148,26 @@ defmodule Ampule.LibraryTest do
         arguments = Enum.map_join(1..arity//1, ", ", &"a#{&1}")
         variables = Enum.map_join(1..arity//1, "", &"a#{&1} = nil\n")
 
-        assert %Program{} = Script.compile!("#{variables}#{prefix}#{entry.name}(#{arguments})")
-        assert %Program{} = Script.compile!("&#{prefix}#{entry.name}/#{arity}")
+        # The module Regex comes with a feature.
+        dialect = %Ampule.Dialect{features: Ampule.Dialect.features()}
+        compile! = &Script.compile!(&1, dialect: dialect)
+
+        assert %Program{} = compile!.("#{variables}#{prefix}#{entry.name}(#{arguments})")
+        assert %Program{} = compile!.("&#{prefix}#{entry.name}/#{arity}")
 
         if arity > 0 do
           rest = Enum.map_join(2..arity//1, ", ", &"a#{&1}")
-          assert %Program{} = Script.compile!("#{variables}a1 |> #{prefix}#{entry.name}(#{rest})")
+          assert %Program{} = compile!.("#{variables}a1 |> #{prefix}#{entry.name}(#{rest})")
         end
       end
     end
 
     test "a function that takes a function is written in the language of scripts" do
+      # So is one that looks for a regular expression: a search is many steps.
       for module <- @modules, entry <- Library.entries(module) do
         takes_one? = Enum.any?(entry.parameters, &(&1 =~ ~r/function|sorter/))
-        assert takes_one? == (entry.kind == :script), "#{module}.#{entry.signature}"
+        script? = takes_one? or searches?(module, entry)
+        assert script? == (entry.kind == :script), "#{module}.#{entry.signature}"
       end
     end
   end
@@ -154,11 +183,12 @@ defmodule Ampule.LibraryTest do
       assert length(@cases) > 300
 
       for script <- @cases do
-        case {Ampule.eval(script), elixir(script)} do
+        case {Ampule.eval(script, enable: [:regex]), elixir(script)} do
           {{:ok, given}, {:ok, expected}} ->
             assert plain(given) === expected, script
 
-          {{:error, %Ampule.Error{}}, :raises} ->
+          # An error of the script, and not one of the interpreter.
+          {{:error, %Ampule.Error{reason: reason}}, :raises} when reason != :internal ->
             :ok
 
           {given, expected} ->

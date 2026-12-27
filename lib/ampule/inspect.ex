@@ -22,6 +22,15 @@ defimpl Inspect, for: Ampule.Function do
   def inspect(_function, _opts), do: "#Function<>"
 end
 
+defimpl Inspect, for: Ampule.Pattern do
+  @spec inspect(Ampule.Pattern.t(), Inspect.Opts.t()) :: String.t()
+  def inspect(%{source: source, modifiers: modifiers} = pattern, _opts)
+      when is_binary(source) and is_binary(modifiers),
+      do: "#Ampule.Pattern<#{Ampule.Pattern.written(pattern)}>"
+
+  def inspect(_pattern, _opts), do: "#Ampule.Pattern<>"
+end
+
 defimpl Inspect, for: Ampule.Program do
   @spec inspect(Ampule.Program.t(), Inspect.Opts.t()) :: String.t()
   def inspect(%{hash: <<start::binary-size(4), _rest::binary>>, file: file}, _opts) do

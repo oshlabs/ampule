@@ -764,6 +764,8 @@ defmodule Ampule do
 
   - `:context`: the values that the script reads with `@name`, as for `run/2`.
   - `:dialect`: the dialect of the script. Its context then says which names there are.
+  - `:enable`: features of the language beyond the default ones, for a script without a
+    dialect, as in `enable: [:regex]`. A dialect says itself which features it has.
   - `:entry`: the block to start at, in a dialect whose scripts are made of blocks, as
     for `run/2`.
   - `:limits`: limits that differ from those of the dialect.
@@ -787,6 +789,9 @@ defmodule Ampule do
       iex> {error.reason, error.message}
       {:out_of_steps, "the script used up the 500 steps of its run"}
 
+      iex> Ampule.eval(~S|Regex.run(~r/^(\d+)-(\d+)$/, "020-1234567")|, enable: [:regex])
+      {:ok, ["020-1234567", "020", "1234567"]}
+
   """
   @spec eval(source, keyword) :: {:ok, term} | {:error, Error.t() | [Diagnostic.t(), ...]}
   def eval(source, opts \\ []) when is_binary(source) and is_list(opts) do
@@ -794,23 +799,38 @@ defmodule Ampule do
       Keyword.validate!(opts,
         context: %{},
         dialect: nil,
+        enable: [],
         entry: nil,
         limits: [],
         file: nil,
         loader: nil
       )
 
-    dialect = dialect_for(opts[:dialect], opts[:context])
+    dialect = dialect_for(opts[:dialect], opts[:context], opts[:enable])
 
     with {:ok, program} <- compile(source, dialect, Keyword.take(opts, [:file, :limits, :loader])),
          do: evaluated(run(program, context: opts[:context], entry: opts[:entry]))
   end
 
   # Without a dialect, a script can read whatever the context holds.
-  defp dialect_for(nil, context),
-    do: %Dialect{context: for({name, _value} <- pairs!(context), do: {name, :any})}
+  defp dialect_for(nil, context, enable) when is_list(enable) do
+    bare = %Dialect{context: for({name, _value} <- pairs!(context), do: {name, :any})}
+    %{bare | features: Enum.uniq(bare.features ++ enable)}
+  end
 
-  defp dialect_for(dialect, _context), do: dialect
+  defp dialect_for(nil, _context, enable) do
+    raise ArgumentError,
+          "the option :enable takes a list of features, as in enable: [:regex], " <>
+            "got: #{inspect(enable, limit: 5)}"
+  end
+
+  defp dialect_for(dialect, _context, []), do: dialect
+
+  defp dialect_for(_dialect, _context, _enable) do
+    raise ArgumentError,
+          "the option :enable is for a script without a dialect: a dialect says itself " <>
+            "which features it has"
+  end
 
   defp evaluated({:done, value, _run}), do: {:ok, value}
   defp evaluated({:error, error, _run}), do: {:error, error}

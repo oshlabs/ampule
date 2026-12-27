@@ -27,21 +27,28 @@ defmodule Ampule.Library.String do
      "The words of a text: the pieces between its whitespace, without empty ones.",
      [{~S|String.split(" one  two\nthree ")|, ~S|["one", "two", "three"]|}],
      "1 for every 2 bytes, and 1 for every piece"},
-    {:native, "split(text, pattern, options \\\\ [])",
-     "The pieces of a text between the places where a pattern is found. The pattern is a text, or a list of texts when there is more than one to split at. With `parts: 2` the text is split into that many pieces at most, and with `trim: true` the empty pieces are left out. An empty pattern splits the text into its characters.",
+    {:script, "split(text, pattern, options \\\\ [])",
+     "The pieces of a text between the places where a pattern is found. The pattern is a text, a list of texts when there is more than one to split at, or a regular expression, for which this is `Regex.split/3`. With `parts: 2` the text is split into that many pieces at most, and with `trim: true` the empty pieces are left out. An empty pattern splits the text into its characters.",
      [
        {~S|String.split("a,b,,c", ",")|, ~S|["a", "b", "", "c"]|},
        {~S|String.split("a,b;c", [",", ";"])|, ~S|["a", "b", "c"]|},
        {~S|String.split("key=a=b", "=", parts: 2)|, ~S|["key", "a=b"]|},
-       {~S|String.split("/usr/lib/", "/", trim: true)|, ~S|["usr", "lib"]|}
-     ], "1 for every 2 bytes, or 1 for every byte with an empty pattern, and 1 for every piece"},
-    {:native, "replace(text, pattern, replacement)",
-     "The text with a replacement at every place where a pattern is found. The pattern is a text or a list of texts.",
+       {~S|String.split("/usr/lib/", "/", trim: true)|, ~S|["usr", "lib"]|},
+       {~S|String.split("a1b22c", ~r/\d+/)|, ~S|["a", "b", "c"]|, enable: [:regex]}
+     ],
+     "1 for every 2 bytes, or 1 for every byte with an empty pattern, and 1 for every piece. With a regular expression, what `Regex.split/3` costs"},
+    {:script, "replace(text, pattern, replacement)",
+     "The text with a replacement at every place where a pattern is found. The pattern is a text, a list of texts, or a regular expression, for which this is `Regex.replace/3`.",
      [
        {~S|String.replace("a-b-c", "-", "+")|, ~S|"a+b+c"|},
-       {~S|String.replace("a-b_c", ["-", "_"], "")|, ~S|"abc"|}
+       {~S|String.replace("a-b_c", ["-", "_"], "")|, ~S|"abc"|},
+       {~S|String.replace("+31 (20) 123", ~r/[^0-9]/, "")|, ~S|"3120123"|, enable: [:regex]}
      ],
-     "1 for every 2 bytes, or 1 for every byte with an empty pattern, 4 for every place that is replaced, and 1 for every 16 bytes of the result. One call replaces as many places as a list that one call makes has elements"},
+     "1 for every 2 bytes, or 1 for every byte with an empty pattern, 4 for every place that is replaced, and 1 for every 16 bytes of the result. One call replaces as many places as a list that one call makes has elements. With a regular expression, what `Regex.replace/3` costs"},
+    {:script, "match?(text, regex)",
+     "Whether a regular expression matches somewhere in a text: `Regex.match?/2` with the text first.",
+     [{~S|String.match?("+31201234567", ~r/^\+31/)|, "true", enable: [:regex]}],
+     "what `Regex.match?/2` costs"},
     {:native, "contains?(text, pattern)",
      "Whether a text has a pattern in it. With a list of texts, whether it has one of them.",
      [
@@ -117,9 +124,12 @@ defmodule Ampule.Library.String do
                a longer one, a letter under two thousand accents, is refused by the functions
                that go through a text character by character.
 
-               What is left out: everything that takes a regular expression, which comes with
-               the regular expressions of the language, and `String.to_atom/1`, because a
-               script cannot make an atom out of text.
+               `split/3`, `replace/3` and `match?/2` take a regular expression in a dialect
+               that has them, which is one with the feature `:regex`. They then do what the
+               functions of `Regex` do, in as many steps: see `Ampule.Library.Regex`.
+
+               What is left out: `String.to_atom/1`, because a script cannot make an atom out
+               of text.
                """,
                @table
              )
@@ -131,9 +141,72 @@ defmodule Ampule.Library.String do
                 for(point <- 0x2000..0x200A, point != 0x2007, do: <<point::utf8>>) ++
                 [<<0x2028::utf8>>, <<0x2029::utf8>>, <<0x205F::utf8>>, <<0x3000::utf8>>]
 
+  # A pattern that is a regular expression is looked for in many steps, by the
+  # functions of Regex. Any other pattern is one step of a function that is
+  # written in Elixir.
+  #
+  # The functions that go round for a search have the name of the function that
+  # the script called, as those of Regex have and for the same reason: one
+  # function holds the text while the search goes on.
+  @script ~S"""
+  def split(text, pattern), do: split(text, pattern, [])
+
+  def split(text, pattern, options) do
+    if Ampule.regex?(pattern) and is_binary(text) do
+      settings = Ampule.regex_split_options(options, "String.split")
+      split(pattern, text, settings, "String.split", nil)
+    else
+      Ampule.string_split(text, pattern, options)
+    end
+  end
+
+  defp split(regex, text, settings, name, progress) do
+    case Ampule.regex_all(regex, text, name, progress) do
+      {progress} -> split(regex, text, settings, name, progress)
+      matches -> Ampule.regex_split(regex, text, matches, settings, name)
+    end
+  end
+
+  def replace(text, pattern, replacement) do
+    if Ampule.regex?(pattern) and is_binary(text) do
+      true = Ampule.regex_replace_options([], replacement, "String.replace")
+      replace(pattern, text, replacement, "String.replace", nil)
+    else
+      Ampule.string_replace(text, pattern, replacement)
+    end
+  end
+
+  defp replace(regex, text, replacement, name, progress) do
+    case Ampule.regex_all(regex, text, name, progress) do
+      {progress} -> replace(regex, text, replacement, name, progress)
+      matches -> Regex.put(regex, text, matches, replacement, name)
+    end
+  end
+
+  def match?(text, regex) do
+    cond do
+      not is_binary(text) ->
+        Ampule.refuse("String.match?", "a text as its first argument", text)
+
+      not Ampule.regex?(regex) ->
+        Ampule.refuse("String.match?", "a regular expression as its second argument", regex)
+
+      true ->
+        match?(regex, text, "String.match?", nil)
+    end
+  end
+
+  defp match?(regex, text, name, state) do
+    case Ampule.regex_first(regex, text, name, state) do
+      {state} -> match?(regex, text, name, state)
+      found -> found != nil
+    end
+  end
+  """
+
   @doc false
   @spec __library__() :: %{functions: [Docs.entry()], script: String.t()}
-  def __library__, do: %{functions: Docs.entries(@table), script: ""}
+  def __library__, do: %{functions: Docs.entries(@table), script: @script}
 
   @doc false
   @spec call(atom, [term], Ampule.Limits.t()) :: Tools.result()
@@ -266,6 +339,11 @@ defmodule Ampule.Library.String do
 
     with :ok <- Tools.fits(size, limits),
          do: {:ok, String.duplicate(text, count), bsr(size, 4)}
+  rescue
+    # An empty text any number of times is within every limit, and Elixir
+    # still does not take a count that is larger than the machine counts to.
+    ArgumentError ->
+      {:error, :bad_argument, ["String.duplicate", "a smaller count", count]}
   end
 
   def call(:reverse, [text], limits) when is_binary(text) do
