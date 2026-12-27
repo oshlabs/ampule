@@ -292,10 +292,26 @@ which run with every build.
   a container with limits of its own.
 - **Native code that never yields cannot be stopped,** not by the runner and not by anything
   else in the VM.
-- **It is not a proof.** While Ampule was built, random scripts kept finding mistakes in code
-  that had been written with care, and reading the library function by function found more that
-  the scripts had not. The fuzz tests are part of the product for that reason, and a review by
-  somebody outside comes before a first release. That review has not been done yet.
+- **It is not a proof.** Mistakes were found while Ampule was built. Nearly all of them were of
+  the kind that stands above under *Holds as far as the implementation is right*: an operation
+  that did more work than it charged, something that was made before it was measured, a
+  function that raised. The fuzz tests found a few of them in code that was thought to be
+  finished. Before a first release the code was read function by function, and that found
+  eighteen which the random scripts had missed. The worst of them let a script end the VM. All
+  of them are mended and have tests, and the longest run of the fuzz tests since then found
+  nothing in the library.
+
+  More of that kind may still be there. A runner ends a worker that takes more memory than it
+  may have, or that does not report within two seconds, whatever the reason. What a runner
+  cannot stop is in the two points above this one.
+
+  None of the mistakes that were found in the library let a script reach something that its
+  dialect does not give it. A trial of the interpreter, from before the library was written,
+  had mistakes of that kind: a script could forge a value of the interpreter, and a command
+  handed a script a process identifier. Sealed values and the door were designed after them.
+
+  The fuzz tests are part of the product for that reason, and a review by somebody outside comes
+  before a first release. That review has not been done yet.
 
 The [threat model](threat-model.md) goes through all of this threat by threat: what a script
 author can try, what stops it, which test holds that, and what is left.
