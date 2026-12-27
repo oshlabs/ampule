@@ -5,10 +5,11 @@ The application defines a small language for its own domain, on top of a base la
 like Elixir. A script can use only what that language offers, gets exact limits on processor time
 and memory, and can be stopped wherever it waits, stored, and continued later.
 
-**Status:** under construction. The [design](docs/design.md) says what is being built, and the
-[plan](docs/plan.md) lists the milestones and how far they are. The
-[threat model](docs/threat-model.md) says what a hostile script can try and what stops it. Nobody
-from outside has reviewed it or the code yet, and there is no release before that.
+**Status:** version 0.1.0, the first one. The [design](docs/design.md) says how it is built, and
+the [plan](docs/plan.md) lists the milestones that led to it. The
+[threat model](docs/threat-model.md) says what a hostile script can try and what stops it. Nine
+agents have reviewed the code against it, and nobody from outside the project has yet. Until
+somebody has, put scripts of hostile strangers on a node of their own.
 
 ## Where to start
 

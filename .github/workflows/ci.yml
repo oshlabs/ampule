@@ -3,12 +3,12 @@ name: CI
 # The checks are one command, "mix ci", and this workflow runs it.
 #
 # For now it starts only by hand: Actions tab, "CI", "Run workflow". To run it
-# for every push to master and for every pull request, replace the "on:" block
+# for every push to main and for every pull request, replace the "on:" block
 # below with:
 #
 #   on:
 #     push:
-#       branches: [master]
+#       branches: [main]
 #     pull_request:
 on:
   workflow_dispatch:

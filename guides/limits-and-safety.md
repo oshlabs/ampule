@@ -3,9 +3,10 @@
 Ampule exists to run scripts of people whom your application does not trust. This page says what
 it promises about such a script, what the promise rests on, and what stays your part.
 
-Ampule has not been released, and nobody outside of its project has reviewed it yet. Treat the
-promises below as what the design and its tests aim at, and put scripts of hostile strangers on a
-node of their own until that review has happened.
+Ampule is at version 0.1.0. Nine agents have reviewed it against its threat model, and nobody
+outside of its project has reviewed it yet. Treat the promises below as what the design and its
+tests aim at, and put scripts of hostile strangers on a node of their own until that review has
+happened.
 
 ## Who is trusted
 
@@ -303,7 +304,7 @@ which run with every build.
   the kind that stands above under *Holds as far as the implementation is right*: an operation
   that did more work than it charged, something that was made before it was measured, a
   function that raised. The fuzz tests found a few of them in code that was thought to be
-  finished. Before a first release the code was read function by function, and that found
+  finished. Before version 0.1.0 the code was read function by function, and that found
   eighteen which the random scripts had missed. The worst of them let a script end the VM. All
   of them are mended and have tests, and the longest run of the fuzz tests since then found
   nothing in the library.
@@ -326,8 +327,9 @@ which run with every build.
   had mistakes of that kind: a script could forge a value of the interpreter, and a command
   handed a script a process identifier. Sealed values and the door were designed after them.
 
-  The fuzz tests are part of the product for that reason, and a review by somebody outside comes
-  before a first release. That review has not been done yet.
+  The fuzz tests are part of the product for that reason. The plan asked for a review by
+  somebody outside before a first version. Version 0.1.0 was made without it, by the decision
+  of the owner of the project, and that review is still wanted.
 
 The [threat model](threat-model.md) goes through all of this threat by threat: what a script
 author can try, what stops it, which test holds that, and what is left.

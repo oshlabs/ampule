@@ -1,7 +1,7 @@
 defmodule Ampule.MixProject do
   use Mix.Project
 
-  @version "0.1.0-dev"
+  @version "0.1.0"
   @source_url "https://github.com/oshlabs/ampule"
 
   @spec project() :: keyword
@@ -139,6 +139,7 @@ defmodule Ampule.MixProject do
         "docs/design.md": [title: "Design"],
         "docs/threat-model.md": [title: "Threat model"],
         "docs/plan.md": [title: "Plan"],
+        "docs/beam-regex-bug.md": [title: "A mistake in the BEAM's regex engine"],
         LICENSE: [title: "Licence"]
       ],
       groups_for_extras: [
@@ -159,6 +160,6 @@ defmodule Ampule.MixProject do
   end
 
   defp source_ref do
-    if String.ends_with?(@version, "-dev"), do: "master", else: "v#{@version}"
+    if String.ends_with?(@version, "-dev"), do: "main", else: "v#{@version}"
   end
 end

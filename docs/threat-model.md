@@ -1,13 +1,14 @@
 # Ampule: threat model
 
-Written in milestone 14, for version 0.1.0 before its release.
+Written in milestone 14, for version 0.1.0.
 
 **Status.** This page was written by those who built Ampule. Nobody from outside has reviewed
 it or the code yet. Nine agents have, each with one border of section 3 to attack, and section 5
 says what they found. They are of the same kind as the one that wrote the code, so that is not
-the review that the plan asks for before a first release, and the last section says where a
-reviewer should start. Read every "stops it" below as "is meant to stop it, and a test holds
-that it does for the cases the test has".
+the review that the plan asked for before a first version. Version 0.1.0 was made without it,
+by the decision of the owner of the project. That review is still wanted, and the last section
+says where a reviewer should start. Read every "stops it" below as "is meant to stop it, and a
+test holds that it does for the cases the test has".
 
 The [design](design.md) says how Ampule is built, and its section 9 is the long form of what
 this page lists. [Limits and safety](limits-and-safety.md) is the short form for a host
@@ -177,7 +178,7 @@ The tests are files under `test/ampule` and `test/fuzz`.
 - **A long run of the fuzz tests,** four times the size of `mix fuzz`, which takes 56 minutes. It
   failed two tests, and neither through a mistake of the library. The engine of the BEAM is
   wrong about a pattern that Ampule's matcher is right about: for `(?:a|^a){0}k` it finds no `k`
-  in `ak`. And a process of the test that stores a run at every stop held several copies of a
+  in `ak`, and [a page of its own](beam-regex-bug.md) has the cause. And a process of the test that stores a run at every stop held several copies of a
   state of the largest size, and was ended at the 64 MB that the test gave it. Design 12.3 has
   both. The tests were mended, and a second run of that size passed.
 - **Nine agents reviewed the code against this page,** after all of the above. Each had a copy

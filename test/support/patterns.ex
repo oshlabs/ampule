@@ -227,6 +227,7 @@ defmodule Ampule.Test.Patterns do
   Erlang/OTP 29.2 it finds no `k` in `"ak"` for `(?:a|^a){0}k`: where a group with
   the count 0 stands at the start and its second part starts with `^`, it looks only
   at the start of the text. With the group in front it looks everywhere.
+  `docs/beam-regex-bug.md` has the cause.
 
   ## Examples
 
