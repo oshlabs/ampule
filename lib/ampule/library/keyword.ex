@@ -6,6 +6,7 @@ defmodule Ampule.Library.Keyword do
   alias Ampule.Library.Tools
   alias Ampule.Limits
   alias Ampule.Symbol
+  alias Ampule.Walk
 
   @table [
     {:native, "get(keywords, key, default \\\\ nil)",
@@ -62,24 +63,27 @@ defmodule Ampule.Library.Keyword do
   @spec call(atom, [term], Limits.t()) :: Tools.result()
   def call(:get, [keywords, key], limits), do: call(:get, [keywords, key, nil], limits)
 
-  def call(:get, [keywords, key, default], _limits) when is_list(keywords) and is_name(key) do
-    case find(keywords, key, 0) do
+  def call(:get, [keywords, key, default], limits) when is_list(keywords) and is_name(key) do
+    case find(keywords, key, 0, far(limits)) do
       {:ok, value, cost} -> {:ok, value, cost}
-      {:error, cost} -> {:ok, default, cost}
+      {:none, cost} -> {:ok, default, cost}
+      :far -> Tools.too_far("Keyword.get", limits)
     end
   end
 
-  def call(:fetch, [keywords, key], _limits) when is_list(keywords) and is_name(key) do
-    case find(keywords, key, 0) do
+  def call(:fetch, [keywords, key], limits) when is_list(keywords) and is_name(key) do
+    case find(keywords, key, 0, far(limits)) do
       {:ok, value, cost} -> {:ok, {:ok, value}, cost}
-      {:error, cost} -> {:ok, :error, cost}
+      {:none, cost} -> {:ok, :error, cost}
+      :far -> Tools.too_far("Keyword.fetch", limits)
     end
   end
 
-  def call(:has_key?, [keywords, key], _limits) when is_list(keywords) and is_name(key) do
-    case find(keywords, key, 0) do
+  def call(:has_key?, [keywords, key], limits) when is_list(keywords) and is_name(key) do
+    case find(keywords, key, 0, far(limits)) do
       {:ok, _value, cost} -> {:ok, true, cost}
-      {:error, cost} -> {:ok, false, cost}
+      {:none, cost} -> {:ok, false, cost}
+      :far -> Tools.too_far("Keyword.has_key?", limits)
     end
   end
 
@@ -105,12 +109,15 @@ defmodule Ampule.Library.Keyword do
 
   def call(:merge, [keywords, other], limits) when is_list(keywords) and is_list(other) do
     with {:ok, count} <- entries(keywords, "Keyword.merge", limits),
-         {:ok, more} <- entries(other, "Keyword.merge", limits) do
-      # A key in either of its forms is a small value, so it can be the key of
-      # a map of Elixir.
+         {:ok, more} <- entries(other, "Keyword.merge", limits),
+         # A key in either of its forms is a small value, so it can be the key of
+         # a map of Elixir. A script atom with a long name costs as a long key
+         # of a map does (see Walk.is_long_key/1), and no atom of the VM does.
+         cost = 2 * (count + more) + looks(keywords, more, 0) + looks(other, more, 0),
+         :ok <- Tools.work("Keyword.merge", cost, limits) do
       taken = for {key, _value} <- other, into: %{}, do: {key, true}
       kept = for {key, _value} = entry <- keywords, not is_map_key(taken, key), do: entry
-      {:ok, kept ++ other, 2 * (count + more)}
+      {:ok, kept ++ other, cost}
     end
   end
 
@@ -125,9 +132,22 @@ defmodule Ampule.Library.Keyword do
 
   # The value of the first entry with the key. Something in the list that is no
   # entry is passed over, as in Elixir.
-  defp find([], _key, count), do: {:error, bsr(count, 2)}
-  defp find([{key, value} | _rest], key, count), do: {:ok, value, bsr(count, 2)}
-  defp find([_other | rest], key, count), do: find(rest, key, count + 1)
+  # A list that is longer than one call goes through is not gone through to
+  # its end.
+  defp find([], _key, count, _far), do: {:none, bsr(count, 2)}
+  defp find([{key, value} | _rest], key, count, _far), do: {:ok, value, bsr(count, 2)}
+  defp find(_keywords, _key, count, far) when count >= far, do: :far
+  defp find([_other | rest], key, count, far), do: find(rest, key, count + 1, far)
+
+  # As many elements as a function of Enum goes through in one call.
+  defp far(limits), do: 4 * Tools.step(limits)
+
+  # What looking the keys of a list of options up in a map of that many
+  # entries costs.
+  defp looks([], _entries, cost), do: cost
+
+  defp looks([{key, _value} | rest], entries, cost),
+    do: looks(rest, entries, cost + Walk.key_cost(key, entries))
 
   defp without(keywords, key),
     do: for({other, _value} = entry <- keywords, other != key, do: entry)

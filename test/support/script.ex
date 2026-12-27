@@ -253,6 +253,33 @@ defmodule Ampule.Test.Script do
   end
 
   @doc """
+  What a step of a script takes on this machine now, in nanoseconds: the best of
+  a few runs of a loop that counts down. A test that holds something to the time
+  that its steps stand for measures against this.
+
+  ## Examples
+
+      iex> Ampule.Test.Script.nanoseconds_of_a_step() > 0
+      true
+
+  """
+  @spec nanoseconds_of_a_step() :: pos_integer
+  def nanoseconds_of_a_step do
+    source =
+      "def down(0, sum), do: sum\ndef down(n, sum), do: down(n - 1, sum + n)\ndown(20000, 0)"
+
+    program = compile!(source)
+
+    times =
+      for _round <- 1..5 do
+        {micros, {:done, _value, run}} = :timer.tc(fn -> Ampule.run(program) end)
+        div(micros * 1_000, run.steps)
+      end
+
+    max(Enum.min(times), 1)
+  end
+
+  @doc """
   The summary of an outcome.
 
   ## Examples

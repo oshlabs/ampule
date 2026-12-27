@@ -75,8 +75,8 @@ defmodule Ampule.EventsFuzzTest do
             timeout: 20_000
           )
 
-        assert {:ok, :kept, _micros} = outcome,
-               "with limits #{inspect(limits)}, calls of #{inspect(slices)} steps and the moves " <>
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} with limits #{inspect(limits)}, calls of #{inspect(slices)} steps and the moves " <>
                  "#{inspect(moves, limit: 40, printable_limit: 100)}, this script:\n\n" <>
                  shown(script)
       end
@@ -96,8 +96,8 @@ defmodule Ampule.EventsFuzzTest do
             timeout: 20_000
           )
 
-        assert {:ok, :kept, _micros} = outcome,
-               "with limits #{inspect(limits)}, calls of #{inspect(slices)} steps, block " <>
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} with limits #{inspect(limits)}, calls of #{inspect(slices)} steps, block " <>
                  "#{pick} and the moves #{inspect(moves, limit: 40, printable_limit: 100)}, " <>
                  "this script:\n\n" <> shown(script)
       end

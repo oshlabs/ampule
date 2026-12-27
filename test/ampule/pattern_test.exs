@@ -270,6 +270,24 @@ defmodule Ampule.PatternTest do
     end
   end
 
+  describe "a group with the count 0" do
+    # The engine of the BEAM of Erlang/OTP 29.2 finds nothing for the first of
+    # these: it looks only at the start of the text. A long run of the fuzz
+    # tests found it.
+    test "takes no part, whatever stands in it" do
+      assert found("(?:a|^a){0}k", "ak") == ["k"]
+      assert found("(?:a|^a){0}k", "c\tb xk1aa") == ["k"]
+      assert found("(a|^a){0}k", "ak") == ["k"]
+      assert found("(?:a|\\Aa){0}k", "ak") == ["k"]
+      assert found("(?:^a|a){0}k", "ak") == ["k"]
+      assert found("(?:a|^a){0}((?<n16>k))", "s", "c\tb xk1aa") == ["k", "k", "k"]
+      assert found("^b|(?:a|^a){0}k", "ak") == ["k"]
+      assert found("(?:a$|^a){0,0}k", "ak") == ["k"]
+      assert found("(?:a|^a){0}", "ak") == [""]
+      assert found("(?:a|^a){0}k", "a") == nil
+    end
+  end
+
   describe "what a pattern cannot have" do
     test "asking for what a group matched" do
       for {source, place} <- [{"(a)\\1", 3}, {"\\g1", 0}, {"\\k<n>", 0}, {"\\8", 0}] do

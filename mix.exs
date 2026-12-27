@@ -137,6 +137,7 @@ defmodule Ampule.MixProject do
         "demo/dialplan.livemd",
         "demo/document_process.livemd",
         "docs/design.md": [title: "Design"],
+        "docs/threat-model.md": [title: "Threat model"],
         "docs/plan.md": [title: "Plan"],
         LICENSE: [title: "Licence"]
       ],
@@ -149,7 +150,11 @@ defmodule Ampule.MixProject do
         "The library of scripts": [Ampule.Library, ~r/^Ampule\.Library\./]
       ],
       # The design describes modules and functions before they exist.
-      skip_undefined_reference_warnings_on: ["docs/design.md", "docs/plan.md"]
+      skip_undefined_reference_warnings_on: [
+        "docs/design.md",
+        "docs/plan.md",
+        "docs/threat-model.md"
+      ]
     ]
   end
 

@@ -418,8 +418,13 @@ defmodule Ampule.Pattern do
 
   defp emit(one, pc, code), do: {[one | code], pc + 1}
 
+  # A count around something that makes no instruction makes none either, and
+  # is not gone through: (?:){1000} three deep would be gone through a thousand
+  # million times for nothing.
   defp copies(tree, count, pc, code) do
-    Enum.reduce(1..count//1, {code, pc}, fn _one, {code, pc} -> emit(tree, pc, code) end)
+    if size(tree) == 0,
+      do: {code, pc},
+      else: Enum.reduce(1..count//1, {code, pc}, fn _one, {code, pc} -> emit(tree, pc, code) end)
   end
 
   # Going on is tried first by a count that takes all it can get, and last by

@@ -28,7 +28,7 @@ defmodule Ampule.Library.String do
      [{~S|String.split(" one  two\nthree ")|, ~S|["one", "two", "three"]|}],
      "1 for every 2 bytes, and 1 for every piece"},
     {:script, "split(text, pattern, options \\\\ [])",
-     "The pieces of a text between the places where a pattern is found. The pattern is a text, a list of texts when there is more than one to split at, or a regular expression, for which this is `Regex.split/3`. With `parts: 2` the text is split into that many pieces at most, and with `trim: true` the empty pieces are left out. An empty pattern splits the text into its characters.",
+     "The pieces of a text between the places where a pattern is found. The pattern is a text, a list of texts when there is more than one to split at, or a regular expression, for which this is `Regex.split/3`. The texts of a list have 1,024 bytes together at the most. With `parts: 2` the text is split into that many pieces at most, and with `trim: true` the empty pieces are left out. An empty pattern splits the text into its characters.",
      [
        {~S|String.split("a,b,,c", ",")|, ~S|["a", "b", "", "c"]|},
        {~S|String.split("a,b;c", [",", ";"])|, ~S|["a", "b", "c"]|},
@@ -36,35 +36,35 @@ defmodule Ampule.Library.String do
        {~S|String.split("/usr/lib/", "/", trim: true)|, ~S|["usr", "lib"]|},
        {~S|String.split("a1b22c", ~r/\d+/)|, ~S|["a", "b", "c"]|, enable: [:regex]}
      ],
-     "1 for every 2 bytes, or 1 for every byte with an empty pattern, and 1 for every piece. With a regular expression, what `Regex.split/3` costs"},
+     "1 for every 2 bytes, or 1 for every byte with an empty pattern, and 1 for every piece. With a list of texts, 2 more for every byte of them. With a regular expression, what `Regex.split/3` costs"},
     {:script, "replace(text, pattern, replacement)",
-     "The text with a replacement at every place where a pattern is found. The pattern is a text, a list of texts, or a regular expression, for which this is `Regex.replace/3`.",
+     "The text with a replacement at every place where a pattern is found. The pattern is a text, a list of texts that have 1,024 bytes together at the most, or a regular expression, for which this is `Regex.replace/3`.",
      [
        {~S|String.replace("a-b-c", "-", "+")|, ~S|"a+b+c"|},
        {~S|String.replace("a-b_c", ["-", "_"], "")|, ~S|"abc"|},
        {~S|String.replace("+31 (20) 123", ~r/[^0-9]/, "")|, ~S|"3120123"|, enable: [:regex]}
      ],
-     "1 for every 2 bytes, or 1 for every byte with an empty pattern, 4 for every place that is replaced, and 1 for every 16 bytes of the result. One call replaces as many places as a list that one call makes has elements. With a regular expression, what `Regex.replace/3` costs"},
+     "1 for every 2 bytes, or 1 for every byte with an empty pattern, 4 for every place that is replaced, and 1 for every 16 bytes of the result. One call replaces as many places as a list that one call makes has elements. With a list of texts, 2 more for every byte of them. With a regular expression, what `Regex.replace/3` costs"},
     {:script, "match?(text, regex)",
      "Whether a regular expression matches somewhere in a text: `Regex.match?/2` with the text first.",
      [{~S|String.match?("+31201234567", ~r/^\+31/)|, "true", enable: [:regex]}],
      "what `Regex.match?/2` costs"},
     {:native, "contains?(text, pattern)",
-     "Whether a text has a pattern in it. With a list of texts, whether it has one of them.",
+     "Whether a text has a pattern in it. With a list of texts, whether it has one of them: the texts of such a list have 1,024 bytes together at the most.",
      [
        {~S|String.contains?("ampule", "pul")|, "true"},
        {~S|String.contains?("ampule", ["x", "y"])|, "false"}
-     ], "1 for every 8 bytes"},
+     ], "1 for every 8 bytes. With a list of texts, 2 more for every byte of them"},
     {:native, "starts_with?(text, prefix)",
      "Whether a text starts with another, or with one of a list of texts.",
      [
        {~S|String.starts_with?("ampule", "amp")|, "true"},
        {~S|String.starts_with?("ampule", ["x", "a"])|, "true"}
-     ], "1 for every 8 bytes of the prefix"},
+     ], "1 for every 8 bytes of the prefix, or of every prefix of a list"},
     {:native, "ends_with?(text, suffix)",
      "Whether a text ends with another, or with one of a list of texts.",
      [{~S|String.ends_with?("report.pdf", ".pdf")|, "true"}],
-     "1 for every 8 bytes of the suffix"},
+     "1 for every 8 bytes of the suffix, or of every suffix of a list"},
     {:native, "slice(text, range)",
      "The characters of a text from one place to another, counted from 0. A negative place counts from the end.",
      [
@@ -124,6 +124,13 @@ defmodule Ampule.Library.String do
                a longer one, a letter under two thousand accents, is refused by the functions
                that go through a text character by character.
 
+               A text can hold bytes that are no characters, as `"\\xFF"` does. The functions
+               here do with such a text what Elixir does with it. One thing can differ:
+               `upcase/1`, `downcase/1` and `capitalize/1` are given a long text in pieces of
+               4,096 bytes, and where a piece ends in 64 bytes or more that are no characters,
+               the letter behind them can keep its case where Elixir would change it, or
+               change it where Elixir would keep it.
+
                `split/3`, `replace/3` and `match?/2` take a regular expression in a dialect
                that has them, which is one with the feature `:regex`. They then do what the
                functions of `Regex` do, in as many steps: see `Ampule.Library.Regex`.
@@ -133,6 +140,9 @@ defmodule Ampule.Library.String do
                """,
                @table
              )
+
+  # The bytes that the texts of a list to look for have together, at the most.
+  @together 1_024
 
   # What String.split/1 splits at: the whitespace of Unicode that is not there
   # to keep two words together. A test goes through every character that there
@@ -261,7 +271,7 @@ defmodule Ampule.Library.String do
   end
 
   def call(:contains?, [text, pattern], limits) when is_binary(text) do
-    with {:ok, extra} <- texts("String.contains?", pattern, limits) do
+    with {:ok, extra} <- searched("String.contains?", pattern, limits) do
       cost = bsr(byte_size(text), 3) + extra
       Tools.priced("String.contains?", cost, limits, fn -> String.contains?(text, pattern) end)
     end
@@ -269,11 +279,13 @@ defmodule Ampule.Library.String do
 
   def call(:starts_with?, [text, prefix], limits) when is_binary(text) do
     with {:ok, extra} <- texts("String.starts_with?", prefix, limits),
+         :ok <- Tools.work("String.starts_with?", extra, limits),
          do: {:ok, String.starts_with?(text, prefix), extra}
   end
 
   def call(:ends_with?, [text, suffix], limits) when is_binary(text) do
     with {:ok, extra} <- texts("String.ends_with?", suffix, limits),
+         :ok <- Tools.work("String.ends_with?", extra, limits),
          do: {:ok, String.ends_with?(text, suffix), extra}
   end
 
@@ -349,8 +361,9 @@ defmodule Ampule.Library.String do
   def call(:reverse, [text], limits) when is_binary(text) do
     cost = 4 * byte_size(text)
 
-    with {:ok, _place} <- walk(text, cost, "String.reverse", limits),
-         do: {:ok, String.reverse(text), cost}
+    with :ok <- Tools.work("String.reverse", cost, limits),
+         {:ok, turned} <- turned(text, runs(text, byte_size(text), 0, []), byte_size(text), []),
+         do: {:ok, turned, cost}
   end
 
   def call(:to_integer, [text], limits) when is_binary(text) do
@@ -423,13 +436,89 @@ defmodule Ampule.Library.String do
   defp cased(text, first, others), do: cased(text, 0, first, others, [])
 
   defp cased(text, from, function, others, done) do
-    stop = Tools.piece(text, from)
+    stop = cut(text, from)
     piece = apply(String, function, [binary_part(text, from, stop - from)])
 
     if stop == byte_size(text),
       do: IO.iodata_to_binary(:lists.reverse([piece | done])),
       else: cased(text, stop, others, others, [piece | done])
   end
+
+  # Where a piece for a function that changes the case ends. Elixir goes
+  # through a text by the bytes that a character starts with, and takes the
+  # byte behind them along whatever it is: in "\xC3A" it leaves the A as it is.
+  # A piece must not end inside such a group. None of them goes on behind a
+  # character that is whole, so a piece ends behind the last of those in its
+  # last 64 bytes. In a text of characters that is where Tools.piece/2 ends it.
+  # A piece that ends in 64 bytes without one character is not looked through
+  # further, and then a letter behind it can come out other than in Elixir.
+  defp cut(text, from) do
+    stop = Tools.piece(text, from)
+
+    if stop == byte_size(text),
+      do: stop,
+      else: behind(text, stop, max(stop - 64, from + 1), stop)
+  end
+
+  defp behind(_text, stop, least, at) when at < least, do: stop
+
+  defp behind(text, stop, least, at) do
+    if whole?(text, at), do: at, else: behind(text, stop, least, at - 1)
+  end
+
+  # Whether a character ends at a place of a text.
+  defp whole?(text, at) do
+    case :binary.at(text, at - 1) do
+      byte when byte < 0x80 -> true
+      byte when byte >= 0xC0 -> false
+      _follows -> ends?(text, at, 2) or ends?(text, at, 3) or ends?(text, at, 4)
+    end
+  end
+
+  defp ends?(text, at, size) when at >= size,
+    do: match?(<<_::utf8>>, binary_part(text, at - size, size))
+
+  defp ends?(_text, _at, _size), do: false
+
+  # Elixir turns around each run of characters, and leaves a byte that is no
+  # character where it is: "ab\xFFcd" becomes "ba\xFFdc". It does that in a
+  # time that grows with the square of the number of such bytes. So the library
+  # finds the runs itself, which are given here with the last of them first,
+  # and puts what is between them back as it was.
+  defp turned(text, [{start, stop} | before], next, done) do
+    between = binary_part(text, stop, next - stop)
+    run = binary_part(text, start, stop - start)
+
+    with {:ok, places} <- Tools.places(run, "String.reverse") do
+      turned(text, before, start, [reversed(run, places, stop - start, []), between | done])
+    end
+  end
+
+  defp turned(text, [], next, done),
+    do: {:ok, IO.iodata_to_binary([binary_part(text, 0, next) | done])}
+
+  # Where the runs of characters of a text start and end, the last run first.
+  defp runs(<<_::utf8, rest::binary>>, size, start, found), do: runs(rest, size, start, found)
+
+  defp runs(<<_byte, rest::binary>>, size, start, found) do
+    at = size - byte_size(rest) - 1
+    runs(rest, size, at + 1, run(start, at, found))
+  end
+
+  defp runs(<<>>, size, start, found), do: run(start, size, found)
+
+  defp run(start, stop, found) when stop > start, do: [{start, stop} | found]
+  defp run(_start, _stop, found), do: found
+
+  # A run goes to Elixir in pieces, which keeps what Elixir needs for it small:
+  # each from one place at which a character starts to the next, the last piece
+  # first.
+  defp reversed(text, [place | before], stop, done) do
+    piece = String.reverse(binary_part(text, place, stop - place))
+    reversed(text, before, place, [piece | done])
+  end
+
+  defp reversed(_text, [], _stop, done), do: :lists.reverse(done)
 
   # Every nth character of a text. What is taken grows as a text and not as a
   # list of characters, which would take some 50 bytes for each of them.
@@ -458,7 +547,7 @@ defmodule Ampule.Library.String do
 
   defp pattern(name, [_first | _rest] = patterns, limits) do
     case bytes(patterns, 0, Tools.most(limits)) do
-      {:ok, bytes, count, true} -> {:ok, bsr(bytes, 3) + count}
+      {:ok, bytes, count, true} -> together(name, patterns, bytes, count)
       _other -> not_a_pattern(name, patterns)
     end
   end
@@ -470,7 +559,31 @@ defmodule Ampule.Library.String do
     {:error, :bad_argument, [name, needs, pattern]}
   end
 
-  # What a text is looked for: a text or a list of texts.
+  # To look for the texts of a list all at once, the BEAM makes a table of some
+  # 2,000 bytes for every byte of them, in memory that the limit of a run does
+  # not count. So the texts of a list have few bytes together, and each of
+  # them costs as much as making its part of the table takes.
+  defp together(_name, _patterns, bytes, count) when bytes <= @together,
+    do: {:ok, 2 * bytes + count}
+
+  defp together(name, patterns, _bytes, _count) do
+    needs = "a list of texts that have #{@together} bytes together at the most"
+    {:error, :bad_argument, [name, needs, patterns]}
+  end
+
+  # What a text is looked for inside another: a text, or a list of texts that
+  # the BEAM looks for all at once.
+  defp searched(name, list, limits) when is_list(list) do
+    case bytes(list, 0, Tools.most(limits)) do
+      {:ok, bytes, count, _none_empty?} -> together(name, list, bytes, count)
+      :error -> texts(name, list, limits)
+    end
+  end
+
+  defp searched(name, other, limits), do: texts(name, other, limits)
+
+  # What a text starts or ends with: a text or a list of texts, which are
+  # looked at one after the other.
   defp texts(_name, text, _limits) when is_binary(text), do: {:ok, bsr(byte_size(text), 3)}
 
   defp texts(name, list, limits) when is_list(list) do

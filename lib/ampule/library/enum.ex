@@ -1,6 +1,6 @@
 defmodule Ampule.Library.Enum do
   import Bitwise, only: [bsr: 2]
-  import Ampule.Walk, only: [is_plain_map: 1, is_key: 1]
+  import Ampule.Walk, only: [is_key: 1, is_long_key: 1, is_plain_map: 1]
 
   alias Ampule.Library
   alias Ampule.Library.Docs
@@ -48,7 +48,8 @@ defmodule Ampule.Library.Enum do
        {"Enum.drop([1, 2, 3, 4], 1)", "[2, 3, 4]"},
        {"Enum.drop([1, 2, 3, 4], -1)", "[1, 2, 3]"},
        {"Enum.drop(1..1000000, 999998)", "[999999, 1000000]"}
-     ], "1 for every 4 elements, and for a range 1 for every 4 numbers that are left"},
+     ],
+     "1 for every 4 elements, and 1 for every 2 that are left when the last ones are dropped. For a range 1 for every 4 numbers that are left"},
     {:script, "drop_while(enumerable, function)",
      "The elements from the first one on for which a function gives `nil` or `false`.",
      [{"Enum.drop_while([1, 2, 5, 1], fn n -> n < 3 end)", "[5, 1]"}]},
@@ -77,7 +78,8 @@ defmodule Ampule.Library.Enum do
      [{"Enum.flat_map([1, 2, 3], fn n -> [n, n * 10] end)", "[1, 10, 2, 20, 3, 30]"}]},
     {:native, "frequencies(enumerable)",
      "A map that says how often each element is there. The elements are keys of that map, so they are numbers, atoms and texts.",
-     [{~S|Enum.frequencies(["a", "b", "a"])|, ~S|%{"a" => 2, "b" => 1}|}], "6 for every element"},
+     [{~S|Enum.frequencies(["a", "b", "a"])|, ~S|%{"a" => 2, "b" => 1}|}],
+     "6 for every element, 1 for every 16 bytes of an element that is a text, and for elements that are long keys (see `Ampule.Library.Map`) what putting them in order costs"},
     {:script, "group_by(enumerable, key_function)",
      "A map of lists: the elements for which a function gives the same key, under that key, in their order.",
      [
@@ -109,17 +111,17 @@ defmodule Ampule.Library.Enum do
     {:native, "max(enumerable)",
      "The largest of the elements, which are all numbers or all texts. Of two that are equal it gives the first. Nothing is the largest of no elements: that is an error.",
      [{"Enum.max([1, 3, 2])", "3"}, {~S|Enum.max(["pear", "apple"])|, ~S|"pear"|}],
-     "1 for every 4 elements, and 1 for every 8 bytes of text"},
+     "1 for every 2 elements, and 1 for every 8 bytes of text"},
     {:script, "max_by(enumerable, function)",
      "The element of which a function makes the largest number or text. Of two that are equal it gives the first.",
      [{~S|Enum.max_by(["aa", "a", "aaa"], fn text -> String.length(text) end)|, ~S|"aaa"|}]},
     {:native, "member?(enumerable, element)",
      "Whether one of the elements is equal to a value. Numbers are compared as a pattern compares them: 1 is not 1.0.",
      [{"Enum.member?([1, 2, 3], 2)", "true"}, {"Enum.member?(1..10, 11)", "false"}],
-     "1 for every part that is compared, and 1 for a range"},
+     "1 for every part that is compared, and 1 for a range. For a map, what a look into it costs as well"},
     {:native, "min(enumerable)",
      "The smallest of the elements, which are all numbers or all texts. Of two that are equal it gives the first.",
-     [{"Enum.min([3, 1, 2])", "1"}], "1 for every 4 elements, and 1 for every 8 bytes of text"},
+     [{"Enum.min([3, 1, 2])", "1"}], "1 for every 2 elements, and 1 for every 8 bytes of text"},
     {:script, "min_by(enumerable, function)",
      "The element of which a function makes the smallest number or text. Of two that are equal it gives the first.",
      [{~S|Enum.min_by(["aa", "a", "aaa"], fn text -> String.length(text) end)|, ~S|"a"|}]},
@@ -178,7 +180,8 @@ defmodule Ampule.Library.Enum do
        {"Enum.take([1, 2, 3, 4], 2)", "[1, 2]"},
        {"Enum.take([1, 2, 3, 4], -1)", "[4]"},
        {"Enum.take(1..1000000, 3)", "[1, 2, 3]"}
-     ], "1 for every 4 elements, and for a range 1 for every 4 numbers that are taken"},
+     ],
+     "1 for every 4 elements, and 1 for every 2 that are taken from the start. For a range 1 for every 4 numbers that are taken"},
     {:script, "take_while(enumerable, function)",
      "The elements before the first one for which a function gives `nil` or `false`.",
      [{"Enum.take_while([1, 2, 5, 1], fn n -> n < 3 end)", "[1, 2]"}]},
@@ -188,7 +191,7 @@ defmodule Ampule.Library.Enum do
     {:native, "uniq(enumerable)",
      "The elements without those that were there before. Numbers are compared as a pattern compares them: 1 is not 1.0.",
      [{"Enum.uniq([1, 2, 1, 3, 2])", "[1, 2, 3]"}],
-     "8 for every element, and for elements that are lists, tuples or maps 1 for every part that is compared"},
+     "8 for every element, and for elements that are lists, tuples or maps 1 for every part that is compared. For elements that are long keys (see `Ampule.Library.Map`), what putting them in order costs as well"},
     {:native, "with_index(enumerable, offset \\\\ 0)",
      "Every element in a tuple with its place, counted from 0 or from another number.",
      [
@@ -200,13 +203,15 @@ defmodule Ampule.Library.Enum do
      [
        {~S|Enum.zip([[1, 2, 3], ["a", "b", "c"], [true, false]])|,
         ~S|[{1, "a", true}, {2, "b", false}]|}
-     ], "1 for every element that goes into a tuple"},
+     ],
+     "1 for every element that goes into a tuple, and 1 for every 4 elements of each list, up to the length of the shortest before it"},
     {:native, "zip(enumerable1, enumerable2)",
      "Tuples of the elements that are at the same place in two lists, as many as the shorter one has.",
      [
        {~S|Enum.zip([1, 2, 3], ["a", "b"])|, ~S|[{1, "a"}, {2, "b"}]|},
        {~S|Enum.zip(1..1000000, ["a", "b"])|, ~S|[{1, "a"}, {2, "b"}]|}
-     ], "1 for every element that goes into a tuple"}
+     ],
+     "1 for every element that goes into a tuple, and 1 for every 4 elements of each list, up to the length of the shortest before it"}
   ]
 
   @script ~S"""
@@ -501,17 +506,19 @@ defmodule Ampule.Library.Enum do
 
   @doc false
   @spec call(atom, [term], Limits.t()) :: Tools.result()
-  def call(:all?, [list], _limits) when is_list(list), do: all(list, 0)
+  def call(:all?, [list], limits) when is_list(list), do: all(list, 0, limits)
   def call(:all?, [other], _limits) when is_plain_map(other) or is_range(other), do: {:ok, true}
 
-  def call(:any?, [list], _limits) when is_list(list), do: any(list, 0)
+  def call(:any?, [list], limits) when is_list(list), do: any(list, 0, limits)
   def call(:any?, [map], _limits) when is_plain_map(map), do: {:ok, map_size(map) > 0}
   def call(:any?, [range], _limits) when is_range(range), do: {:ok, Range.size(range) > 0}
 
   def call(:at, [enumerable, index], limits), do: call(:at, [enumerable, index, nil], limits)
 
-  def call(:at, [list, index, default], _limits) when is_list(list) and is_integer(index),
-    do: {:ok, Enum.at(list, index, default), bsr(length(list), 2)}
+  def call(:at, [list, index, default], limits) when is_list(list) and is_integer(index) do
+    with {:ok, count} <- Tools.walked(list, "Enum.at", limits),
+         do: {:ok, Enum.at(list, index, default), bsr(count, 2)}
+  end
 
   def call(:at, [range, index, default], _limits) when is_range(range) and is_integer(index),
     do: {:ok, Enum.at(range, index, default), 1}
@@ -541,13 +548,16 @@ defmodule Ampule.Library.Enum do
     end
   end
 
-  def call(:count, [list], _limits) when is_list(list) do
-    count = length(list)
-    {:ok, count, bsr(count, 3)}
+  def call(:count, [list], limits) when is_list(list) do
+    with {:ok, count} <- Tools.walked(list, "Enum.count", limits), do: {:ok, count, bsr(count, 3)}
   end
 
   def call(:count, [map], _limits) when is_plain_map(map), do: {:ok, map_size(map)}
-  def call(:count, [range], _limits) when is_range(range), do: {:ok, Range.size(range)}
+
+  # A range between the two largest numbers has more numbers than a whole
+  # number may be large.
+  def call(:count, [range], limits) when is_range(range),
+    do: Tools.whole(Range.size(range), limits)
 
   def call(:drop, [range, amount], limits) when is_range(range) and is_integer(amount) do
     size = Range.size(range)
@@ -559,10 +569,11 @@ defmodule Ampule.Library.Enum do
 
   def call(:drop, [enumerable, amount], limits) when is_integer(amount) do
     with {:ok, list, cost} <- Tools.list(enumerable, "Enum.drop", limits),
-         count = length(list),
+         {:ok, count} <- Tools.walked(list, "Enum.drop", limits),
          # Without the last so many, the others are copied.
-         :ok <- Tools.room(if(amount < 0, do: count + amount, else: 0), "Enum.drop", limits) do
-      {:ok, Enum.drop(list, amount), cost + bsr(count, 2)}
+         copied = if(amount < 0, do: max(count + amount, 0), else: 0),
+         :ok <- Tools.room(copied, "Enum.drop", limits) do
+      {:ok, Enum.drop(list, amount), cost + bsr(count, 2) + bsr(copied, 1)}
     end
   end
 
@@ -570,12 +581,16 @@ defmodule Ampule.Library.Enum do
   def call(:empty?, [map], _limits) when is_plain_map(map), do: {:ok, map_size(map) == 0}
   def call(:empty?, [range], _limits) when is_range(range), do: {:ok, Range.size(range) == 0}
 
+  # The long keys are counted by putting them in order: see Tools.long_keys/2.
   def call(:frequencies, [enumerable], limits) do
     with {:ok, list, cost} <- Tools.list(enumerable, "Enum.frequencies", limits),
+         {:ok, _count} <- Tools.walked(list, "Enum.frequencies", limits),
          {:ok, count, extra} <- keys(list, 0, 0),
-         cost = cost + 6 * count + extra,
+         {short, long, longs, bytes} = Tools.long_keys(list, :keys),
+         cost = cost + 6 * count + extra + Tools.order_cost(longs, bytes),
          :ok <- Tools.work("Enum.frequencies", cost, limits),
-         counted = Enum.frequencies(list),
+         sorted = long |> :lists.sort() |> Tools.counted_runs() |> :maps.from_list(),
+         counted = :maps.merge(Enum.frequencies(short), sorted),
          :ok <- Tools.room(map_size(counted), "Enum.frequencies", limits) do
       {:ok, counted, cost}
     end
@@ -599,8 +614,9 @@ defmodule Ampule.Library.Enum do
     name = "Enum.#{function}"
 
     with {:ok, [_first | _rest] = list, cost} <- Tools.list(enumerable, name, limits),
+         {:ok, count} <- Tools.walked(list, name, limits),
          {:ok, bytes} <- Tools.ordered(list),
-         cost = cost + bsr(length(list), 2) + bsr(bytes, 3),
+         cost = cost + bsr(count, 1) + bsr(bytes, 3),
          :ok <- Tools.work(name, cost, limits) do
       {:ok, apply(:lists, function, [list]), cost}
     else
@@ -616,9 +632,17 @@ defmodule Ampule.Library.Enum do
     do: {:ok, is_integer(element) and Enum.member?(range, element)}
 
   def call(:member?, [map, {key, value}], limits) when is_plain_map(map) and is_key(key) do
+    look = Walk.key_cost(key, map_size(map))
+
     case map do
-      %{^key => found} -> member([found], value, limits.compare_parts, limits)
-      _missing -> {:ok, false}
+      %{^key => found} ->
+        case member([found], value, limits.compare_parts, limits) do
+          {:ok, same?, cost} -> {:ok, same?, cost + look}
+          {:error, reason, values, cost} -> {:error, reason, values, cost + look}
+        end
+
+      _missing ->
+        {:ok, false, look}
     end
   end
 
@@ -646,9 +670,10 @@ defmodule Ampule.Library.Enum do
 
   def call(:sum, [enumerable], limits) do
     with {:ok, list, cost} <- Tools.list(enumerable, "Enum.sum", limits),
+         {:ok, count} <- Tools.walked(list, "Enum.sum", limits),
          # Adding two whole numbers costs by their size, and they can be as
          # large as the limit says.
-         cost = cost + bsr(length(list) * (1 + bsr(limits.integer_bits, 10)), 2),
+         cost = cost + bsr(count * (1 + bsr(limits.integer_bits, 10)), 2),
          :ok <- Tools.work("Enum.sum", cost, limits),
          {:ok, sum} <- total(list),
          {:ok, sum} <- whole(sum, limits) do
@@ -666,19 +691,25 @@ defmodule Ampule.Library.Enum do
 
   def call(:take, [enumerable, amount], limits) when is_integer(amount) do
     with {:ok, list, cost} <- Tools.list(enumerable, "Enum.take", limits),
-         count = length(list),
+         {:ok, count} <- Tools.walked(list, "Enum.take", limits),
          # The first so many are copied.
-         :ok <- Tools.room(if(amount > 0, do: min(amount, count), else: 0), "Enum.take", limits) do
-      {:ok, Enum.take(list, amount), cost + bsr(count, 2)}
+         copied = if(amount > 0, do: min(amount, count), else: 0),
+         :ok <- Tools.room(copied, "Enum.take", limits) do
+      {:ok, Enum.take(list, amount), cost + bsr(count, 2) + bsr(copied, 1)}
     end
   end
 
   def call(:to_list, [enumerable], limits), do: Tools.list(enumerable, "Enum.to_list", limits)
 
   def call(:uniq, [enumerable], limits) do
-    with {:ok, list, count, cost} <- Tools.items(enumerable, "Enum.uniq", limits) do
-      case uniq(list, %{}, [], [], limits.compare_parts) do
-        {:ok, kept, left} -> {:ok, kept, cost + 8 * count + limits.compare_parts - left}
+    with {:ok, list, count, cost} <- Tools.items(enumerable, "Enum.uniq", limits),
+         {long, longs, bytes} = long_places(list, 0, [], 0, 0),
+         cost = cost + 8 * count + Tools.order_cost(longs, bytes),
+         :ok <- Tools.work("Enum.uniq", cost, limits) do
+      again = long |> :lists.sort() |> repeated(%{})
+
+      case uniq(list, 0, again, %{}, [], [], limits.compare_parts) do
+        {:ok, kept, left} -> {:ok, kept, cost + limits.compare_parts - left}
         :over -> Tools.over(limits)
       end
     end
@@ -737,13 +768,27 @@ defmodule Ampule.Library.Enum do
 
   # ------------------------------------------------------------ walking through a list
 
-  defp all([], count), do: {:ok, true, bsr(count, 3)}
-  defp all([element | rest], count) when element not in [nil, false], do: all(rest, count + 1)
-  defp all(_list, count), do: {:ok, false, bsr(count, 3)}
+  # A walk that looks at every element costs a step for every 8 of them, and
+  # ends where one step may walk no further.
+  defp all([], count, _limits), do: {:ok, true, bsr(count, 3)}
 
-  defp any([], count), do: {:ok, false, bsr(count, 3)}
-  defp any([element | rest], count) when element in [nil, false], do: any(rest, count + 1)
-  defp any(_list, count), do: {:ok, true, bsr(count, 3)}
+  defp all([element | rest], count, limits) when element not in [nil, false] do
+    if count < 8 * Tools.step(limits),
+      do: all(rest, count + 1, limits),
+      else: Tools.too_far("Enum.all?", limits)
+  end
+
+  defp all(_list, count, _limits), do: {:ok, false, bsr(count, 3)}
+
+  defp any([], count, _limits), do: {:ok, false, bsr(count, 3)}
+
+  defp any([element | rest], count, limits) when element in [nil, false] do
+    if count < 8 * Tools.step(limits),
+      do: any(rest, count + 1, limits),
+      else: Tools.too_far("Enum.any?", limits)
+  end
+
+  defp any(_list, count, _limits), do: {:ok, true, bsr(count, 3)}
 
   # The elements of a list are all keys of a map. Gives their number and what
   # hashing them costs.
@@ -828,24 +873,60 @@ defmodule Ampule.Library.Enum do
   defp whole(sum, limits) when is_integer(sum), do: Tools.whole(sum, limits)
   defp whole(sum, _limits), do: {:ok, sum}
 
-  # A number, an atom or a text is looked up in a map of those that were there
-  # before. A list, a tuple or a map is compared with each of its kind that
-  # was, part by part, and all of that is one comparison with one limit.
-  defp uniq([], _seen, _others, kept, left), do: {:ok, :lists.reverse(kept), left}
+  # A number, an atom or a short text is looked up in a map of those that were
+  # there before. A long key is not: the ones that were there before are found
+  # by putting them all in order with their places (see Tools.long_keys/2), and
+  # that gives the places of the ones to leave out. A list, a tuple or a map is
+  # compared with each of its kind that was, part by part, and all of that is
+  # one comparison with one limit.
+  defp uniq([], _place, _again, _seen, _others, kept, left), do: {:ok, :lists.reverse(kept), left}
 
-  defp uniq([element | rest], seen, others, kept, left) when is_key(element) do
-    if is_map_key(seen, element),
-      do: uniq(rest, seen, others, kept, left),
-      else: uniq(rest, Map.put(seen, element, true), others, [element | kept], left)
+  defp uniq([element | rest], place, again, seen, others, kept, left) when is_long_key(element) do
+    if is_map_key(again, place),
+      do: uniq(rest, place + 1, again, seen, others, kept, left),
+      else: uniq(rest, place + 1, again, seen, others, [element | kept], left)
   end
 
-  defp uniq([element | rest], seen, others, kept, left) do
+  defp uniq([element | rest], place, again, seen, others, kept, left) when is_key(element) do
+    if is_map_key(seen, element),
+      do: uniq(rest, place + 1, again, seen, others, kept, left),
+      else:
+        uniq(rest, place + 1, again, Map.put(seen, element, true), others, [element | kept], left)
+  end
+
+  defp uniq([element | rest], place, again, seen, others, kept, left) do
     case known(others, element, left) do
-      {true, left} -> uniq(rest, seen, others, kept, left)
-      {false, left} -> uniq(rest, seen, [element | others], [element | kept], left)
-      :over -> :over
+      {true, left} ->
+        uniq(rest, place + 1, again, seen, others, kept, left)
+
+      {false, left} ->
+        uniq(rest, place + 1, again, seen, [element | others], [element | kept], left)
+
+      :over ->
+        :over
     end
   end
+
+  # The long keys of a list with their places, their number, and the bytes that
+  # comparing them looks at.
+  defp long_places([], _place, long, count, bytes), do: {long, count, bytes}
+
+  defp long_places([element | rest], place, long, count, bytes) when is_long_key(element) do
+    bytes = bytes + Tools.long_bytes(element)
+    long_places(rest, place + 1, [{element, place} | long], count + 1, bytes)
+  end
+
+  defp long_places([_other | rest], place, long, count, bytes),
+    do: long_places(rest, place + 1, long, count, bytes)
+
+  # The places of the keys that are there for the second time or later, from
+  # the keys in order, each with its place: the first of equal ones has the
+  # lowest place and comes first.
+  defp repeated([{key, _first}, {key, place} | rest], again),
+    do: repeated([{key, place} | rest], Map.put(again, place, true))
+
+  defp repeated([_only | rest], again), do: repeated(rest, again)
+  defp repeated([], again), do: again
 
   defp known([], _element, left), do: {false, left}
 
@@ -859,7 +940,7 @@ defmodule Ampule.Library.Enum do
 
   defp zip(enumerables, limits) do
     with {:ok, width} <- Tools.count(enumerables, "Enum.zip", limits),
-         {:ok, columns, rows, cost} <- columns(enumerables, [], nil, 0, limits),
+         {:ok, columns, rows, cost} <- columns(enumerables, [], nil, bsr(width, 2), limits),
          :ok <- Tools.room(rows, "Enum.zip", limits),
          # Two lists of the most elements that a list can have make as many
          # pairs, as Enum.with_index/1 does. More parts than that is too much.
@@ -872,6 +953,10 @@ defmodule Ampule.Library.Enum do
   # What is zipped, and the number of elements of the shortest. A list or a map
   # is a list here. A range stays what it is, since only as many of its numbers
   # are made as the shortest has elements.
+  #
+  # Finding the shortest is a walk through each of them, and a script decides
+  # how many there are. So each is walked no further than the shortest before
+  # it, the walks are counted, and they end where one step may walk no further.
   defp columns([], done, rows, cost, _limits), do: {:ok, :lists.reverse(done), rows || 0, cost}
 
   defp columns([range | rest], done, rows, cost, limits) when is_range(range) do
@@ -880,10 +965,17 @@ defmodule Ampule.Library.Enum do
   end
 
   defp columns([enumerable | rest], done, rows, cost, limits) do
-    with {:ok, list, more} <- Tools.list(enumerable, "Enum.zip", limits) do
-      count = capped(list, limits)
-      columns(rest, [list | done], min(rows || count, count), cost + more, limits)
+    with :ok <- zip_work(cost, limits),
+         {:ok, list, more} <- Tools.list(enumerable, "Enum.zip", limits) do
+      count = capped(list, rows || Tools.most(limits) + 1)
+      columns(rest, [list | done], count, cost + more + 1 + bsr(count, 2), limits)
     end
+  end
+
+  # The work that was done up to here is charged.
+  defp zip_work(cost, limits) do
+    step = Tools.step(limits)
+    if cost <= step, do: :ok, else: {:error, :too_much_work, ["Enum.zip", cost, step], cost}
   end
 
   # The numbers of a range from a place on, that many of them. The others are
@@ -900,12 +992,14 @@ defmodule Ampule.Library.Enum do
          do: {:ok, part(range, start, count), bsr(count, 2)}
   end
 
-  # The number of elements of a list, or one more than a call can make for a
-  # longer one.
-  defp capped(list, limits) do
-    case Walk.count(list, Tools.most(limits)) do
+  # The number of elements of a list, or the cap for a list of that many or
+  # more: the walk goes no further.
+  defp capped(_list, 0), do: 0
+
+  defp capped(list, cap) do
+    case Walk.count(list, cap - 1) do
       {:ok, count} -> count
-      :over -> Tools.most(limits) + 1
+      :over -> cap
     end
   end
 end

@@ -48,7 +48,7 @@ defmodule Ampule.Pattern.Parser do
   @type wide ::
           nil
           | {:ranges, boolean, [{non_neg_integer, non_neg_integer}], pos_integer}
-          | {:ask, binary, boolean}
+          | {:ask, binary, boolean, pos_integer}
 
   @type tree ::
           :empty
@@ -604,7 +604,7 @@ defmodule Ampule.Pattern.Parser do
       # letter in another case, is for the engine of the BEAM to say.
       classes != [] or (caseless? and (wide != [] or other_forms?(mask))) ->
         {:set, if(negated?, do: bxor(mask, bits(0, 127)), else: mask),
-         {:ask, question(ranges, classes, negated?), caseless?}}
+         {:ask, question(ranges, classes, negated?), caseless?, ask_price(ranges, caseless?)}}
 
       negated? ->
         {:set, bxor(mask, bits(0, 127)), {:ranges, true, wide, price(wide)}}
@@ -617,6 +617,18 @@ defmodule Ampule.Pattern.Parser do
   # What it costs the matcher to look for a character in ranges: they are a
   # list that it goes through.
   defp price(ranges), do: 1 + bsr(length(ranges), 3)
+
+  # What a question to the engine of the BEAM costs the matcher, in
+  # instructions: it takes about as long as that many. The engine reads the
+  # question every time it is asked, which takes it 1 to 2 µs, and a little
+  # more for every range. With the modifier i it also looks for the other form
+  # of every letter in each range: up to 15 µs for a range that spans all of
+  # Unicode, and less for a shorter one by what it spans.
+  defp ask_price(ranges, false), do: 32 + length(ranges)
+
+  defp ask_price(ranges, true) do
+    Enum.reduce(ranges, 32, fn {low, high}, price -> price + min(1 + bsr(high - low, 4), 300) end)
+  end
 
   # The bits from low to high.
   defp bits(low, high) when low > high, do: 0

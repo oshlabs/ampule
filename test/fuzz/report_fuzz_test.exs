@@ -40,8 +40,8 @@ defmodule Ampule.ReportFuzzTest do
             timeout: 20_000
           )
 
-        assert {:ok, :kept, _micros} = outcome,
-               "with limits #{inspect(limits)} and a first call of " <>
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} with limits #{inspect(limits)} and a first call of " <>
                  "#{steps} steps, this script:\n\n#{source}"
       end
     end

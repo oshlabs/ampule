@@ -202,6 +202,29 @@ defmodule Ampule.Test.Patterns do
   end
 
   @doc ~S"""
+  The pattern in another way of writing it that means the same: with a group that
+  holds nothing in front of it.
+
+  The engine of the BEAM is wrong about some patterns, and it is asked about this
+  way of writing one when it and Ampule's matcher found different things. With
+  Erlang/OTP 29.2 it finds no `k` in `"ak"` for `(?:a|^a){0}k`: where a group with
+  the count 0 stands at the start and its second part starts with `^`, it looks only
+  at the start of the text. With the group in front it looks everywhere.
+
+  ## Examples
+
+      iex> Ampule.Test.Patterns.again("a|b")
+      "(?:)a|b"
+
+      iex> source = "(?:a|^a){0}k"
+      iex> Ampule.Test.Patterns.engine_run(Ampule.Test.Patterns.again(source), "", "ak")
+      {:match, [{1, 1}]}
+
+  """
+  @spec again(String.t()) :: String.t()
+  def again(source) when is_binary(source), do: "(?:)" <> source
+
+  @doc ~S"""
   The places of a match of Ampule's matcher in the form of `engine_run/3`: pairs of
   a start and a length, without the groups at the end that took no part.
 

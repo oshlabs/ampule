@@ -28,16 +28,16 @@ defmodule Ampule.Library.List do
     {:native, "delete_at(list, index)",
      "The list without the element at a place, counted from 0. A negative place counts from the end, and a place that the list does not have changes nothing.",
      [{"List.delete_at([1, 2, 3], 0)", "[2, 3]"}, {"List.delete_at([1, 2, 3], -1)", "[1, 2]"}],
-     "1 for every 4 elements"},
+     "1 for every 2 elements"},
     {:native, "insert_at(list, index, value)",
      "The list with a value put in at a place, counted from 0. A negative place counts from the end: -1 puts the value last.",
      [
        {"List.insert_at([1, 2, 3], 1, 0)", "[1, 0, 2, 3]"},
        {"List.insert_at([1, 2, 3], -1, 0)", "[1, 2, 3, 0]"}
-     ], "1 for every 4 elements"},
+     ], "1 for every 2 elements"},
     {:native, "replace_at(list, index, value)",
      "The list with another value at a place, counted from 0. A place that the list does not have changes nothing.",
-     [{"List.replace_at([1, 2, 3], 1, 0)", "[1, 0, 3]"}], "1 for every 4 elements"},
+     [{"List.replace_at([1, 2, 3], 1, 0)", "[1, 0, 3]"}], "1 for every 2 elements"},
     {:native, "duplicate(value, count)", "A list with a value that many times.",
      [{~S|List.duplicate("ab", 3)|, ~S|["ab", "ab", "ab"]|}], "1 for every 4 elements"},
     {:native, "to_tuple(list)", "A tuple of the elements of a list.",
@@ -68,7 +68,11 @@ defmodule Ampule.Library.List do
 
   def call(:last, [list], limits), do: call(:last, [list, nil], limits)
   def call(:last, [[], default], _limits), do: {:ok, default}
-  def call(:last, [[_first | _rest] = list, _default], _limits), do: last(list, 1)
+
+  def call(:last, [[_first | _rest] = list, _default], limits) do
+    with {:ok, count} <- Tools.walked(list, "List.last", limits),
+         do: {:ok, :lists.last(list), bsr(count, 3)}
+  end
 
   def call(:flatten, [list], limits) when is_list(list) do
     step = Tools.step(limits)
@@ -102,17 +106,17 @@ defmodule Ampule.Library.List do
 
   def call(:delete_at, [list, index], limits) when is_list(list) and is_integer(index) do
     with {:ok, count} <- Tools.count(list, "List.delete_at", limits),
-         do: {:ok, List.delete_at(list, index), bsr(count, 2)}
+         do: {:ok, List.delete_at(list, index), bsr(count, 1)}
   end
 
   def call(:insert_at, [list, index, value], limits) when is_list(list) and is_integer(index) do
     with {:ok, count} <- Tools.count(list, "List.insert_at", limits),
-         do: {:ok, List.insert_at(list, index, value), bsr(count, 2)}
+         do: {:ok, List.insert_at(list, index, value), bsr(count, 1)}
   end
 
   def call(:replace_at, [list, index, value], limits) when is_list(list) and is_integer(index) do
     with {:ok, count} <- Tools.count(list, "List.replace_at", limits),
-         do: {:ok, List.replace_at(list, index, value), bsr(count, 2)}
+         do: {:ok, List.replace_at(list, index, value), bsr(count, 1)}
   end
 
   def call(:duplicate, [value, count], limits) when is_integer(count) and count >= 0 do
@@ -126,9 +130,6 @@ defmodule Ampule.Library.List do
   end
 
   def call(function, arguments, _limits), do: Library.refuse("List", function, arguments)
-
-  defp last([last], count), do: {:ok, last, bsr(count, 3)}
-  defp last([_first | rest], count), do: last(rest, count + 1)
 
   # The elements in reverse, with the room for elements and the work that are
   # left. The lists that are still to be gone through wait in a stack, so the

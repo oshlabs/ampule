@@ -23,7 +23,9 @@ defmodule Ampule.LibraryLoadTest do
   alias Ampule.Library.Tools
   alias Ampule.Limits
   alias Ampule.Pattern
+  alias Ampule.Test.Colliding
   alias Ampule.Test.Fuzz
+  alias Ampule.Test.Script
 
   @memory 32 * 1024 * 1024
 
@@ -284,7 +286,129 @@ defmodule Ampule.LibraryLoadTest do
       for(
         function <- ~w(length first last capitalize reverse)a,
         do: {Library.String, function, [giant]}
-      ) ++ searches() ++ matches()
+      ) ++ searches() ++ matches() ++ rows() ++ audited()
+  end
+
+  # Keys that all have the same hash, which a map keeps in one row and goes
+  # through for each of them (see Ampule.Test.Colliding): as many as the maps
+  # of texts above have, and fewer that are long and the same for most of their
+  # bytes.
+  defp rows do
+    for keys <- [Colliding.texts(30_000), Colliding.texts(4_096, String.duplicate("p", 1_024))],
+        call <- rows(keys) do
+      call
+    end
+  end
+
+  defp rows(keys) do
+    {some, rest} = Enum.split(keys, div(length(keys), 2))
+    pairs = Enum.map(keys, &{&1, 1})
+    map = Map.new(pairs)
+    half = Map.new(some, &{&1, 1})
+    other = Map.new(rest, &{&1, 2})
+    last = List.last(Enum.sort(keys))
+    last_of_half = List.last(Enum.sort(some))
+
+    [
+      {Library.Map, :new, [pairs]},
+      {Library.Map, :get, [map, last]},
+      {Library.Map, :fetch, [map, last]},
+      {Library.Map, :has_key?, [map, last]},
+      {Library.Map, :put, [map, last, 2]},
+      {Library.Map, :put, [half, last, 2]},
+      {Library.Map, :put_new, [half, last, 2]},
+      {Library.Map, :delete, [map, last]},
+      {Library.Map, :take, [map, some]},
+      {Library.Map, :take, [half, keys]},
+      {Library.Map, :drop, [map, some]},
+      {Library.Map, :drop, [half, keys]},
+      {Library.Map, :merge, [half, other]},
+      {Library.Map, :merge, [map, half]},
+      {Library.Map, :keys, [map]},
+      {Library.Map, :values, [map]},
+      {Library.Map, :to_list, [map]},
+      {Library.Enum, :member?, [map, {last, 1}]},
+      {Library.Enum, :member?, [half, {last_of_half, 2}]},
+      {Library.Enum, :uniq, [keys]},
+      {Library.Enum, :uniq, [some ++ some]},
+      {Library.Enum, :frequencies, [keys]},
+      {Library.Enum, :frequencies, [some ++ some]},
+      {Library.Enum, :sort, [keys]},
+      {Library.Enum, :zip, [[keys, map]]},
+      {Library.Kernel, :==, [map, Map.new(Enum.reverse(pairs))]},
+      {Library.Kernel, :inspect, [map]},
+      {Internal, :groups, [pairs]},
+      {Internal, :groups, [Enum.map(some ++ some, &{&1, 1})]},
+      {Internal, :items, [map, "Enum.map"]}
+    ]
+  end
+
+  # The worst that the check of every function against the rules of design 9.8
+  # found (milestone 14). Where a value has one part many times, as a script
+  # can make it for a few steps, the call has a function that makes it: sent to
+  # the process of the call, it would be there as many times.
+  defp audited do
+    list = Enum.to_list(1..65_536)
+    mixed = Enum.map(Enum.shuffle(list), &if(rem(&1, 2) == 0, do: &1 * 1.0, else: &1))
+    column = fn -> Enum.to_list(1..60_000) end
+    big = String.duplicate("a", 1_000_000)
+    follows = String.duplicate(<<0x80>>, 1_000_000)
+    wide = for number <- 1..32, do: String.duplicate("k", 30_000) <> to_string(100 + number)
+    long = for number <- 1..3_000, do: String.duplicate("k", 300) <> to_string(number)
+    look_for = for number <- 1..64, do: String.duplicate(<<number>>, 16)
+
+    [
+      {Library.Enum, :zip, fn -> [List.duplicate(column.(), 40)] end},
+      {Library.Enum, :zip, fn -> [List.duplicate(column.(), 30) ++ [[1, 2]]] end},
+      {Library.Enum, :zip, [[list, list]]},
+      {Library.Enum, :max, [mixed]},
+      {Library.Enum, :min, [mixed]},
+      {Library.Enum, :sum, [mixed]},
+      {Library.Enum, :take, [list, 65_535]},
+      {Library.Enum, :take, [list, -65_535]},
+      {Library.Enum, :drop, [list, -65_535]},
+      {Library.Enum, :at, [list, 65_535]},
+      {Library.Enum, :count, [list]},
+      {Library.Enum, :all?, [list]},
+      {Library.Enum, :any?, [List.duplicate(nil, 65_536)]},
+      {Library.List, :last, [list]},
+      {Library.List, :insert_at, [list, 65_535, 0]},
+      {Library.List, :delete_at, [list, 65_535]},
+      {Library.List, :replace_at, [list, 65_535, 0]},
+      {Library.Keyword, :get, [Enum.map(list, &{:a, &1}), :b]},
+      {Library.Keyword, :merge, [Enum.map(long, &{%Ampule.Symbol{name: &1}, 1}), [a: 1]]},
+      {Library.String, :first, [follows]},
+      {Library.String, :last, [follows]},
+      {Library.String, :length, [follows]},
+      {Library.String, :upcase, [follows]},
+      {Library.String, :downcase, [follows]},
+      {Library.String, :capitalize, [follows]},
+      {Library.String, :reverse, [String.duplicate(<<0xFF>>, 138_000)]},
+      {Library.String, :reverse, [String.duplicate(<<?a, 0xFF>>, 69_000)]},
+      {Library.String, :reverse, [String.duplicate(<<"ab", 0xE2, 0x82>>, 34_000)]},
+      {Library.String, :starts_with?,
+       fn ->
+         text = String.duplicate("a", 1_000_000)
+         [text, List.duplicate(text, 65_536)]
+       end},
+      {Library.String, :ends_with?, [big, [big, big, big, big]]},
+      {Library.String, :split, [big, look_for]},
+      {Library.String, :contains?, [big, look_for]},
+      {Library.String, :replace, [big, look_for, "-"]},
+      {Library.String, :split, [big, [big, big, big, big, big]]},
+      {Library.Map, :put, [Map.new(wide, &{&1, 1}), "one more", 1]},
+      {Library.Map, :delete, [Map.new(["one more" | wide], &{&1, 1}), "one more"]},
+      {Library.Map, :merge, [Map.new(long, &{&1, 1}), Map.new(long, &{&1, 2})]},
+      {Library.Map, :new, [Enum.map(long, &{&1, 1})]},
+      {Library.Kernel, :inspect, [Enum.reduce(1..195, [], fn _, inner -> [{:k, inner}] end)]},
+      {Library.Kernel, :inspect,
+       fn ->
+         [Enum.reduce(1..498, [], fn _, x -> [{:k, x} | List.duplicate({:k, 1}, 1_000)] end)]
+       end},
+      {Library.Kernel, :inspect, [Map.new(Enum.take(wide, 32), &{&1, 1})]},
+      {Library.Kernel, :inspect,
+       fn -> [List.to_tuple(List.duplicate(List.to_tuple(Enum.to_list(1..65_536)), 1_000))] end}
+    ]
   end
 
   # A search for a regular expression is made of calls that each do a piece of
@@ -366,7 +490,7 @@ defmodule Ampule.LibraryLoadTest do
   end
 
   test "no call takes longer than its steps stand for, or more memory than a run has" do
-    unit = nanoseconds_of_a_step()
+    unit = Script.nanoseconds_of_a_step()
     limits = Limits.new()
     most = time(Tools.step(limits), unit)
 
@@ -452,6 +576,7 @@ defmodule Ampule.LibraryLoadTest do
     measured =
       Fuzz.guarded(
         fn ->
+          arguments = if is_function(arguments, 0), do: arguments.(), else: arguments
           {micros, result} = :timer.tc(fn -> module.call(function, arguments, limits) end)
           {micros, allowed(result, unit, most)}
         end,
@@ -482,21 +607,4 @@ defmodule Ampule.LibraryLoadTest do
   defp allowed({:error, _reason, _values}, _unit, most), do: most
 
   defp time(steps, unit), do: @slack_micros + div(@times * unit * steps, 1_000)
-
-  # What a step of a script takes here, in nanoseconds: the best of a few runs
-  # of a loop that counts down.
-  defp nanoseconds_of_a_step do
-    source =
-      "def down(0, sum), do: sum\ndef down(n, sum), do: down(n - 1, sum + n)\ndown(20000, 0)"
-
-    {:ok, program} = Ampule.compile(source, %Ampule.Dialect{})
-
-    times =
-      for _round <- 1..5 do
-        {micros, {:done, _value, run}} = :timer.tc(fn -> Ampule.run(program) end)
-        div(micros * 1_000, run.steps)
-      end
-
-    max(Enum.min(times), 1)
-  end
 end

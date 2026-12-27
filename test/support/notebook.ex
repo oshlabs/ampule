@@ -46,6 +46,31 @@ defmodule Ampule.Test.Notebook do
     end
   end
 
+  @doc """
+  Waits until somebody listens to each of these controls, for ten seconds at the most.
+
+  A cell that listens with `Kino.listen/2` does so in a process that it starts, which
+  says that it listens a moment after the cell is over. What is clicked before that
+  reaches nobody. A reader is not that quick, and a test is.
+  """
+  @spec listened!([struct], non_neg_integer) :: :ok
+  def listened!(controls, tries \\ 1_000) when is_list(controls) do
+    topics = :sys.get_state(Kino.SubscriptionManager).topic_with_subscribers
+    waiting = Enum.reject(controls, &match?([_ | _], topics[&1.ref]))
+
+    cond do
+      waiting == [] ->
+        :ok
+
+      tries == 0 ->
+        raise "nobody listens to #{length(waiting)} of the controls of the notebook"
+
+      true ->
+        Process.sleep(10)
+        listened!(controls, tries - 1)
+    end
+  end
+
   @doc "Clicks a button."
   @spec click(struct) :: :ok
   def click(button), do: event(button, %{type: :click})

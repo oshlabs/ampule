@@ -9,7 +9,7 @@ defmodule Ampule.Library.Tools do
   # is checked against the limits before it is made.
 
   import Bitwise, only: [band: 2, bsl: 2, bsr: 2]
-  import Ampule.Walk, only: [is_plain_map: 1]
+  import Ampule.Walk, only: [is_long_key: 1, is_plain_map: 1]
 
   alias Ampule.Function
   alias Ampule.Limits
@@ -107,6 +107,27 @@ defmodule Ampule.Library.Tools do
     end
   end
 
+  @doc ~S"""
+  The number of elements of a list that a call walks through without making
+  anything of them. A walk costs a step for every 4 elements at the least, so a
+  list of more elements than one step may walk is refused, and the walk that
+  found that out is charged.
+  """
+  @spec walked(term, String.t(), Limits.t()) :: {:ok, non_neg_integer} | charged_refusal
+  def walked(list, name, %Limits{} = limits) when is_binary(name) do
+    case Walk.count(list, 4 * step(limits)) do
+      {:ok, count} -> {:ok, count}
+      :over -> too_far(name, limits)
+    end
+  end
+
+  @doc "The error for a walk that went on for longer than one step may, charged in full."
+  @spec too_far(String.t(), Limits.t()) :: charged_refusal
+  def too_far(name, %Limits{} = limits) when is_binary(name) do
+    step = step(limits)
+    {:error, :too_much_work, [name, step + 1, step], step}
+  end
+
   @doc "Says whether a call can make that many elements."
   @spec room(integer, String.t(), Limits.t()) :: :ok | refusal
   def room(count, name, %Limits{} = limits) when is_integer(count) do
@@ -137,12 +158,30 @@ defmodule Ampule.Library.Tools do
   """
   @spec pairs(map, String.t(), Limits.t()) :: {:ok, [{term, term}], non_neg_integer} | refusal
   def pairs(map, name, %Limits{} = limits) when is_plain_map(map) do
-    cost = keys_cost(map)
-
+    # The keys are gone through for the cost only when there are no more of
+    # them than a call may list.
     with :ok <- room(map_size(map), name, limits),
+         cost = keys_cost(map),
          :ok <- work(name, cost, limits) do
-      {:ok, :maps.to_list(:maps.iterator(map, :ordered)), cost}
+      {:ok, by_key(map), cost}
     end
+  end
+
+  # The entries of a map in the order of its keys. The BEAM does this with a
+  # look into the map for every key (an iterator that is ordered), and a look
+  # goes through a row of keys when they hash the same (see
+  # Walk.is_long_key/1). Here the entries are taken as they come, which takes
+  # no look, and put in order as a list.
+  #
+  # The order of the keys of a map has every whole number before every float,
+  # and is the order of terms otherwise. So the whole numbers are put in order
+  # by themselves: that also keeps 1 and 1.0, which the sort takes for the
+  # same, apart.
+  defp by_key(map) do
+    {whole, others} =
+      :lists.partition(fn {key, _value} -> is_integer(key) end, :maps.to_list(map))
+
+    :lists.keysort(1, whole) ++ :lists.keysort(1, others)
   end
 
   # Putting n keys in order compares each of them about log2(n) times, and a
@@ -221,6 +260,80 @@ defmodule Ampule.Library.Tools do
   @spec order_cost(non_neg_integer, non_neg_integer) :: non_neg_integer
   def order_cost(count, bytes), do: (bsr(count, 2) + bsr(bytes, 6)) * rounds(count)
 
+  # ------------------------------------------------------------ long keys
+  #
+  # A function that gathers by key, as Enum.frequencies/1 does, would build a
+  # map key by key. With long keys that all hash the same, each of them is
+  # compared with all that came before (see Walk.is_long_key/1), and that is
+  # more work than one step may be long before a list is as long as it may be.
+  # So the long keys are not looked up in a map at all. They are put in order,
+  # which brings equal keys next to each other whatever they hash to, and the
+  # map is made of the result in one go, which the BEAM does by sorting too.
+  # Keys that fit in a word of the machine cannot be made to hash the same,
+  # and are looked up as ever.
+
+  @doc ~S"""
+  Parts what will be keys of a map into the ones that fit in a word of the
+  machine and the long ones, both in the order they came in, and gives the
+  number of the long ones and what comparing them looks at in bytes: for
+  `order_cost/2`.
+
+  With `:pairs`, the elements are pairs of a key and something else.
+  """
+  @spec long_keys(list, :keys | :pairs) :: {list, list, non_neg_integer, non_neg_integer}
+  def long_keys(list, kind) when is_list(list) and kind in [:keys, :pairs],
+    do: long_keys(list, kind, [], [], 0, 0)
+
+  defp long_keys([], _kind, short, long, count, bytes),
+    do: {:lists.reverse(short), :lists.reverse(long), count, bytes}
+
+  defp long_keys([{key, _value} = pair | rest], :pairs, short, long, count, bytes)
+       when is_long_key(key),
+       do: long_keys(rest, :pairs, short, [pair | long], count + 1, bytes + long_bytes(key))
+
+  defp long_keys([key | rest], :keys, short, long, count, bytes) when is_long_key(key),
+    do: long_keys(rest, :keys, short, [key | long], count + 1, bytes + long_bytes(key))
+
+  defp long_keys([other | rest], kind, short, long, count, bytes),
+    do: long_keys(rest, kind, [other | short], long, count, bytes)
+
+  @doc "The bytes that a comparison of a long key with another looks at, at the most."
+  @spec long_bytes(term) :: non_neg_integer
+  def long_bytes(key) when is_binary(key), do: byte_size(key)
+  def long_bytes(%Symbol{name: name}) when is_binary(name), do: 64 + byte_size(name)
+  def long_bytes(_number), do: 128
+
+  @doc ~S"""
+  How often each key is there in a list of keys that is in order: pairs of a
+  key and its count.
+  """
+  @spec counted_runs(list) :: [{term, pos_integer}]
+  def counted_runs([]), do: []
+  def counted_runs([key | rest]), do: counted_runs(rest, key, 1, [])
+
+  defp counted_runs([key | rest], key, count, done), do: counted_runs(rest, key, count + 1, done)
+
+  defp counted_runs([other | rest], key, count, done),
+    do: counted_runs(rest, other, 1, [{key, count} | done])
+
+  defp counted_runs([], key, count, done), do: [{key, count} | done]
+
+  @doc ~S"""
+  What comes with each key in a list of pairs that is in the order of its keys:
+  pairs of a key and the list of what came with it, the last of them first.
+  """
+  @spec gathered_runs([{term, term}]) :: [{term, list}]
+  def gathered_runs([]), do: []
+  def gathered_runs([{key, value} | rest]), do: gathered_runs(rest, key, [value], [])
+
+  defp gathered_runs([{key, value} | rest], key, values, done),
+    do: gathered_runs(rest, key, [value | values], done)
+
+  defp gathered_runs([{other, value} | rest], key, values, done),
+    do: gathered_runs(rest, other, [value], [{key, values} | done])
+
+  defp gathered_runs([], key, values, done), do: [{key, values} | done]
+
   # ------------------------------------------------------------ characters
 
   # A character of a text is what a reader takes for one: a letter with its
@@ -242,15 +355,29 @@ defmodule Ampule.Library.Tools do
   for the last character in them.
   """
   @spec characters(binary, String.t()) :: {:ok, non_neg_integer} | refusal
-  def characters(text, name) when is_binary(text) and is_binary(name),
-    do: characters(text, 0, byte_size(text), name)
+  def characters(text, name) when is_binary(text) and is_binary(name) do
+    with {:ok, [place | _before]} <- places(text, name), do: {:ok, place}
+  end
 
-  defp characters(_text, from, size, _name) when size - from < @character, do: {:ok, from}
+  @doc ~S"""
+  Places of a text at which a character starts, the last of them first and 0
+  at the end: no two that follow each other are more than 4,099 bytes apart,
+  and the last one is less than 4,096 bytes before the end of the text. A
+  function that hands a text to Elixir in pieces cuts it at these.
 
-  defp characters(text, from, size, name) do
+  Refuses a text in which a character has 4,096 bytes or more.
+  """
+  @spec places(binary, String.t()) :: {:ok, [non_neg_integer, ...]} | refusal
+  def places(text, name) when is_binary(text) and is_binary(name),
+    do: characters(text, 0, byte_size(text), name, [])
+
+  defp characters(_text, from, size, _name, places) when size - from < @character,
+    do: {:ok, [from | places]}
+
+  defp characters(text, from, size, name, places) do
     case pair(binary_part(text, from, @character), from, 255, nil) do
-      nil -> walked(text, from, size, name)
-      next -> characters(text, next, size, name)
+      nil -> walked(text, from, size, name, places)
+      next -> characters(text, next, size, name, [from | places])
     end
   end
 
@@ -264,13 +391,13 @@ defmodule Ampule.Library.Tools do
 
   # The start of the last character that Elixir finds in the next piece. A piece
   # that is one character all through has a character that is too long.
-  defp walked(text, from, size, name) do
+  defp walked(text, from, size, name, places) do
     stop = boundary(text, from + @character)
     last = byte_size(String.last(binary_part(text, from, stop - from)))
 
     if last == stop - from,
       do: too_long(name, text),
-      else: characters(text, stop - last, size, name)
+      else: characters(text, stop - last, size, name, [from | places])
   end
 
   @doc ~S"""
@@ -289,18 +416,26 @@ defmodule Ampule.Library.Tools do
   end
 
   @doc ~S"""
-  The end of a piece of a text that starts at a place: 4,096 bytes on, or as
-  many more as it takes to end between two code points, or the end of the text.
+  The end of a piece of a text that starts at a place: 4,096 bytes on, or up
+  to three more so that it ends between two code points, or the end of the
+  text.
   """
   @spec piece(binary, non_neg_integer) :: non_neg_integer
   def piece(text, from) when is_binary(text) and is_integer(from),
     do: boundary(text, from + @character)
 
-  # The first place of a text, from a place on, at which a code point starts.
-  defp boundary(text, at) when at >= byte_size(text), do: byte_size(text)
+  # The first place of a text, from a place on, at which a code point starts. A
+  # code point has three bytes after its first one at the most, so the place is
+  # looked for three bytes on at the most: a byte of that kind after three
+  # others belongs to no code point. It stands by itself wherever the text is
+  # cut, and a text of nothing but such bytes is not gone through to its end.
+  defp boundary(text, at), do: boundary(text, at, 3)
 
-  defp boundary(text, at) do
-    if band(:binary.at(text, at), 0xC0) == 0x80, do: boundary(text, at + 1), else: at
+  defp boundary(text, at, _more) when at >= byte_size(text), do: byte_size(text)
+  defp boundary(_text, at, 0), do: at
+
+  defp boundary(text, at, more) do
+    if band(:binary.at(text, at), 0xC0) == 0x80, do: boundary(text, at + 1, more - 1), else: at
   end
 
   defp too_long(name, text) do

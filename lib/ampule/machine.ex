@@ -446,6 +446,7 @@ defmodule Ampule.Machine do
     case field(value, key, m) do
       {:ok, found, cost} -> cont(found, env, k, gas - cost, depth, m)
       {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
+      {:error, reason, values, cost} -> {:error, reason, values, {id, env, k}, gas - cost}
     end
   end
 
@@ -986,7 +987,7 @@ defmodule Ampule.Machine do
 
   defp match_pairs([{key, pattern} | pairs], map, env, gas, m) do
     case pattern_key(key, env) do
-      {:ok, key} -> match_pair(key, pattern, pairs, map, env, gas - 1 - Walk.key_cost(key), m)
+      {:ok, key} -> match_pair(key, pattern, pairs, map, env, gas - 1 - key_cost(key, map), m)
       :nomatch -> {:nomatch, gas - 1}
     end
   end
@@ -1069,9 +1070,12 @@ defmodule Ampule.Machine do
     end
   end
 
+  # A look into a map costs by the map when its key is a long one, so the
+  # looks of many guards are held to what one choice may cost.
   defp test({:field, operand, key}, env, gas, m) do
     case test(operand, env, gas - 1, m) do
-      {:ok, value, gas} -> tested(field(value, key, m), gas)
+      {:ok, value, gas} when gas > 0 -> tested(field(value, key, m), gas)
+      {:ok, _value, gas} -> over(gas, m)
       stop -> stop
     end
   end
@@ -1174,8 +1178,8 @@ defmodule Ampule.Machine do
   end
 
   # Of two entries with the same key, the one that is written later counts. The
-  # pairs come last first, so a key that is there already is left alone.
-  defp build({:map, _nodes}, values, m), do: entries(values, %{}, 0, m)
+  # pairs come last first.
+  defp build({:map, _nodes}, values, m), do: entries(values, [], 0, m)
 
   # <<...>>. The segments are checked and their sizes added up first, as plain
   # numbers. Nothing is put together before it is known that the whole is made
@@ -1306,21 +1310,21 @@ defmodule Ampule.Machine do
   defp join([{:binary, value} | rest], bits), do: join(rest, <<bits::bitstring, value::binary>>)
   defp join([{:utf8, value} | rest], bits), do: join(rest, <<bits::bitstring, value::utf8>>)
 
-  # The entries of a map that is written out are looked up in one go, and a key
-  # that is a long text costs by its size each time it is written. So what the
-  # keys cost together has the limit that choosing a clause has.
-  defp entries([], map, cost, _m), do: {:ok, map, cost}
-  defp entries(_pairs, _map, cost, m) when cost > choice(m), do: long_keys(m)
+  # The entries of a map that is written out are put together in one go, and a
+  # key that is a long text costs by its size each time it is written. So what
+  # the keys cost together has the limit that choosing a clause has.
+  #
+  # The map is made of all its entries at once. Made entry by entry, the BEAM
+  # would look through the keys that are there for each one that comes, which
+  # takes long when they hash the same (see Walk.is_long_key/1). Of two entries
+  # with one key, the BEAM keeps the later one of the list.
+  defp entries([], pairs, cost, _m), do: {:ok, :maps.from_list(pairs), cost}
+  defp entries(_values, _pairs, cost, m) when cost > choice(m), do: long_keys(m)
 
-  defp entries([value, key | rest], map, cost, m) when is_key(key) do
-    cost = cost + Walk.key_cost(key)
+  defp entries([value, key | rest], pairs, cost, m) when is_key(key),
+    do: entries(rest, [{key, value} | pairs], cost + Walk.key_cost(key), m)
 
-    if is_map_key(map, key),
-      do: entries(rest, map, cost, m),
-      else: entries(rest, :maps.put(key, value, map), cost, m)
-  end
-
-  defp entries([_value, key | _rest], _map, _cost, _m), do: {:error, :not_a_key, [key]}
+  defp entries([_value, key | _rest], _pairs, _cost, _m), do: {:error, :not_a_key, [key]}
 
   # %{map | key => value} changes keys that the map has.
   defp update([], map, cost, _m), do: {:ok, map, cost}
@@ -1328,13 +1332,17 @@ defmodule Ampule.Machine do
 
   defp update([key, value | rest], map, cost, m) when is_key(key) do
     if is_map_key(map, key),
-      do: update(rest, :maps.put(key, value, map), cost + Walk.key_cost(key), m),
+      do: update(rest, :maps.put(key, value, map), cost + Walk.put_cost(key, map), m),
       else: {:error, :no_key, [key, map]}
   end
 
   defp update([key, _value | _rest], _map, _cost, _m), do: {:error, :not_a_key, [key]}
 
   defp long_keys(m), do: {:error, :comparison_too_large, [compare_parts(m), :keys]}
+
+  # What a look into a map costs beyond its step: by the bytes of the key, and
+  # for a long key by the entries of the map as well (see Walk.is_long_key/1).
+  defp key_cost(key, map), do: Walk.key_cost(key, map_size(map))
 
   # ------------------------------------------------------------ operators
 
@@ -1463,8 +1471,8 @@ defmodule Ampule.Machine do
   # value[key]. A key that no map can have is not looked up.
   defp op2(:access, map, key, _m) when is_plain_map(map) and is_key(key) do
     case map do
-      %{^key => value} -> {:ok, value, Walk.key_cost(key)}
-      _missing -> {:ok, nil, Walk.key_cost(key)}
+      %{^key => value} -> {:ok, value, key_cost(key, map)}
+      _missing -> {:ok, nil, key_cost(key, map)}
     end
   end
 
@@ -1490,7 +1498,7 @@ defmodule Ampule.Machine do
   defp op2(:elem, other, _index, _m), do: {:error, :bad_argument, [:elem, "a tuple", other]}
 
   defp op2(:is_map_key, map, key, _m) when is_plain_map(map) and is_key(key),
-    do: {:ok, is_map_key(map, key), Walk.key_cost(key)}
+    do: {:ok, is_map_key(map, key), key_cost(key, map)}
 
   defp op2(:is_map_key, map, _key, _m) when is_plain_map(map), do: {:ok, false}
 
@@ -1570,10 +1578,12 @@ defmodule Ampule.Machine do
 
   # map.name, the parts of a range, and the fields of a struct that its dialect
   # lets a script read.
+  # A key that is not there costs the look as well: the map went through as
+  # much to find that out, and a guard that fails for it goes on to the next.
   defp field(map, key, _m) when is_plain_map(map) do
     case map do
-      %{^key => found} -> {:ok, found, Walk.key_cost(key)}
-      _missing -> {:error, :no_key, [key, map]}
+      %{^key => found} -> {:ok, found, key_cost(key, map)}
+      _missing -> {:error, :no_key, [key, map], key_cost(key, map)}
     end
   end
 

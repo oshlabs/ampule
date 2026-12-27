@@ -63,8 +63,8 @@ defmodule Ampule.ModulesFuzzTest do
 
           {_script, split, modules} = texts
 
-          assert {:ok, :kept, _micros} = outcome,
-                 "with limits #{inspect(limits)}, calls of #{inspect(slices)} steps and block " <>
+          assert match?({:ok, :kept, _micros}, outcome),
+                 "#{Fuzz.broken(outcome)} with limits #{inspect(limits)}, calls of #{inspect(slices)} steps and block " <>
                    "#{pick}, this script:\n\n#{split}\n" <>
                    Enum.map_join(@names, "\n", &Map.fetch!(modules, &1))
         end
@@ -84,8 +84,8 @@ defmodule Ampule.ModulesFuzzTest do
             timeout: 20_000
           )
 
-        assert {:ok, :kept, _micros} = outcome,
-               "with #{name} of #{module} private, this script:\n\n#{split}\n" <>
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} with #{name} of #{module} private, this script:\n\n#{split}\n" <>
                  Enum.map_join(@names, "\n", &Map.fetch!(modules, &1))
       end
     end

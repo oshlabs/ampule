@@ -13,10 +13,7 @@ defmodule Ampule.ProgramsTest do
   @wait 5_000
 
   setup do
-    # Three sweeps leave nothing: the first finds what the tests before have
-    # left unused, the second takes it out, and the third stops counting it.
-    for _ <- 1..3, do: Programs.sweep()
-    assert %{programs: 0, bytes: 0, cooling: 0} = Programs.info()
+    assert %{programs: 0, bytes: 0, cooling: 0} = emptied(100)
 
     on_exit(fn ->
       Application.delete_env(:ampule, :shared_bytes)
@@ -34,6 +31,23 @@ defmodule Ampule.ProgramsTest do
   @doc false
   @spec forward([atom], map, map, pid) :: term
   def forward(_name, measured, _meta, test), do: send(test, {:full, measured})
+
+  # Three sweeps leave nothing: the first finds what the tests before have left
+  # unused, the second takes it out, and the third stops counting it. A runner
+  # of a test before this one can take a moment to end after its test has, and
+  # holds its program until then, so the storage is given five seconds.
+  defp emptied(tries) do
+    for _ <- 1..3, do: Programs.sweep()
+
+    case Programs.info() do
+      %{programs: programs} = info when programs == 0 or tries == 0 ->
+        info
+
+      _info ->
+        Process.sleep(50)
+        emptied(tries - 1)
+    end
+  end
 
   # A program that no other test has, which waits for the host at once.
   defp program(functions \\ 0) do

@@ -13,7 +13,9 @@ defmodule Ampule.Demo.DialplanTest do
   setup_all do
     # Only what the tests look at is handed to them, and none of the runs.
     binding = "demo/dialplan.livemd" |> Notebook.open() |> Keyword.take(@names)
-    %{nb: Map.new(binding)}
+    nb = Map.new(binding)
+    :ok = Notebook.listened!([nb.form | Keyword.values(nb.buttons)])
+    %{nb: nb}
   end
 
   # What the form holds, with the changes of a test.
@@ -270,7 +272,19 @@ defmodule Ampule.Demo.DocumentProcessTest do
   setup_all do
     names = [:buttons, :status, :log]
     binding = "demo/document_process.livemd" |> Notebook.open() |> Keyword.take(names)
-    %{nb: Map.new(binding)}
+    nb = Map.new(binding)
+    :ok = Notebook.listened!(Keyword.values(nb.buttons))
+    %{nb: nb}
+  end
+
+  # A test can leave its flow waiting for a review. The runner of that flow is
+  # linked to nothing, as the runner of an application is, and would be there
+  # for as long as the tests run. The button for an accident ends it.
+  setup %{nb: nb} do
+    on_exit(fn ->
+      click(nb.buttons[:kill])
+      shows!(nb.status, "No process owns the flow.")
+    end)
   end
 
   # Starts a flow, and waits until its review is in the inbox. The number of the flow

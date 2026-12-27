@@ -75,17 +75,24 @@ defmodule Ampule.Library.Internal do
 
   # What Enum.group_by/3 gives. It hands over pairs of a key and a value with
   # the last element first, so every list comes out in the order of the elements.
+  #
+  # The long keys are gathered by putting them in order, which keeps the pairs
+  # of one key in the order they came in: see Tools.long_keys/2.
   def call(:groups, [pairs], limits) when is_list(pairs) do
     with {:ok, count} <- Tools.count(pairs, "Enum.group_by", limits),
-         {:ok, extra} <- group_keys(pairs, 0) do
+         {:ok, extra} <- group_keys(pairs, 0),
+         {short, long, longs, bytes} = Tools.long_keys(pairs, :pairs),
+         cost = 6 * count + extra + Tools.order_cost(longs, bytes),
+         :ok <- Tools.work("Enum.group_by", cost, limits) do
       groups =
         :lists.foldl(
           fn {key, value}, groups -> Map.update(groups, key, [value], &[value | &1]) end,
           %{},
-          pairs
+          short
         )
 
-      {:ok, groups, 6 * count + extra}
+      sorted = :lists.keysort(1, long) |> Tools.gathered_runs() |> :maps.from_list()
+      {:ok, :maps.merge(groups, sorted), cost}
     end
   end
 

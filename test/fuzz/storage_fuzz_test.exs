@@ -72,8 +72,8 @@ defmodule Ampule.StorageFuzzTest do
             timeout: 20_000
           )
 
-        assert {:ok, :kept, _micros} = outcome,
-               "with limits #{inspect(limits)}, block #{pick}, a first call of #{steps} steps, " <>
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} with limits #{inspect(limits)}, block #{pick}, a first call of #{steps} steps, " <>
                  "#{answers} answers, the event #{inspect(event, limit: 20, printable_limit: 100)}, " <>
                  "the changes #{inspect(changes, limit: 30)} and the bits #{inspect(flips)}, " <>
                  "this script:\n\n" <> shown(script)
@@ -94,8 +94,8 @@ defmodule Ampule.StorageFuzzTest do
             timeout: 20_000
           )
 
-        assert {:ok, :kept, _micros} = outcome,
-               "with the changes #{inspect(changes, limit: 30)} and the bits #{inspect(flips)}, " <>
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} with the changes #{inspect(changes, limit: 30)} and the bits #{inspect(flips)}, " <>
                  "this script:\n\n" <> shown(script)
       end
     end

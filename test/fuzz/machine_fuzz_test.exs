@@ -46,16 +46,21 @@ defmodule Ampule.MachineFuzzTest do
                 max_runs: Fuzz.runs(60) do
         # Storing has a guarded process of its own: the limit on memory is for
         # what a run and its script hold, and a snapshot that is written and
-        # read thirty times is the doing of the test.
-        for rules <- [&rules/3, &rules_of_storing/3] do
+        # read thirty times is the doing of the test. That process has twice
+        # the room. A state of nearly 100,000 parts that was written, read and
+        # compared seven times at one place made a heap of 26 MB, and a
+        # collection holds the old heap and the new one: a long run of the fuzz
+        # tests ended at 64 MB there. A runner stores such a state thirty times
+        # in a worker of 32 MB.
+        for {rules, megabytes} <- [{&rules/3, 64}, {&rules_of_storing/3, 128}] do
           outcome =
             Fuzz.guarded(fn -> rules.(source, limits, slices) end,
-              max_heap_bytes: 64 * 1024 * 1024,
+              max_heap_bytes: megabytes * 1024 * 1024,
               timeout: 20_000
             )
 
-          assert {:ok, :kept, _micros} = outcome,
-                 "with limits #{inspect(limits)} and calls of " <>
+          assert match?({:ok, :kept, _micros}, outcome),
+                 "#{Fuzz.broken(outcome)} with limits #{inspect(limits)} and calls of " <>
                    "#{inspect(slices)} steps, this script:\n\n#{source}"
         end
       end

@@ -186,6 +186,29 @@ defmodule Ampule.Test.Fuzz do
   defp words(words) when is_function(words, 0), do: words.()
 
   @doc """
+  What went wrong in a guarded function that did not give `:kept`, as the start of the
+  message of a failed test.
+
+  A test states its rule as `assert match?({:ok, :kept, _micros}, outcome), message`.
+  Written as `assert {:ok, :kept, _micros} = outcome, message` the match raises before
+  the message is made, and the test never says which script it was.
+
+  ## Examples
+
+      iex> Ampule.Test.Fuzz.broken({:ok, "the second run differs from the first", 120})
+      "Broken: the second run differs from the first,"
+
+      iex> Ampule.Test.Fuzz.broken(:memory_limit)
+      "The guarded function ended with :memory_limit,"
+
+  """
+  @spec broken(outcome) :: String.t()
+  def broken({:ok, words, _micros}) when is_binary(words), do: "Broken: #{words},"
+
+  def broken(outcome),
+    do: "The guarded function ended with #{inspect(outcome, limit: 20, printable_limit: 500)},"
+
+  @doc """
   Runs `fun` in a process of its own, under a limit on memory and on time.
 
   The test process learns how the function ended and nothing else. An exception, an

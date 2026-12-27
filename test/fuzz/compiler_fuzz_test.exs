@@ -33,8 +33,10 @@ defmodule Ampule.CompilerFuzzTest do
       check all source <- Generators.noise(),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(150) do
-        assert {:ok, :kept, _micros} = Fuzz.guarded(fn -> rules(source) end, timeout: 20_000),
-               "this text:\n\n#{inspect(source, printable_limit: :infinity)}"
+        outcome = Fuzz.guarded(fn -> rules(source) end, timeout: 20_000)
+
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} this text:\n\n#{inspect(source, printable_limit: :infinity)}"
       end
     end
 
@@ -42,8 +44,10 @@ defmodule Ampule.CompilerFuzzTest do
       check all source <- Generators.damaged(),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(60) do
-        assert {:ok, :kept, _micros} = Fuzz.guarded(fn -> rules(source) end, timeout: 20_000),
-               "this text:\n\n#{inspect(source, printable_limit: :infinity)}"
+        outcome = Fuzz.guarded(fn -> rules(source) end, timeout: 20_000)
+
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} this text:\n\n#{inspect(source, printable_limit: :infinity)}"
       end
     end
 
@@ -51,9 +55,10 @@ defmodule Ampule.CompilerFuzzTest do
       check all {source, modules} <- Generators.damaged_modules(),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(60) do
-        assert {:ok, :kept, _micros} =
-                 Fuzz.guarded(fn -> rules(source, modules) end, timeout: 20_000),
-               "this script:\n\n#{source}\nwith these modules:\n\n" <>
+        outcome = Fuzz.guarded(fn -> rules(source, modules) end, timeout: 20_000)
+
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} this script:\n\n#{source}\nwith these modules:\n\n" <>
                  inspect(modules, printable_limit: :infinity)
       end
     end

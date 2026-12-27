@@ -6,7 +6,9 @@ like Elixir. A script can use only what that language offers, gets exact limits 
 and memory, and can be stopped wherever it waits, stored, and continued later.
 
 **Status:** under construction. The [design](docs/design.md) says what is being built, and the
-[plan](docs/plan.md) lists the milestones and how far they are.
+[plan](docs/plan.md) lists the milestones and how far they are. The
+[threat model](docs/threat-model.md) says what a hostile script can try and what stops it. Nobody
+from outside has reviewed it or the code yet, and there is no release before that.
 
 ## Where to start
 

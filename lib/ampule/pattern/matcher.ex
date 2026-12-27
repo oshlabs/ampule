@@ -34,10 +34,6 @@ defmodule Ampule.Pattern.Matcher do
 
   @word Parser.word_mask()
 
-  # What a question to the engine of the BEAM about one character costs, in
-  # instructions: it takes about as long as that many.
-  @ask 32
-
   @doc false
   # Looks for the first match at or behind the byte `from`. With `retry?` the
   # match has to start at that byte and has to take something, which is how a
@@ -62,11 +58,18 @@ defmodule Ampule.Pattern.Matcher do
     seen = :atomics.new(tuple_size(code), [])
     blank = :erlang.make_tuple(slots, -1)
     m = {code, subject, size, utf?, seen, from, retry?, pattern.skip, pattern.anchored, blank}
+    # What every call makes before it looks at the text: a mark for each
+    # instruction and a place for each group.
+    setup = bsr(tuple_size(code), 7) + bsr(slots, 6)
 
-    state |> started(budget, slots, m) |> confirmed(size)
+    state |> started(budget, slots, m) |> confirmed(size) |> with_setup(setup)
   end
 
   def find(_pattern, _subject, _from, _retry?, _state, _budget), do: {:invalid, 1}
+
+  defp with_setup({:match, places, work}, setup), do: {:match, places, work + setup}
+  defp with_setup({:more, state, work}, setup), do: {:more, state, work + setup}
+  defp with_setup({kind, work}, setup), do: {kind, work + setup}
 
   # The search from its start, or from where an earlier call left it.
   defp started(nil, budget, _slots, m) do
@@ -246,14 +249,16 @@ defmodule Ampule.Pattern.Matcher do
   defp accepts?({:set, _mask, {:ranges, negated?, ranges, _price}}, c),
     do: within?(c, ranges) != negated?
 
-  defp accepts?({:set, _mask, {:ask, question, caseless?}}, c), do: ask(question, caseless?, c)
+  defp accepts?({:set, _mask, {:ask, question, caseless?, _price}}, c),
+    do: ask(question, caseless?, c)
+
   defp accepts?(:any, c), do: c != ?\n
   defp accepts?(:all, _c), do: true
   defp accepts?(_other, _c), do: false
 
   # What looking at a character costs: one, what going through the ranges of a
   # set costs, or what a question to the engine costs.
-  defp price({:set, _mask, {:ask, _question, _caseless?}}, c) when c >= 128, do: @ask
+  defp price({:set, _mask, {:ask, _question, _caseless?, price}}, c) when c >= 128, do: price
   defp price({:set, _mask, {:ranges, _negated?, _ranges, price}}, c) when c >= 128, do: price
   defp price(_instruction, _c), do: 1
 
@@ -346,7 +351,9 @@ defmodule Ampule.Pattern.Matcher do
 
   defp toll(_kind, _prev, _next, _m), do: 1
 
-  defp asked(c) when is_integer(c) and c >= 128, do: @ask
+  # What the question about a letter of a word costs, in instructions: it
+  # takes about as long as that many.
+  defp asked(c) when is_integer(c) and c >= 128, do: 32
   defp asked(_c), do: 0
 
   defp word?(c, _utf?) when not is_integer(c), do: false

@@ -9,7 +9,9 @@ defmodule Ampule.RegexFuzzTest do
   # The patterns here are made at random by the test, so the engine can be
   # asked about them. It is asked with limits and in a process of its own,
   # since a random pattern can make it try for long, and a pattern that it
-  # gives up on is left out.
+  # gives up on is left out. The engine is wrong about some patterns. So when
+  # the two differ, it is asked once more about the same pattern in another
+  # way of writing it, and the matcher is held to that answer.
   #
   # And the matcher cannot be made slow, and stops wherever it is asked to: its
   # work grows with the text and not faster, a search that is done in pieces
@@ -38,8 +40,7 @@ defmodule Ampule.RegexFuzzTest do
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(300) do
         outcome = Fuzz.guarded(fn -> compared(source, modifiers, text) end, timeout: 30_000)
-        assert {:ok, verdict, _micros} = outcome, inspect(trial)
-        assert verdict in [:same, :refused, :limit], inspect({trial, verdict})
+        assert ended(outcome) in [:same, :refused, :limit, :engine], told(trial, outcome)
       end
     end
 
@@ -51,8 +52,7 @@ defmodule Ampule.RegexFuzzTest do
         outcome =
           Fuzz.guarded(fn -> in_pieces(source, modifiers, text, budget) end, timeout: 30_000)
 
-        assert {:ok, verdict, _micros} = outcome, inspect({trial, budget})
-        assert verdict in [:same, :refused], inspect({trial, budget, verdict})
+        assert ended(outcome) in [:same, :refused], told({trial, budget}, outcome)
       end
     end
 
@@ -62,8 +62,7 @@ defmodule Ampule.RegexFuzzTest do
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(100) do
         outcome = Fuzz.guarded(fn -> worked(source, modifiers, text, times) end, timeout: 30_000)
-        assert {:ok, verdict, _micros} = outcome, inspect({trial, times})
-        assert verdict in [:bounded, :refused], inspect({trial, times, verdict})
+        assert ended(outcome) in [:bounded, :refused], told({trial, times}, outcome)
       end
     end
 
@@ -73,8 +72,9 @@ defmodule Ampule.RegexFuzzTest do
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(200) do
         outcome = Fuzz.guarded(fn -> called(source, modifiers, text, call) end, timeout: 30_000)
-        assert {:ok, verdict, _micros} = outcome, inspect({trial, call})
-        assert verdict in [:same, :refused, :limit, :not_written], inspect({trial, call, verdict})
+
+        assert ended(outcome) in [:same, :refused, :limit, :not_written, :engine],
+               told({trial, call}, outcome)
       end
     end
 
@@ -89,29 +89,39 @@ defmodule Ampule.RegexFuzzTest do
         # Every stop leaves a snapshot behind, which counts until it is cleared away.
         guard = [timeout: 60_000, max_heap_bytes: 256 * 1024 * 1024]
         outcome = Fuzz.guarded(fn -> stored(source, modifiers, text, start) end, guard)
-        assert {:ok, verdict, _micros} = outcome, inspect({trial, start})
-        assert verdict in [:same, :refused, :not_written], inspect({trial, start, verdict})
+        assert ended(outcome) in [:same, :refused, :not_written], told({trial, start}, outcome)
       end
     end
   end
+
+  # What a comparison said, or how its process ended when it said nothing.
+  defp ended({:ok, verdict, _micros}), do: verdict
+  defp ended(outcome), do: outcome
+
+  # What was tried and what came of it, for the message of a failure.
+  defp told(tried, outcome),
+    do: inspect({tried, ended(outcome)}, limit: 200, printable_limit: 2_000)
 
   # ------------------------------------------------------------ the matcher
 
   defp compared(source, modifiers, text) do
     with {:ok, pattern} <- compiled(source, modifiers) do
-      engine =
-        {Patterns.engine_run(source, modifiers, text),
-         Patterns.engine_scan(source, modifiers, text)}
-
+      engine = engine(source, modifiers, text)
       ours = {ours_run(pattern, text), ours_scan(pattern, text)}
 
       cond do
         :limit in Tuple.to_list(engine) -> :limit
         ours == engine -> :same
+        ours == engine(Patterns.again(source), modifiers, text) -> :engine
         true -> {:differs, ours, engine}
       end
     end
   end
+
+  defp engine(source, modifiers, text),
+    do:
+      {Patterns.engine_run(source, modifiers, text),
+       Patterns.engine_scan(source, modifiers, text)}
 
   # A pattern that the matcher does not take is refused with a message and,
   # where there is one, a place in the pattern.
@@ -260,15 +270,35 @@ defmodule Ampule.RegexFuzzTest do
   defp called(source, modifiers, text, call) do
     with {:ok, _pattern} <- compiled(source, modifiers),
          {:ok, written} <- written(source, modifiers) do
-      script = call |> String.replace("REGEX", written) |> String.replace("TEXT", inspect(text))
+      script = script(call, written, text)
 
       # Elixir's functions ask the engine without a limit, so the engine is
       # asked with one first.
       if Patterns.engine_scan(source, modifiers, text) == :limit,
         do: :limit,
-        else: same(ours(script), elixir(script))
+        else: once_more(same(ours(script), elixir(script)), {source, modifiers, text}, call)
     end
   end
+
+  defp script(call, written, text),
+    do: call |> String.replace("REGEX", written) |> String.replace("TEXT", inspect(text))
+
+  # Where Elixir's function gives something else, it is asked about the same
+  # pattern in another way of writing it: the engine is wrong about some
+  # patterns. The matcher is held to that answer.
+  defp once_more({:differs, ours, _elixir} = verdict, {source, modifiers, text}, call) do
+    again = Patterns.again(source)
+
+    with {:ok, written} <- written(again, modifiers),
+         false <- Patterns.engine_scan(again, modifiers, text) == :limit,
+         {:ok, _value} = theirs when theirs == ours <- elixir(script(call, written, text)) do
+      :engine
+    else
+      _other -> verdict
+    end
+  end
+
+  defp once_more(verdict, _trial, _call), do: verdict
 
   defp same(ours, ours), do: :same
 
@@ -385,6 +415,30 @@ defmodule Ampule.RegexFuzzTest do
     verdict
   end
 
+  # A long run of these tests found this pattern. Erlang/OTP 29.2 finds no k
+  # with it in a text that does not start with one; the matcher does, and it
+  # is right. An engine that is right about it says :same here.
+  test "a pattern that the engine of the BEAM is wrong about is not held against the matcher" do
+    source = "(?:a|^a){0}((?<n16>k))"
+    text = "c\tb xk1aa"
+
+    {:ok, pattern} = Pattern.compile(source, "s")
+    assert ours_run(pattern, text) == {:match, [{5, 1}, {5, 1}, {5, 1}]}
+    assert Patterns.engine_run(Patterns.again(source), "s", text) == ours_run(pattern, text)
+
+    assert verdict(fn -> compared(source, "s", text) end) in [:same, :engine]
+    assert verdict(fn -> compared("(?:a|^a){0}k", "", "ak") end) in [:same, :engine]
+
+    for call <- ["Regex.run(REGEX, TEXT)", "TEXT =~ REGEX", "Regex.split(REGEX, TEXT)"] do
+      assert verdict(fn -> called(source, "s", text, call) end) in [:same, :engine]
+    end
+
+    # The second question is not a way out for a matcher that is wrong.
+    wrong = {:differs, {:ok, [["x"]]}, {:ok, nil}}
+    assert once_more(wrong, {source, "s", text}, "Regex.scan(REGEX, TEXT)") == wrong
+    assert once_more(:same, {source, "s", text}, "Regex.scan(REGEX, TEXT)") == :same
+  end
+
   test "the comparisons notice a difference" do
     assert verdict(fn -> compared("(a)|(b)", "", "xb") end) == :same
     assert verdict(fn -> compared("a++", "", "a") end) == :refused
@@ -405,6 +459,9 @@ defmodule Ampule.RegexFuzzTest do
 
     # What the comparison would say of a matcher that found something else.
     assert same({:ok, 1}, {:ok, 2}) == {:differs, {:ok, 1}, {:ok, 2}}
+    assert ended({:ok, :same, 12}) == :same
+    assert ended(:timeout) == :timeout
+    assert told({"a", "", "b"}, :memory_limit) == ~S|{{"a", "", "b"}, :memory_limit}|
     assert ours(~S|Regex.run(~r/a/, "b")|) == {:ok, nil}
     assert elixir(~S|Regex.run(~r/a/, "ab")|) == {:ok, ["a"]}
     assert elixir(~S|Regex.run(~r/a/, 1)|) == {:raised, FunctionClauseError}

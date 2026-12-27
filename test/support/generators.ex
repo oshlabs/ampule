@@ -1047,7 +1047,11 @@ defmodule Ampule.Test.Generators do
       :bits_signed,
       :bits_little,
       :bits_point,
-      :bits_sized
+      :bits_sized,
+      :bits_made_little,
+      :bits_made_point,
+      :access_missing,
+      :long_keys
     ] ++ call_value(context)
   end
 
@@ -1985,6 +1989,26 @@ defmodule Ampule.Test.Generators do
     end)
   end
 
+  # A number that is written with its lowest byte first, and a character that
+  # is made from a number.
+  defp shape(:bits_made_little, _kind, depth, context) do
+    low = "v#{depth}"
+    high = "w#{depth}"
+
+    map(of_kind(:int, depth, context), fn number ->
+      "(#{low} = #{number}\n<<#{low}, #{high}>> = <<#{low}::little-size(16)>>\n" <>
+        "#{low} + #{high} * 256)"
+    end)
+  end
+
+  defp shape(:bits_made_point, _kind, depth, context) do
+    name = "v#{depth}"
+
+    map(of_kind(:int, depth, context), fn number ->
+      "(#{name} = rem(abs(#{number}), 2000) + 48\nbyte_size(<<#{name}::utf8>>))"
+    end)
+  end
+
   # ---- the same, for values that they fail for
 
   defp shape(:head_of_any, _kind, depth, context),
@@ -2350,6 +2374,38 @@ defmodule Ampule.Test.Generators do
 
   defp shape(:same_map, _kind, depth, context),
     do: two(:map, :map, depth, context, &"(#{&1} == #{&2})")
+
+  # A key that a map does not have, read with [].
+  defp shape(:access_missing, _kind, depth, context) do
+    name = "v#{depth}"
+
+    two(:map, :int, depth, context, fn map, otherwise ->
+      "(#{name} = #{map}\n#{name}[:missing] || #{name}[\"a key that no map has\"] || #{otherwise})"
+    end)
+  end
+
+  # A map of 70 long keys that is read, changed and matched in each way that
+  # the language has. A look into a large map with a long key has a price of
+  # its own (design 9.9), and this is where the scripts pay it.
+  defp shape(:long_keys, _kind, depth, context) do
+    map = "v#{depth}"
+    key = "w#{depth}"
+
+    two(:int, :int, depth, context, fn number, other ->
+      String.trim_trailing("""
+      (#{map} = Map.new(1..70, fn n -> {"a long key with the number " <> Integer.to_string(n), n} end)
+      #{key} = "a long key with the number " <> Integer.to_string(rem(abs(#{number}), 80))
+      #{map} = Map.put(#{map}, "another long key", #{other})
+      #{map} = %{#{map} | "another long key" => 1 + Map.fetch!(#{map}, "another long key")}
+      #{map} = Map.delete(#{map}, "a long key with the number 3")
+      case #{map} do
+        %{^#{key} => found} when is_map_key(#{map}, #{key}) -> found + #{map}["another long key"]
+        large when large.a_name_that_no_map_has == 1 -> 0
+        _ -> map_size(#{map}) + Map.get(#{map}, #{key}, 0)
+      end)
+      """)
+    end)
+  end
 
   # ---- what fails for some values
 

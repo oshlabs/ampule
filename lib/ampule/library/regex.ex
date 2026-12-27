@@ -388,7 +388,9 @@ defmodule Ampule.Library.Regex do
       )
       when is_binary(text) and is_binary(name) and is_integer(parts) and parts >= 0 and
              is_boolean(trim) do
-    with {:ok, _count, cost} <- found(regex, text, matches, name, limits, :regex_split, arguments) do
+    with {:ok, count, cost} <- found(regex, text, matches, name, limits, :regex_split, arguments),
+         # There is one piece more than there are matches.
+         :ok <- Tools.room(count + 1, name, limits) do
       # An empty text is one empty piece, whatever the pattern finds in it.
       pieces =
         cond do
@@ -426,10 +428,15 @@ defmodule Ampule.Library.Regex do
         limits
       )
       when is_binary(text) and is_binary(replacement) and is_binary(name) do
-    with {:ok, parts} <- template(replacement, name, limits),
+    # Reading the replacement is work for every byte of it, so that is asked
+    # for before it is read.
+    reading = bsr(byte_size(replacement), 1)
+
+    with :ok <- Tools.work(name, reading, limits),
+         {:ok, parts} <- template(replacement, name, limits),
          {:ok, count, cost} <-
            found(regex, text, matches, name, limits, :regex_replace, arguments),
-         work = cost + count * (length(parts) + 1) + bsr(byte_size(replacement), 3),
+         work = cost + count * (length(parts) + 1) + reading,
          :ok <- Tools.work(name, work, limits),
          size = byte_size(text) - taken(matches, 0) + filled(matches, parts, 0),
          :ok <- Tools.fits(size, limits) do

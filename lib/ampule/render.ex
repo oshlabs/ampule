@@ -3,7 +3,9 @@ defmodule Ampule.Render do
   # Text for a value of a script, for a person to read.
   #
   # The text is never much longer than the budget, and making it never costs
-  # more than about that many steps, whatever the value is. Reports use nothing
+  # more than about that many steps, whatever the value is: what is looked at
+  # without being shown is a number of parts at each level, and there are 16
+  # levels at the most. Reports use nothing
   # else to show a value: Elixir's inspect is bounded by default as well, but one
   # option makes it walk through everything, and a report must not depend on
   # nobody ever passing that option.
@@ -20,6 +22,11 @@ defmodule Ampule.Render do
   alias Ampule.Pattern
   alias Ampule.Symbol
 
+  # How deep the parts of a value are shown: "..." stands for what is deeper.
+  # Every level has work that makes no text, such as putting the keys of a
+  # small map in order, so the levels have a number.
+  @deep 16
+
   @doc ~S"""
   The value as text of about `budget` characters at most. `shared` is what the
   dialect shares with its scripts, as `Ampule.Dialect.shared/1` gives it.
@@ -27,12 +34,13 @@ defmodule Ampule.Render do
   @spec text(term, pos_integer, Exposed.shared()) :: String.t()
   def text(value, budget \\ 80, shared \\ %{})
       when is_integer(budget) and budget > 0 and is_map(shared) do
-    {iodata, _left} = render(value, budget, shared)
+    {iodata, _left} = render(value, budget, {shared, @deep})
     IO.iodata_to_binary(iodata)
   end
 
   # The second part of what comes back is the room that is left. -1 says that
-  # the text was cut.
+  # the text was cut. The third argument is what the dialect shares, and how
+  # many levels of parts can still be shown.
   defp render(value, left, _shared) when is_integer(value),
     do: cut(Integer.to_string(value), left)
 
@@ -60,35 +68,41 @@ defmodule Ampule.Render do
   end
 
   defp render([], left, _shared), do: cut("[]", left)
+  defp render({}, left, _shared), do: cut("{}", left)
 
-  defp render(value, left, shared) when is_list(value) do
+  defp render(value, left, _shared) when is_plain_map(value) and map_size(value) == 0,
+    do: cut("%{}", left)
+
+  defp render(value, left, {shared, deep}) when is_list(value) and deep > 0 do
+    within = {shared, deep - 1}
+
     if keywords?(value, left),
-      do: sequence("[", value, "]", left, &entry(&1, &2, shared)),
-      else: sequence("[", value, "]", left, &render(&1, &2, shared))
+      do: sequence("[", value, "]", left, &pair(&1, &2, within)),
+      else: sequence("[", value, "]", left, &render(&1, &2, within))
   end
 
-  defp render(value, left, shared) when is_tuple(value) do
-    # No more elements are taken out than there is room to show.
-    shown = min(tuple_size(value), left)
+  defp render(value, left, {shared, deep}) when is_tuple(value) and deep > 0 do
+    # No more elements are taken out than there is room to show: each of them
+    # takes three characters at the least.
+    shown = min(tuple_size(value), div(left, 3) + 1)
     elements = for index <- 1..shown//1, do: :erlang.element(index, value)
     more = if shown < tuple_size(value), do: [:more], else: []
-    sequence("{", elements ++ more, "}", left, &render(&1, &2, shared))
+    sequence("{", elements ++ more, "}", left, &render(&1, &2, {shared, deep - 1}))
   end
 
-  defp render(value, left, shared) when is_plain_map(value) do
+  defp render(value, left, {shared, deep}) when is_plain_map(value) and deep > 0 do
     # A small map is shown in the order of its keys. A large one is not put in
     # order for that: only its first entries are shown, as the map hands them out.
-    iterator =
+    {pairs, more} =
       if map_size(value) <= 32,
-        do: :maps.iterator(value, :ordered),
-        else: :maps.iterator(value)
+        do: {value |> :maps.to_list() |> in_order(), []},
+        else: first_entries(:maps.next(:maps.iterator(value)), left, [])
 
-    {pairs, more} = first_entries(:maps.next(iterator), left, [])
-    sequence("%{", pairs ++ more, "}", left, &entry(&1, &2, shared))
+    sequence("%{", pairs ++ more, "}", left, &entry(&1, &2, {shared, deep - 1}))
   end
 
   # A struct of the host, with the fields that a script can read.
-  defp render(value, left, shared) when is_exposed(value) do
+  defp render(value, left, {shared, deep}) when is_exposed(value) and deep > 0 do
     module = :erlang.map_get(:__struct__, value)
     name = if is_atom(module), do: inspect(module), else: "?"
 
@@ -97,7 +111,7 @@ defmodule Ampule.Render do
         pairs =
           for key <- readable, is_map_key(value, key), do: {key, :erlang.map_get(key, value)}
 
-        sequence("%" <> name <> "{", pairs, "}", left, &entry(&1, &2, shared))
+        sequence("%" <> name <> "{", pairs, "}", left, &entry(&1, &2, {shared, deep - 1}))
 
       # Without what its dialect says about it, a struct shows its name.
       nil ->
@@ -122,6 +136,10 @@ defmodule Ampule.Render do
   defp render(%Range{first: first, last: last, step: step}, left, _shared)
        when is_integer(first) and is_integer(last) and is_integer(step),
        do: cut("#{first}..#{last}//#{step}", left)
+
+  # Parts that are too deep in a value to be shown.
+  defp render(value, left, {_shared, 0}) when is_list(value) or is_tuple(value) or is_map(value),
+    do: cut("...", left)
 
   defp render(_value, left, _shared), do: cut("#Value", left)
 
@@ -174,6 +192,21 @@ defmodule Ampule.Render do
 
   defp entry(other, left, shared), do: render(other, left, shared)
 
+  # name: value in a list of pairs, with a name that is not a plain one in
+  # quotes, as Elixir shows it.
+  defp pair({key, value} = pair, left, shared) do
+    case name(key) do
+      nil ->
+        render(pair, left, shared)
+
+      name ->
+        shown = if plain?(name), do: name, else: inspect(name)
+        after_key([shown, ": "], value, left - byte_size(shown) - 2, shared)
+    end
+  end
+
+  defp pair(other, left, shared), do: render(other, left, shared)
+
   defp after_key(key_text, _value, left, _shared) when left <= 0, do: {[key_text, "..."], -1}
 
   defp after_key(key_text, value, left, shared) do
@@ -181,23 +214,55 @@ defmodule Ampule.Render do
     {[key_text, text], left}
   end
 
-  defp key_text(key) when is_atom(key) and not is_boolean(key) and not is_nil(key),
-    do: plain_name(Atom.to_string(key))
+  defp key_text(key) do
+    case name(key) do
+      nil -> nil
+      name -> if plain?(name), do: name
+    end
+  end
 
-  defp key_text(%Symbol{name: name}) when is_binary(name), do: plain_name(name)
-  defp key_text(_key), do: nil
+  # The name of an atom, in either of its forms. true, false and nil are not
+  # names here: they are shown as themselves.
+  defp name(key) when is_atom(key) and not is_boolean(key) and not is_nil(key),
+    do: Atom.to_string(key)
 
-  defp plain_name(name), do: if(plain?(name), do: name)
+  defp name(%Symbol{name: name}) when is_binary(name), do: name
+  defp name(_key), do: nil
 
-  # A list of pairs whose first parts are names is shown as [name: value]. Only
-  # the start of the list is looked at: as much of it as could be shown.
+  # A list of pairs whose first parts are atoms is shown as [name: value]. Only
+  # the start of the list is looked at, as much of it as could be shown, and
+  # the names are not read for it: every level of a value is looked at like
+  # this, whether there is room to show it or not.
   defp keywords?(list, room), do: keywords?(list, div(room, 4) + 1, true)
 
   defp keywords?([{key, _value} | rest], room, _first?) when room > 0,
-    do: key_text(key) != nil and keywords?(rest, room - 1, false)
+    do: named?(key) and keywords?(rest, room - 1, false)
 
   defp keywords?([], _room, first?), do: not first?
   defp keywords?(_rest, room, _first?), do: room <= 0
+
+  defp named?(key) when is_atom(key), do: not is_boolean(key) and not is_nil(key)
+  defp named?(%Symbol{name: name}), do: is_binary(name)
+  defp named?(_key), do: false
+
+  # The entries of a small map come in the order of their keys, but for the
+  # atoms of the BEAM among the keys: those come in the order in which the
+  # BEAM came to know them, which is not the same from one day to the next.
+  # They are put in the order of their names, in the places that atoms have.
+  # Nothing but atoms is compared for that, and comparing two of them costs
+  # little: the BEAM would compare two long texts in full.
+  defp in_order(entries) do
+    case for {key, _value} = entry <- entries, is_atom(key), do: entry do
+      [_first, _second | _more] = atoms -> refill(entries, :lists.keysort(1, atoms))
+      _one_or_none -> entries
+    end
+  end
+
+  defp refill([{key, _value} | rest], [next | sorted]) when is_atom(key),
+    do: [next | refill(rest, sorted)]
+
+  defp refill([entry | rest], sorted), do: [entry | refill(rest, sorted)]
+  defp refill([], _sorted), do: []
 
   defp first_entries(:none, _room, pairs), do: {Enum.reverse(pairs), []}
   defp first_entries(_next, room, pairs) when room <= 0, do: {Enum.reverse(pairs), [:more]}

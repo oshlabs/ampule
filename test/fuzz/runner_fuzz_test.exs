@@ -98,8 +98,8 @@ defmodule Ampule.RunnerFuzzTest do
             timeout: 60_000
           )
 
-        assert {:ok, :kept, _micros} = outcome,
-               "with limits #{inspect(limits)}, reports after #{hd(slices)} steps, #{grants} " <>
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} with limits #{inspect(limits)}, reports after #{hd(slices)} steps, #{grants} " <>
                  "grants and the moves #{inspect(moves, limit: 40, printable_limit: 100)}, " <>
                  "this script:\n\n" <> shown(script)
       end
@@ -120,8 +120,8 @@ defmodule Ampule.RunnerFuzzTest do
             timeout: 60_000
           )
 
-        assert {:ok, :kept, _micros} = outcome,
-               "with limits #{inspect(limits)}, reports after #{hd(slices)} steps, #{grants} " <>
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} with limits #{inspect(limits)}, reports after #{hd(slices)} steps, #{grants} " <>
                  "grants, block #{pick} and the moves " <>
                  "#{inspect(moves, limit: 40, printable_limit: 100)}, this script:\n\n" <>
                  shown(script)

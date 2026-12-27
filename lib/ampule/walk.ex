@@ -70,6 +70,103 @@ defmodule Ampule.Walk do
   def key_cost(%Symbol{name: name}) when is_binary(name), do: bsr(byte_size(name), 4)
   def key_cost(_key), do: 0
 
+  # The largest whole number of one word of the machine.
+  @word 0xFFFFFFFFFFFFFFFF
+
+  @doc ~S"""
+  Whether a key is one that a map can be made slow with.
+
+  A map of the BEAM finds a key in a few moves as long as its keys hash
+  differently. Its hash is the same in every VM and has no secret in it, and
+  texts can be written that all hash the same, as many as somebody wants: sixteen
+  bytes are enough to steer both halves of what the hash works with. A map keeps
+  such keys in one row, and looks through that row for each of them.
+
+  That needs a key that fills more than one word of the machine. A whole number
+  of 64 bits, a float, an atom and a text of 8 bytes at most go into the hash as
+  one word, and for those only a search through 2^64 values finds keys that
+  hash the same.
+  """
+  defguard is_long_key(key)
+           when (is_binary(key) and byte_size(key) > 8) or
+                  (is_integer(key) and (key > @word or key < -@word)) or
+                  (is_map(key) and is_map_key(key, :__struct__) and
+                     :erlang.map_get(:__struct__, key) == Symbol and
+                     is_binary(:erlang.map_get(:name, key)) and
+                     byte_size(:erlang.map_get(:name, key)) > 8)
+
+  @doc ~S"""
+  What looking a key up in a map of that many entries costs beyond a step, and
+  what putting it there or taking it out costs.
+
+  It is `key_cost/1` for a key that fits in a word of the machine, and in a map
+  of less than 64 entries. A longer key in a larger map costs what the map has
+  to do when all of its keys hash the same (see `is_long_key/1`): it compares the
+  key with each of them. That is a step for every 16 entries, and as much again
+  for every 512 bytes of the key, since two texts are compared as far as they
+  are the same. Measured, a map compares a key of 16 bytes with 16 others in
+  about 130 ns, and one of a kilobyte with 16 others that start the same in
+  about 520 ns.
+  """
+  @spec key_cost(term, non_neg_integer) :: non_neg_integer
+  def key_cost(key, entries) when is_integer(entries) and entries < 64, do: key_cost(key)
+
+  def key_cost(key, entries) when is_binary(key) and byte_size(key) > 8,
+    do: bsr(byte_size(key), 4) + crowd(entries, byte_size(key))
+
+  def key_cost(%Symbol{name: name}, entries) when is_binary(name) and byte_size(name) > 8,
+    do: bsr(byte_size(name), 4) + crowd(entries, byte_size(name))
+
+  def key_cost(key, entries) when is_integer(key) and (key > @word or key < -@word),
+    do: crowd(entries, 0)
+
+  def key_cost(key, _entries), do: key_cost(key)
+
+  defp crowd(entries, bytes), do: bsr(entries, 4) + bsr(entries * bytes, 13)
+
+  @doc ~S"""
+  What putting a key into a map costs beyond a step, whether the map has the
+  key or not: what `key_cost/2` says for the bytes of the key, twice what it
+  says for the entries of the map, and more for the 33rd key of a map.
+
+  A map that is changed is looked through as for a look, and the keys that
+  were looked through are copied: measured, that takes twice as long.
+
+  The BEAM keeps a map of up to 32 entries as a row of keys in their order, and
+  a larger one as a tree by the hashes of its keys. So with its 33rd key a map
+  is made anew, for which every key is hashed, and that costs what
+  `remake_cost/1` says.
+  """
+  @spec put_cost(term, map) :: non_neg_integer
+  def put_cost(key, map) when map_size(map) == 32 and not is_map_key(map, key),
+    do: key_cost(key) + remake_cost(map)
+
+  def put_cost(key, map) when is_map(map), do: change_cost(key, map_size(map))
+
+  @doc ~S"""
+  What taking a key out of a map costs beyond a step: what putting it there
+  costs (see `put_cost/2`), and more when the map has 33 entries and goes back
+  to 32. Then the BEAM makes it anew as a row, for which it compares the keys
+  with each other.
+  """
+  @spec delete_cost(term, map) :: non_neg_integer
+  def delete_cost(key, map) when map_size(map) == 33 and is_map_key(map, key),
+    do: key_cost(key) + remake_cost(map)
+
+  def delete_cost(key, map) when is_map(map), do: change_cost(key, map_size(map))
+
+  defp change_cost(key, entries), do: 2 * key_cost(key, entries) - key_cost(key)
+
+  @doc ~S"""
+  What it costs when the BEAM makes a map anew in its other form: a step for
+  every key, and what `key_cost/1` says for each of them. It goes through the
+  keys of the map, so it is for a map of few entries, or for one that the
+  caller goes through anyway.
+  """
+  @spec remake_cost(map) :: non_neg_integer
+  def remake_cost(map) when is_map(map),
+    do: :maps.fold(fn key, _value, cost -> cost + 1 + key_cost(key) end, 0, map)
+
   @doc ~S"""
   Compares two values, looking at `parts` parts at most.
 
@@ -107,7 +204,7 @@ defmodule Ampule.Walk do
   # equal variables.
   def equal(%Function{} = a, %Function{} = b, left, mode) do
     if a.index == b.index and map_size(a.env) == map_size(b.env),
-      do: equal_entries(:maps.next(:maps.iterator(a.env)), b.env, left - 1, mode),
+      do: equal_entries(first_entry(a.env), first_entry(b.env), left - 1, mode),
       else: {false, left - 1}
   end
 
@@ -132,7 +229,7 @@ defmodule Ampule.Walk do
   def equal(a, b, left, mode)
       when (is_plain_map(a) and is_plain_map(b)) or (is_exposed(a) and is_exposed(b)) do
     if map_size(a) == map_size(b),
-      do: equal_entries(:maps.next(:maps.iterator(a)), b, left - 1, mode),
+      do: equal_entries(first_entry(a), first_entry(b), left - 1, mode),
       else: {false, left - 1}
   end
 
@@ -161,21 +258,21 @@ defmodule Ampule.Walk do
     end
   end
 
-  # The entries of one map against another map of the same size. A key is looked
-  # up as it is: 1 and 1.0 are two keys, as in Elixir.
-  defp equal_entries(:none, _other, left, _mode), do: {true, left}
+  # The entries of two maps of the same size, side by side. Two maps with the
+  # same keys hand their entries out in the same order: the BEAM keeps a map in
+  # one form for the keys that it has, whichever way it came to have them, and
+  # its own == goes by that. So no key is looked up in the other map, which a
+  # map with keys that hash the same would make slow (see is_long_key/1). A key
+  # is compared as it is: 1 and 1.0 are two keys, as in Elixir.
+  defp first_entry(map), do: :maps.next(:maps.iterator(map))
+
+  defp equal_entries(:none, :none, left, _mode), do: {true, left}
   defp equal_entries(_next, _other, left, _mode) when left <= 0, do: :over
 
-  defp equal_entries({key, value, iterator}, other, left, mode) do
-    case other do
-      %{^key => other_value} ->
-        case equal(value, other_value, left - 1 - key_cost(key), mode) do
-          {true, left} -> equal_entries(:maps.next(iterator), other, left, mode)
-          stop -> stop
-        end
-
-      _missing ->
-        {false, left - 1}
+  defp equal_entries({key, value, iterator}, {other_key, other_value, other_iterator}, left, mode) do
+    with {true, left} <- equal(key, other_key, left, :strict),
+         {true, left} <- equal(value, other_value, left, mode) do
+      equal_entries(:maps.next(iterator), :maps.next(other_iterator), left, mode)
     end
   end
 

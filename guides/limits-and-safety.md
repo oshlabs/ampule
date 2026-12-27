@@ -86,6 +86,25 @@ sum(100_000)
     variables there: n = 90001
 ```
 
+### Maps with long keys
+
+A look into a map costs a step, with one exception that is worth knowing. The BEAM finds a key
+by a hash of it, and keys can be written that all have the same hash: a map of 10,000 of them is
+gone through entry by entry on every look. Ampule cannot see whether the keys of a map are of
+that kind, so it charges a look by what it would cost if they were. In a map of 64 entries or
+more, a key that is a text of more than 8 bytes costs a step for every 16 entries of the map,
+and putting a value there costs twice that. Numbers, atoms of the vocabulary and short texts
+cannot be made like that, and cost one step in a map of any size.
+
+For a script this means: fill a large map of names in one go, with `Map.new/1`, `Map.new/2`,
+`Enum.group_by/2` or by writing it out, and not with `Map.put/3` in a loop. Made in one go, a
+map of 10,000 names costs some 60,000 steps. Filled one by one it costs 6 million. The page of
+`Ampule.Library.Map` has the numbers.
+
+A map of your own code is not protected by this. If a command keeps a map whose keys come from
+scripts, somebody can give it keys that make every look slow, as in any Elixir program. Give
+such a map a bound on its size, or keys that you make yourself.
+
 ## Memory
 
 Memory is limited in two layers, and both are needed.
@@ -155,9 +174,16 @@ Ampule.compile(source, MyApp.Rules, limits: [run_steps: 10_000])
 Ampule.run(program, limits: [run_steps: 500_000])
 ```
 
+A few bounds are fixed, or follow from these. One call of the library makes or copies 65,536
+elements at the most with the default limits. A list of texts to look for, as `String.split/2`,
+`String.replace/3` and `String.contains?/2` take one, has 1,024 bytes together. `inspect/1`
+shows 16 levels of a value that is nested, and "..." for what lies deeper. A regular expression
+is written in 256 bytes.
+
 The limits follow the question of how much one run may cost you. On the machine where this page
 was written, the million steps of the default took between 2 and 55 milliseconds, by what a
-script did with them. For memory, the functions of the library need room for a moment while
+script did with them, and up to 190 for a script whose keys were made to be slow (see *Maps
+with long keys* above). For memory, the functions of the library need room for a moment while
 they work, 28 MB in the largest case that was measured with the default limits, which is why a
 runner gives its worker 64 MB.
 
@@ -255,7 +281,7 @@ which run with every build.
   putting it into an SQL statement, a shell command, a file path or a URL needs the care of any
   input from outside.
 - A command is quick and gives its parameters ranges. A table or a cache that is keyed by values
-  of scripts has a bound.
+  of scripts has a bound, and so has a map (see *Maps with long keys* above).
 - Effects have quotas where they cost something, and can be performed twice without harm.
 - Snapshots are kept out of the reach of script authors, or are signed.
 
@@ -267,5 +293,9 @@ which run with every build.
 - **Native code that never yields cannot be stopped,** not by the runner and not by anything
   else in the VM.
 - **It is not a proof.** While Ampule was built, random scripts kept finding mistakes in code
-  that had been written with care. The fuzz tests are part of the product for that reason, and
-  a review by somebody outside comes before a first release.
+  that had been written with care, and reading the library function by function found more that
+  the scripts had not. The fuzz tests are part of the product for that reason, and a review by
+  somebody outside comes before a first release. That review has not been done yet.
+
+The [threat model](threat-model.md) goes through all of this threat by threat: what a script
+author can try, what stops it, which test holds that, and what is left.

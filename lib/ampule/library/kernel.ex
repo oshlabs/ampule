@@ -37,11 +37,11 @@ defmodule Ampule.Library.Kernel do
      [{"to_string(42)", ~S|"42"|}, {"to_string(:ok)", ~S|"ok"|}, {"to_string(nil)", ~S|""|}],
      "1 for every 16 bytes, and for a whole number what `Integer.to_string/1` costs"},
     {:native, "inspect(value)",
-     "A value as a script writes it, as text. A value that takes more than about 1,000 characters is cut, and the text says so with `...`.",
+     "A value as a script writes it, as text. A value that takes more than about 1,000 characters is cut, and so is what lies more than 16 lists, tuples or maps deep: the text says so with `...`.",
      [
        {~S|inspect(%{name: "ada", tags: [:a, :b]})|, ~S|"%{name: \"ada\", tags: [:a, :b]}"|},
        {~S|inspect("a text")|, ~S|"\"a text\""|}
-     ], "1 for every 4 bytes of the result"},
+     ], "1 for every 2 bytes of the result"},
     {:script, "then(value, function)",
      "Calls a function with a value, and gives what the function gives. It lets a function value stand in a chain of `|>`.",
      [{"21 |> then(fn n -> n * 2 end)", "42"}]}
@@ -131,7 +131,7 @@ defmodule Ampule.Library.Kernel do
 
   def show(:inspect, [value], shared, _limits) do
     text = Render.text(value, @shown, shared)
-    {:ok, text, bsr(byte_size(text), 2)}
+    {:ok, text, 1 + bsr(byte_size(text), 1)}
   end
 
   def show(function, arguments, _shared, _limits),
