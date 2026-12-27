@@ -271,18 +271,12 @@ defmodule Ampule.Program do
     all = Tuple.to_list(nodes)
     nodes = Enum.take(all, script_nodes)
     functions = functions |> Tuple.to_list() |> Enum.take(script_functions)
-    made = for {:fn, index, _arity, _kept} <- nodes, uniq: true, do: index
+    made = :lists.usort(for {:fn, index, _arity, _kept} <- nodes, do: index)
     clauses = clauses(nodes, functions)
 
     patterns =
       for({:match, pattern, _value} <- nodes, do: pattern) ++
         for {patterns, _guard, _body} <- clauses, pattern <- List.wrap(patterns), do: pattern
-
-    # Function 0 is the main flow. The others are those of def and of fn, the
-    # blocks, the handlers and the functions of the modules.
-    in_modules = modules |> Enum.map(&elem(&1, 1)) |> Enum.sum()
-    starts = 1 + length(blocks) + length(handlers)
-    defined = length(functions) - starts - length(made) - in_modules
 
     in_guards =
       Enum.reduce(clauses, [], fn {_patterns, guard, _body}, found -> read_by(guard, found) end)
@@ -293,7 +287,7 @@ defmodule Ampule.Program do
       features:
         features(nodes, patterns, %{
           fn: made != [],
-          def: defined > 0,
+          def: defined?(nodes, made, layout),
           import: modules != [],
           regex: regex?(nodes, called)
         }),
@@ -307,6 +301,35 @@ defmodule Ampule.Program do
     }
   end
 
+  # Whether the script has a function of def. Function 0 is the main flow. The
+  # others are those of def and of fn, the blocks, the handlers and the
+  # functions of the modules. They are told apart by their numbers. A function
+  # of fn is one that a function value names and no call does: a script calls
+  # it through the value. Counting the functions and taking the others off is
+  # not enough for a stored program, where a function value can name a
+  # function of def, or a function of a module, which was then taken off twice.
+  defp defined?(nodes, made, {_nodes, script_functions, _names, blocks, handlers, modules}) do
+    starts =
+      [0] ++
+        for({_name, _key, index} <- blocks, do: index) ++
+        for({_event, index} <- handlers, do: index)
+
+    in_modules = for {first, size} <- modules, index <- first..(first + size - 1)//1, do: index
+
+    named =
+      for {:call, index, _arguments, _tail?} <- nodes, index < script_functions, do: index
+
+    of_fn = :ordsets.subtract(made, :lists.usort(named))
+
+    defined =
+      :ordsets.subtract(
+        :lists.seq(0, script_functions - 1),
+        :lists.usort(starts ++ in_modules ++ of_fn)
+      )
+
+    defined != []
+  end
+
   # The module Regex and the operator =~, which is a function of that module,
   # work on what ~r writes, so they are a use of the same feature.
   defp regex?(nodes, called) do
@@ -315,10 +338,15 @@ defmodule Ampule.Program do
   end
 
   # The features that the code of the script uses, in the order of the list of
-  # all of them.
+  # all of them. A cond is made of ifs, and of the node that ends the run when
+  # none of its conditions is true, which nothing else makes.
   defp features(nodes, patterns, functions) do
     for {feature, true} <- [
-          if: Enum.any?(nodes, &match?({:if, _condition, _then, _otherwise}, &1)),
+          if:
+            Enum.any?(nodes, fn node ->
+              match?({:if, _condition, _then, _otherwise}, node) or
+                node == {:fail, :no_cond_clause}
+            end),
           case: Enum.any?(nodes, &match?({:case, _subject, _clauses}, &1)),
           with: Enum.any?(nodes, &match?({:with, _steps, _body, _clauses}, &1)),
           fn: functions.fn,

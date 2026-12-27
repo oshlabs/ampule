@@ -360,6 +360,91 @@ defmodule Ampule.StoredProgramTest do
                {:error, {:missing, [{:effect, "pick", 1}]}}
     end
 
+    test "is refused for a function of its own without def, whatever else names the function" do
+      only_fn = %Dialect{features: [:fn]}
+      refused = {:error, {:missing, [feature: :def]}}
+
+      # f(5) with f as function 1, as "def f(x), do: x" and "f(5)" give it.
+      nodes = [{:lit, 5}, {:call, 1, [0], false}, {:var, 0}]
+      functions = [{0, [{[], nil, 1}]}, {1, [{[{:pvar, 0}], nil, 2}]}]
+      assert Program.load(made(nodes, functions: functions), only_fn) == refused
+
+      # The same with a function value that names f. The functions were
+      # counted, and f passed for the function of that value.
+      nodes = nodes ++ [{:fn, 1, 1, []}, {:seq, {3, 1}}]
+      functions = [{0, [{[], nil, 4}]}, {1, [{[{:pvar, 0}], nil, 2}]}]
+      stored = made(nodes, functions: functions)
+
+      assert Program.load(stored, only_fn) == refused
+      assert {:ok, program} = Program.load(stored, %Dialect{features: [:fn, :def]})
+      assert program.needs.features == [:fn, :def]
+      assert {:done, 5, _run} = Ampule.run(program)
+
+      # A function that a value names and no call is one of fn.
+      nodes = [{:lit, 5}, {:var, 0}, {:fn, 1, 1, []}, {:apply, 2, [0], false}]
+      functions = [{0, [{[], nil, 3}]}, {1, [{[{:pvar, 0}], nil, 1}]}]
+
+      assert {:ok, program} = Program.load(made(nodes, functions: functions), only_fn)
+      assert program.needs.features == [:fn]
+      assert {:done, 5, _run} = Ampule.run(program)
+
+      # f(5) again, with f as function 2, behind the one function of a module.
+      # The function value names the function of the module. That one was
+      # taken off the count twice, as a function of a module and as one of fn.
+      nodes = [{:lit, 5}, {:call, 2, [0], false}, {:var, 0}, {:var, 0}, {:fn, 1, 1, []}]
+      nodes = nodes ++ [{:seq, {4, 1}}]
+      clause = fn body -> [{[{:pvar, 0}], nil, body}] end
+      functions = [{0, [{[], nil, 5}]}, {1, clause.(2)}, {1, clause.(3)}]
+
+      debug = %{
+        places: List.to_tuple(List.duplicate({1, 1}, 6)),
+        owners: {0, 0, 1, 2, 0, 0},
+        labels: {"the main flow", "Shop.double/1", "f/1"},
+        spaces: {0, 1, 2},
+        units: {0, 1, 0},
+        slots: %{}
+      }
+
+      code = {List.to_tuple(nodes), List.to_tuple(functions), {6, 3, [], [], [], [{1, 1}]}}
+      stored = stored({"made.amp", code, debug, [{"Shop", nil, <<0::256>>}]})
+
+      assert Program.load(stored, %Dialect{features: [:fn, :import]}) == refused
+      assert {:ok, program} = Program.load(stored, %Dialect{features: [:fn, :def, :import]})
+      assert program.needs.features == [:fn, :def, :import]
+      assert {:done, 5, _run} = Ampule.run(program)
+    end
+
+    test "is refused for every feature that one of its nodes is a use of" do
+      all = Dialect.features()
+
+      # The smallest programs with a use of each feature that leaves a node.
+      # |> leaves none: a |> f() is the code of f(a).
+      for {feature, nodes, functions} <- [
+            {:if, [{:lit, true}, {:lit, 1}, {:lit, 2}, {:if, 0, 1, 2}], nil},
+            # What ends a cond when none of its conditions is true.
+            {:if, [{:fail, :no_cond_clause}], nil},
+            {:case, [{:lit, 1}, {:lit, 2}, {:case, 0, [{:pany, nil, 1}]}], nil},
+            {:with, [{:lit, 1}, {:lit, 2}, {:with, {{:pany, nil, 0}}, 1, nil}], nil},
+            {:fn, [{:lit, 1}, {:fn, 1, 0, []}], [{0, [{[], nil, 1}]}, {0, [{[], nil, 0}]}]},
+            {:def, [{:call, 1, [], false}, {:lit, 1}],
+             [{0, [{[], nil, 0}]}, {0, [{[], nil, 1}]}]},
+            {:raise, [{:lit, "no"}, {:op1, :raise, 0}], nil},
+            {:regex, [{:regex, "a", ""}], nil},
+            {:bits, [{:lit, 1}, {:bits, [0], [{:integer, nil, :big}]}], nil},
+            {:bits,
+             [{:lit, "x"}, {:match, {:pbits, [{{:pvar, 0}, :integer, nil, :big, false}]}, 0}],
+             nil}
+          ] do
+        stored = if functions, do: made(nodes, functions: functions), else: made(nodes)
+
+        assert {feature, Program.load(stored, %Dialect{features: all -- [feature]})} ==
+                 {feature, {:error, {:missing, [feature: feature]}}}
+
+        assert {:ok, program} = Program.load(stored, %Dialect{features: [feature]})
+        assert program.needs.features == [feature]
+      end
+    end
+
     test "is refused for an atom where scripts cannot make up atoms" do
       stored = Program.dump(compile!("x = %{loud: 1}\n[x.loud, :silent, :ok, nil]"))
 
