@@ -62,7 +62,7 @@ defmodule Ampule.StorageFuzzTest do
                 answers <- integer(0..3),
                 pick <- integer(0..3),
                 event <- event(),
-                changes <- Mutate.changes(),
+                changes <- Mutate.changes(:run),
                 flips <- flips(),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(60) do
@@ -84,7 +84,7 @@ defmodule Ampule.StorageFuzzTest do
 
     property "a stored program#{words} that was changed is refused or is a program (seed #{seed})" do
       check all script <- Generators.built(unquote(scripts)),
-                changes <- Mutate.changes(),
+                changes <- Mutate.changes(:program),
                 flips <- flips(),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(60) do
@@ -99,6 +99,32 @@ defmodule Ampule.StorageFuzzTest do
         assert match?({:ok, :kept, _micros}, outcome),
                "#{Fuzz.broken(outcome)} with the changes #{inspect(changes, limit: 30)} and the bits #{inspect(flips)}, " <>
                  "this script:\n\n" <> shown(script)
+      end
+    end
+
+    property "a stored run#{words} with an atom that its writer chose is refused, whether the VM has the atom or not (seed #{seed})" do
+      check all script <- Generators.built(unquote(scripts)),
+                limits <- Generators.limits(),
+                steps <- integer(1..3_000),
+                answers <- integer(0..3),
+                pick <- integer(0..3),
+                event <- event(),
+                place <- integer(0..5_000),
+                initial_seed: unquote(seed),
+                max_runs: Fuzz.runs(30) do
+        start = {dialect(unquote(dialect)), pick, limits, steps, answers, event}
+
+        outcome =
+          Fuzz.guarded(fn -> rules_of_an_atom_in_a_run(script, start, place) end,
+            max_heap_bytes: 64 * 1024 * 1024,
+            timeout: 20_000
+          )
+
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} with the atom in place #{place}, limits #{inspect(limits)}, " <>
+                 "block #{pick}, a first call of #{steps} steps, #{answers} answers, " <>
+                 "the event #{inspect(event, limit: 20, printable_limit: 100)}, this script:\n\n" <>
+                 shown(script)
       end
     end
 
@@ -323,7 +349,7 @@ defmodule Ampule.StorageFuzzTest do
     <<"AMPP", 1, hash::binary, :erlang.term_to_binary(content, minor_version: 2)::binary>>
   end
 
-  # A stored program with one atom more, in a place that is counted like the
+  # What is stored with one atom more, in a place that is counted like the
   # places of Ampule.Test.Mutate. The name of the atom is written into the
   # binary by hand, as a stranger writes it: once it is the name of an atom
   # that every VM has, and once a name that is no atom. The refusal is the
@@ -336,25 +362,45 @@ defmodule Ampule.StorageFuzzTest do
       {:ok, program} ->
         <<"AMPP", 1, hash::binary-size(32), body::binary>> = Program.dump(program)
 
-        content =
-          Mutate.change(:erlang.binary_to_term(body), [{:put, place, :a_name_in_this_place}])
-
-        body = :erlang.term_to_binary(content, minor_version: 2)
-        fresh = "an_atom_that_#{System.unique_integer([:positive])}_nobody_made"
-        refused = {:error, {:damaged, "it has an atom that no program holds"}}
-
-        load = fn name ->
-          Program.load(<<"AMPP", 1, hash::binary, named(body, name)::binary>>, dialect)
-        end
-
-        Fuzz.first_broken([
-          {"the name of an atom of the VM was not refused as an atom that no program holds",
-           fn -> load.("erlang") != refused end},
-          {"a name that is no atom was not refused as an atom that no program holds",
-           fn -> load.(fresh) != refused end},
-          {"a name in a stored program became an atom", fn -> atom?(fresh) end}
-        ])
+        an_atom(body, place, "it has an atom that no program holds", fn body ->
+          Program.load(<<"AMPP", 1, hash::binary, body::binary>>, dialect)
+        end)
     end
+  end
+
+  defp rules_of_an_atom_in_a_run(
+         script,
+         {dialect, _pick, _limits, _steps, _answers, _event} = start,
+         place
+       ) do
+    with {:ok, program} <- compiled(script, dialect),
+         {kind, _what, run} when kind in [:waiting, :paused] <- stop(program, start),
+         {:ok, <<"AMPR", 1, 0, hash::binary-size(32), body::binary>>} <- Ampule.dump(run) do
+      an_atom(body, place, "it has an atom that no run holds", fn body ->
+        Ampule.load(<<"AMPR", 1, 0, hash::binary, body::binary>>, program)
+      end)
+    else
+      # The script does not compile, the run has ended, or it holds too much
+      # to be stored where it is paused.
+      _nothing_to_store -> :kept
+    end
+  end
+
+  defp an_atom(body, place, why, load) do
+    content =
+      Mutate.change(:erlang.binary_to_term(body), [{:put, place, :a_name_in_this_place}])
+
+    body = :erlang.term_to_binary(content, minor_version: 2)
+    fresh = "an_atom_that_#{System.unique_integer([:positive])}_nobody_made"
+    refused = {:error, {:damaged, why}}
+
+    Fuzz.first_broken([
+      {"the name of an atom of the VM was not refused with: " <> why,
+       fn -> load.(named(body, "erlang")) != refused end},
+      {"a name that is no atom was not refused with: " <> why,
+       fn -> load.(named(body, fresh)) != refused end},
+      {"a name in what was stored became an atom", fn -> atom?(fresh) end}
+    ])
   end
 
   # The binary with a name where the atom :a_name_in_this_place is written.

@@ -400,7 +400,7 @@ defmodule Ampule.StructStorageTest do
             {&{String.duplicate("A", 300), &1}, "a struct has no name"},
             {fn fields -> {:s, "SIP.URI", [elem(hd(fields), 0)]} end,
              "a struct has a field without a value"},
-            {fn _fields -> {:s, "SIP.URI", :fields} end,
+            {fn _fields -> {:s, "SIP.URI", "fields"} end,
              "it holds something that a script cannot hold"}
           ] do
         assert with_uri(change) == {:error, {:damaged, why}}

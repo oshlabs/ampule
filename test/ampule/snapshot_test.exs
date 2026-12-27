@@ -58,6 +58,15 @@ defmodule Ampule.SnapshotTest do
 
   defp forge(snapshot, change), do: forged(snapshot, change.(state(snapshot)))
 
+  # A snapshot with a name where the atom :a_name_in_this_place is written. The
+  # name is put into the binary by hand, as a stranger writes it: it need not
+  # be an atom of this VM, and the test does not make it one.
+  defp named(snapshot, name) do
+    place = Atom.to_string(:a_name_in_this_place)
+    [before, rest] = :binary.split(snapshot, <<119, byte_size(place), place::binary>>)
+    <<before::binary, 119, byte_size(name), name::binary, rest::binary>>
+  end
+
   # Calls a function of Ampule in a way that its spec does not allow.
   defp misuse(function, arguments), do: apply(Ampule, function, arguments)
 
@@ -517,7 +526,7 @@ defmodule Ampule.SnapshotTest do
       assert work < 500_000
 
       # Such a value is dropped whatever it is, also when no script can hold it.
-      odd = forge(snapshot, &put_elem(&1, 5, elem(&1, 5) ++ ["gone", self()]))
+      odd = forge(snapshot, &put_elem(&1, 5, elem(&1, 5) ++ ["gone", {1, 2}]))
       assert Ampule.load(odd, program) == {:ok, run}
     end
 
@@ -607,12 +616,109 @@ defmodule Ampule.SnapshotTest do
             {<<head::binary, body::binary, 0>>, "there are bytes after its end"},
             {<<head::binary, :erlang.term_to_binary(state(snapshot), compressed: 9)::binary>>,
              "it is compressed"},
-            {<<head::binary, 131, 119, byte_size(name), name::binary>>, "it cannot be decoded"}
+            {<<head::binary, 131, 119, byte_size(name), name::binary>>,
+             "it has an atom that no run holds"}
           ] do
         assert Ampule.load(changed, program) == {:error, {:damaged, why}}
       end
 
       assert_raise ArgumentError, fn -> String.to_existing_atom(name) end
+    end
+
+    test "refuses an atom that no run holds with the same words, whether the VM knows it or not",
+         %{snapshot: snapshot, program: program} do
+      refused = {:error, {:damaged, "it has an atom that no run holds"}}
+
+      # An atom of every VM, the name of a module of the host, and a name that
+      # is no atom.
+      fresh = "an_atom_that_#{System.unique_integer([:positive])}_nobody_made"
+      names = ["erlang", "Elixir.Ampule.Test.Toolbox", fresh]
+
+      here = :a_name_in_this_place
+      machine = fn change -> fn state -> put_elem(state, 6, change.(elem(state, 6))) end end
+
+      # Where the name stands: it is the whole, the limits, a counter, the
+      # name of an effect, a name of the context, the value of a name that the
+      # dialect declares and of one that it does not, where the run stands,
+      # its node, an argument of the request, a variable and its value, a
+      # frame and the kind of a frame, and the name of an atom of the script.
+      places = [
+        fn _state -> here end,
+        &put_elem(&1, 0, here),
+        &put_elem(&1, 1, here),
+        &put_elem(&1, 3, [{here, 1}]),
+        &put_elem(&1, 5, [here, 3]),
+        &put_elem(&1, 5, ["level", here]),
+        &put_elem(&1, 5, elem(&1, 5) ++ ["gone", here]),
+        machine.(&put_elem(&1, 0, here)),
+        machine.(&put_elem(&1, 1, here)),
+        machine.(&put_elem(&1, 2, [here])),
+        machine.(&put_elem(&1, 3, [here, 1])),
+        machine.(&put_elem(&1, 3, [0, here])),
+        machine.(&put_elem(&1, 3, [0, {:t, [1, {:m, [{:a, here}, 2]}]}])),
+        machine.(&put_elem(&1, 4, elem(&1, 4) ++ [here])),
+        machine.(&put_elem(&1, 4, elem(&1, 4) ++ [{here, 1}]))
+      ]
+
+      for {place, at} <- Enum.with_index(places), name <- names do
+        changed = named(forge(snapshot, place), name)
+        assert {at, name, Ampule.load(changed, program)} == {at, name, refused}
+      end
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(fresh) end
+    end
+
+    # In version 0.1.0 the VM read the binary first. A name that is an atom
+    # went on to the checks, and one in the value of a name of the context that
+    # the dialect does not declare was dropped with that value: the run was
+    # loaded. A name that is no atom could not be decoded. So a load told
+    # whoever wrote the snapshot which atoms the VM has.
+    test "refuses the name of an atom where it stands, before the VM reads the binary", %{
+      snapshot: snapshot,
+      program: program
+    } do
+      <<head::binary-size(38), _body::binary>> = snapshot
+      fresh = "an_atom_that_#{System.unique_integer([:positive])}_nobody_made"
+
+      # A tuple of the name and of a byte that is no term. The VM cannot decode
+      # it, whatever the name is: the name is refused before the VM reads it.
+      for name <- ["erlang", fresh] do
+        body = <<131, 104, 2, 119, byte_size(name), name::binary, 255>>
+
+        assert {name, Ampule.load(<<head::binary, body::binary>>, program)} ==
+                 {name, {:error, {:damaged, "it has an atom that no run holds"}}}
+      end
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(fresh) end
+    end
+
+    test "refuses what is not a number, a text, an atom, a tuple, a list or a map", %{
+      snapshot: snapshot,
+      program: program
+    } do
+      # The variable x, which is the first one.
+      value = fn value ->
+        fn state ->
+          wait = elem(state, 6)
+          [slot, _x | rest] = elem(wait, 3)
+          put_elem(state, 6, put_elem(wait, 3, [slot, value | rest]))
+        end
+      end
+
+      # A process and a reference have the name of a node in them, and a
+      # function the name of a module: the VM reads them when it has an atom
+      # of that name, and not without.
+      for odd <- [self(), make_ref(), &System.halt/0, fn -> :ok end, <<1::3>>] do
+        assert {odd, Ampule.load(forge(snapshot, value.(odd)), program)} ==
+                 {odd, {:error, {:damaged, "it cannot be decoded"}}}
+      end
+
+      # An atom of the host is written as its name, and so is the name of a
+      # struct: an atom that stands there as it is was not written by Ampule.
+      for odd <- [:gold, :ok, %Symbol{name: "x"}, {:a, :gold}, URI.parse("sip:ada@example.com")] do
+        assert {odd, Ampule.load(forge(snapshot, value.(odd)), program)} ==
+                 {odd, {:error, {:damaged, "it has an atom that no run holds"}}}
+      end
     end
 
     test "says what is wrong with a state that is none", %{snapshot: snapshot, program: program} do
@@ -629,9 +735,9 @@ defmodule Ampule.SnapshotTest do
       many = List.duplicate(1, 60_000)
 
       for {change, why} <- [
-            {fn _state -> :nope end, "it is not the state of a run"},
+            {fn _state -> "nope" end, "it is not the state of a run"},
             {fn state -> Tuple.delete_at(state, 0) end, "it is not the state of a run"},
-            {limits.(fn _limits -> :nope end), "the limits are not limits"},
+            {limits.(fn _limits -> "nope" end), "the limits are not limits"},
             {limits.(&Tuple.delete_at(&1, 0)), "the limits are not limits"},
             {limits.(&put_elem(&1, 1, 0)), "a limit is not a limit"},
             {limits.(&put_elem(&1, 3, -5)), "a limit is not a limit"},
@@ -640,8 +746,8 @@ defmodule Ampule.SnapshotTest do
             {limits.(&put_elem(&1, 1, Integer.pow(2, 70))), "a limit is not a limit"},
             {&put_elem(&1, 1, -1), "the steps are not a count"},
             {&put_elem(&1, 1, "many"), "the steps are not a count"},
-            {&put_elem(&1, 2, :none), "the steps that are owed are not a count"},
-            {&put_elem(&1, 3, :none),
+            {&put_elem(&1, 2, "none"), "the steps that are owed are not a count"},
+            {&put_elem(&1, 3, "none"),
              "an effect that was asked for is not an effect of the dialect with a count"},
             {&put_elem(&1, 3, [{"nope", 1}]),
              "an effect that was asked for is not an effect of the dialect with a count"},
@@ -653,17 +759,17 @@ defmodule Ampule.SnapshotTest do
              "the run waits for an effect that it has not asked for"},
             {&put_elem(&1, 4, [{"ask", 1}, {"shout", 2}]),
              "a quota is not an effect of the dialect with a count"},
-            {&put_elem(&1, 5, :none), "the context is not names with values"},
+            {&put_elem(&1, 5, "none"), "the context is not names with values"},
             {&put_elem(&1, 5, ["level"]), "the context is not names with values"},
-            {&put_elem(&1, 5, [:level, 3]), "the context is not names with values"},
+            {&put_elem(&1, 5, [:a, 3]), "the context is not names with values"},
             {&put_elem(&1, 5, ["level", 3, "level", 4]), "the context has a name twice"},
             {&put_elem(&1, 5, ["level", 11]),
              "the context has a value for @level that is not of its type"},
-            {&put_elem(&1, 5, ["level", self()]), "it holds something that a script cannot hold"},
+            {&put_elem(&1, 5, ["level", {1, 2}]), "it holds something that a script cannot hold"},
             {&put_elem(&1, 5, ["user", "ada"]),
              "the context has no value for @level, which the program reads"},
-            {machine.(fn _wait -> :nope end), "it does not say where the run stands"},
-            {machine.(&put_elem(&1, 0, :stop)), "it does not say where the run stands"},
+            {machine.(fn _wait -> "nope" end), "it does not say where the run stands"},
+            {machine.(&put_elem(&1, 0, :seq)), "it does not say where the run stands"},
             {machine.(&put_elem(&1, 1, 9_999)), "it names a node that the program does not have"},
             {machine.(&put_elem(&1, 1, -1)), "it names a node that the program does not have"},
             {machine.(&put_elem(&1, 1, 0)), "it names a node that is not a call of an effect"},
@@ -673,18 +779,18 @@ defmodule Ampule.SnapshotTest do
              "the arguments of the request are not what the effect declares"},
             {machine.(&put_elem(&1, 2, ["who?", "more"])),
              "the arguments of the request are not what the effect declares"},
-            {machine.(&put_elem(&1, 2, :none)), "a list of values is not a list"},
-            {variables.(fn _variables -> :none end), "the variables are not slots with values"},
+            {machine.(&put_elem(&1, 2, "none")), "a list of values is not a list"},
+            {variables.(fn _variables -> "none" end), "the variables are not slots with values"},
             {variables.(fn variables -> variables ++ [7] end),
              "the variables are not slots with values"},
-            {variables.(fn [_slot | rest] -> [:x | rest] end),
+            {variables.(fn [_slot | rest] -> ["x" | rest] end),
              "the variables are not slots with values"},
             {variables.(fn [slot, x | _rest] -> [slot, x, slot, x] end),
              "the variables are not slots with values"},
-            {frames.(fn _frames -> :none end), "the continuation is not a list of frames"},
-            {frames.(fn frames -> frames ++ [:none] end),
+            {frames.(fn _frames -> "none" end), "the continuation is not a list of frames"},
+            {frames.(fn frames -> frames ++ ["none"] end),
              "the continuation has something that is not a frame"},
-            {frames.(fn frames -> frames ++ [{:jump, 1}] end),
+            {frames.(fn frames -> frames ++ [{:eval, 1}] end),
              "the continuation has something that is not a frame"},
             {frames.(fn frames -> frames ++ [{:if, 0}] end), "a frame does not fit its node"},
             {frames.(fn frames -> frames ++ [{:if, 9_999}] end),
@@ -697,18 +803,14 @@ defmodule Ampule.SnapshotTest do
              end), "a frame has more values than its node has parts"},
             {frames.(fn [{:build, id, values} | rest] -> [{:args, id, values} | rest] end),
              "a frame does not fit its node"},
-            {value.(self()), "it holds something that a script cannot hold"},
-            {value.(make_ref()), "it holds something that a script cannot hold"},
-            {value.(&System.halt/0), "it holds something that a script cannot hold"},
-            {value.(:gold), "it holds something that a script cannot hold"},
+            {value.(:eval), "it holds something that a script cannot hold"},
             {value.({1, 2}), "it holds something that a script cannot hold"},
             {value.(%{1 => 2}), "it holds something that a script cannot hold"},
             {value.([1 | 2]), "it holds something that a script cannot hold"},
-            {value.(<<1::3>>), "it holds something that a script cannot hold"},
             {value.({:a, <<255>>}), "an atom has no name"},
             {value.({:a, String.duplicate("x", 256)}), "an atom has no name"},
-            {value.({:a, :gold}), "an atom has no name"},
-            {value.({:t, :none}), "a list of values is not a list"},
+            {value.({:a, :eval}), "an atom has no name"},
+            {value.({:t, "none"}), "a list of values is not a list"},
             {value.({:m, [1]}), "a map is not keys with values"},
             {value.({:m, [1, 2, 1, 3]}), "a map has a key twice"},
             {value.({:m, [[1], 2]}), "a map has a key that is not a number, an atom or a text"},
@@ -764,8 +866,9 @@ defmodule Ampule.SnapshotTest do
             {machine.(&put_elem(&1, 4, [])), nobody},
             {machine.(&put_elem(&1, 4, tl(elem(&1, 4)))), nobody},
             {machine.(&put_elem(&1, 1, 9_999)), "it names a node that the program does not have"},
-            {machine.(&put_elem(&1, 1, :here)), "it names a node that the program does not have"},
-            {machine.(&put_elem(&1, 2, self())), "it holds something that a script cannot hold"},
+            {machine.(&put_elem(&1, 1, "here")),
+             "it names a node that the program does not have"},
+            {machine.(&put_elem(&1, 2, {1, 2})), "it holds something that a script cannot hold"},
             {machine.(&put_elem(&1, 2, List.duplicate(1, 120_000))),
              "the run holds more parts than its limit"},
             {machine.(&Tuple.delete_at(&1, 2)), "it does not say where the run stands"}
@@ -801,7 +904,7 @@ defmodule Ampule.SnapshotTest do
              "a frame does not fit its node"},
             {frame.(fn {:with, id, _step} -> {:with, id, 4} end),
              "a frame does not fit its node"},
-            {frame.(fn {:with, id, _step} -> {:with, id, :two} end),
+            {frame.(fn {:with, id, _step} -> {:with, id, "two"} end),
              "a frame does not fit its node"},
             {frame.(fn {:with, _id, step} -> {:with, 0, step} end),
              "a frame does not fit its node"},

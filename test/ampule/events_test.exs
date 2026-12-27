@@ -859,7 +859,7 @@ defmodule Ampule.EventsTest do
              "a frame does not fit its node"},
             {last.({:took, handler, wait, [flow_call | flow_call], 0}),
              "a frame does not fit its node"},
-            {last.({:took, handler, wait, :none, 0}), "a frame does not fit its node"},
+            {last.({:took, handler, wait, "none", 0}), "a frame does not fit its node"},
             {last.({:took, handler, wait, [flow_call], -1}),
              "the continuation has something that is not a frame"},
             {last.({:took, handler, wait, [flow_call], 1.5}),

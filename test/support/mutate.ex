@@ -49,19 +49,29 @@ defmodule Ampule.Test.Mutate do
           | {:twice, non_neg_integer}
 
   @doc """
-  One to three changes.
+  One to three changes to what is stored of a run (`:run`) or of a program
+  (`:program`).
 
-  What is put in a place is a small number, a text, one of the atoms and tuples that
-  Ampule writes into what it stores, or a term of `Ampule.Test.Generators.host_term/0`,
-  which can be a process identifier or a function.
+  What is put in a place is a small number, a text, or one of the atoms and tuples
+  that Ampule writes into what it stores of that kind. Now and then it is something
+  that Ampule does not write there: an atom or a tuple of the other kind, or a term of
+  `Ampule.Test.Generators.host_term/0`, which can be a process identifier or a
+  function. An atom that Ampule does not write is refused before anything else is
+  looked at, so most changes are made of what it does write, and reach the checks
+  that come after.
+
+      iex> changes = Ampule.Test.Generators.sample(Ampule.Test.Mutate.changes(:run), 200, 1)
+      iex> Enum.all?(changes, &(length(&1) in 1..3))
+      true
+
   """
-  @spec changes() :: StreamData.t([change, ...])
-  def changes do
+  @spec changes(:run | :program) :: StreamData.t([change, ...])
+  def changes(kind) when kind in [:run, :program] do
     place = integer(0..5_000)
 
     change =
       one_of([
-        map(fixed_list([place, junk()]), fn [at, value] -> {:put, at, value} end),
+        map(fixed_list([place, junk(kind)]), fn [at, value] -> {:put, at, value} end),
         map(fixed_list([place, place]), fn [at, from] -> {:copy, at, from} end),
         map(fixed_list([place, member_of([-2, -1, 1, 2, 7, 1_000_000])]), fn [at, by] ->
           {:add, at, by}
@@ -73,44 +83,33 @@ defmodule Ampule.Test.Mutate do
     list_of(change, min_length: 1, max_length: 3)
   end
 
-  defp junk do
-    one_of([
-      integer(-3..300),
-      member_of([
-        nil,
-        true,
-        false,
-        :ok,
-        :eval,
-        :wait,
-        :cont,
-        :effect,
-        :ret,
-        :seq,
-        :gold,
-        1.5,
-        "",
-        "text",
-        [],
-        {},
-        {:a, "gold"},
-        {:a, "x"},
-        {:t, []},
-        {:m, []},
-        {:m, [1, 2]},
-        {:f, 1, 1, []},
-        :pany,
-        {:pvar, 0},
-        {:lit, 1},
-        {:var, 0},
-        {:atom, "nil"},
-        {1, 1},
-        {"Alpha", nil, ""},
-        "Alpha",
-        Integer.pow(2, 80),
-        -1
-      ]),
-      Generators.host_term()
+  # What both kinds can hold in some place.
+  @plain [nil, true, false, 1.5, "", "text", [], {}, {1, 1}, {"Alpha", nil, ""}, "Alpha"] ++
+           [Integer.pow(2, 80), -1]
+
+  # Atoms and tuples of a stored run: where it stands, frames, and values in
+  # the form in which they are written.
+  @of_a_run [:eval, :wait, :cont, :back, :effect, :ret, :seq, :a, {:a, "gold"}, {:a, "x"}] ++
+              [{:t, []}, {:m, []}, {:m, [1, 2]}, {:f, 1, 1, []}, {:r, 1, 2, 1}, {:x, "a", ""}] ++
+              [{:s, "Alpha", []}, {:if, 0}, {:block, 0}]
+
+  # Atoms and tuples of a stored program: nodes and patterns.
+  @of_a_program [:pany, :lit, :places, {:pvar, 0}, {:lit, 1}, {:var, 0}, {:atom, "nil"}] ++
+                  [{:fail, :no_cond_clause}, {:plit, nil}, {:list, []}, {:seq, [0]}]
+
+  # Atoms that neither kind holds.
+  @of_neither [:ok, :gold]
+
+  defp junk(kind) do
+    {own, other} =
+      if kind == :run, do: {@of_a_run, @of_a_program}, else: {@of_a_program, @of_a_run}
+
+    frequency([
+      {4, integer(-3..300)},
+      {6, member_of(@plain)},
+      {6, member_of(own)},
+      {1, member_of(@of_neither ++ other)},
+      {2, Generators.host_term()}
     ])
   end
 

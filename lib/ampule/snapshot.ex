@@ -33,6 +33,7 @@ defmodule Ampule.Snapshot do
   #     a map                                  {:m, [key, value, ...]}
   #     a function value                       {:f, function, arity, [slot, value, ...]}
   #     a regular expression                   {:x, pattern, modifiers}
+  #     a range                                {:r, first, last, step}
   #     a struct of the host                   {:s, name, [field, value, ...]},
   #                                            with the name of each field as text
   #
@@ -42,8 +43,10 @@ defmodule Ampule.Snapshot do
   # ## Reading
   #
   # A snapshot is text from a stranger until the opposite is shown. Reading
-  # starts with the signature when the host asks for that. Then the state is
-  # decoded with the option :safe, so that no atom is made, and nothing of what
+  # starts with the signature when the host asks for that. Then the binary is
+  # gone through before the VM reads it: it holds no atom but the few that a
+  # stored run is written with (@names), so the VM is never asked whether a
+  # name that a stranger chose is an atom, and no atom is made. Nothing of what
   # comes out is used before it is checked: every node that the state names
   # exists and is of the kind that its frame needs, every value is one that a
   # script can hold, the counters are numbers, and the whole has no more parts
@@ -70,6 +73,7 @@ defmodule Ampule.Snapshot do
   alias Ampule.Program
   alias Ampule.Request
   alias Ampule.Run
+  alias Ampule.Stored
   alias Ampule.Symbol
   alias Ampule.Type
   alias Ampule.Walk
@@ -80,6 +84,19 @@ defmodule Ampule.Snapshot do
   # No counter and no limit of a stored run is as large as this: a counter of
   # a run ends one below it.
   @most Run.most() + 1
+
+  # Every atom that a stored run holds, by its name: nil, true and false, where
+  # the run stands, the kinds of its frames, and the marks of the values that
+  # are written in a form of their own. An atom of a script and an atom of the
+  # host are not among them: each is written as its name, a text.
+  #
+  # decode/1 refuses a binary that has any other atom. So a new state of the
+  # machine, a new kind of frame and a new mark are written here as well.
+  @states [:eval, :effect, :cont, :back, :wait]
+  @frames [:seq, :match, :if, :case, :op1, :op2l, :op2r, :logic, :interp, :build, :field] ++
+            [:args, :cargs, :eargs, :largs, :applyf, :applya, :with, :ret, :block, :took]
+  @marks [:a, :t, :m, :f, :x, :r, :s]
+  @names Map.new([nil, true, false] ++ @states ++ @frames ++ @marks, &{Atom.to_string(&1), &1})
 
   @typedoc "Why a binary is not a run that can be loaded."
   @type refusal ::
@@ -598,13 +615,12 @@ defmodule Ampule.Snapshot do
     {:ok, Run.restore(program, limits, context(context, program, d, limits.value_parts), kept)}
   end
 
-  defp decode(<<131, 80, _rest::binary>>), do: damaged("it is compressed")
-
+  # The VM is not asked whether a name is an atom: see Ampule.Stored for why.
   defp decode(body) do
-    {term, used} = :erlang.binary_to_term(body, [:safe, :used])
-    if used == byte_size(body), do: term, else: damaged("there are bytes after its end")
-  rescue
-    ArgumentError -> damaged("it cannot be decoded")
+    case Stored.read(body, @names, "it has an atom that no run holds") do
+      {:ok, term} -> term
+      {:error, why} -> damaged(why)
+    end
   end
 
   defp shape({_limits, _steps, _debt, _effects, _quotas, _context, _machine} = state), do: state
