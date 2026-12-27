@@ -1055,7 +1055,7 @@ defmodule Ampule.ModulesTest do
       assert {:ok, _program} = refused(with_ranges.([{2, 2}, {4, 1}]))
 
       for ranges <- [
-            [{2, 2}, :nope],
+            [{2, 2}, "nope"],
             [{2, 2}, {4}],
             [{0, 2}, {4, 1}],
             [{2, 2}, {4, -1}],
@@ -1071,7 +1071,7 @@ defmodule Ampule.ModulesTest do
                    {:damaged, "the functions of a script module are not functions of the script"}}}
       end
 
-      assert refused(with_ranges.(:nope)) ==
+      assert refused(with_ranges.("nope")) ==
                {:error, {:damaged, "it does not say where the code of the script ends"}}
 
       assert refused(with_ranges.(List.duplicate({2, 0}, 17))) ==
@@ -1098,16 +1098,16 @@ defmodule Ampule.ModulesTest do
             [b, b],
             modules ++ [{"C", nil, digest}],
             [{"a", nil, digest}, b],
-            [{:A, nil, digest}, b],
+            [{5, nil, digest}, b],
             [{"A.", nil, digest}, b],
             [{String.duplicate("A", 256), nil, digest}, b],
-            [{"A", :file, digest}, b],
+            [{"A", 5, digest}, b],
             [{"A", <<255>>, digest}, b],
             [{"A", nil, binary_part(digest, 0, 31)}, b],
-            [{"A", nil, :digest}, b],
+            [{"A", nil, "digest"}, b],
             [{"A", nil}, b],
-            [:nope, b],
-            :nope,
+            ["nope", b],
+            "nope",
             %{}
           ] do
         assert {changed, refused({file, code, debug, changed})} == {changed, why}
@@ -1134,7 +1134,7 @@ defmodule Ampule.ModulesTest do
             {4, 1, "a function of a script module is not written in that module"},
             {1, 3, "a function is in a script module that is not there"},
             {1, -1, "a function is in a script module that is not there"},
-            {1, :a, "a function is in a script module that is not there"},
+            {1, "a", "a function is in a script module that is not there"},
             {0, 1, "a block or a handler is in a script module"}
           ] do
         assert {at, unit, refused(with_unit.(at, unit))} == {at, unit, {:error, {:damaged, why}}}

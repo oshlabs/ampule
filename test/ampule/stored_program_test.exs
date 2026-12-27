@@ -59,6 +59,16 @@ defmodule Ampule.StoredProgramTest do
     stored({file, change.(code), debug, modules})
   end
 
+  # A stored program with a name where the atom :a_name_in_this_place stands.
+  # The name is written into the binary by hand, as a stranger writes it: it
+  # need not be an atom of the VM. The hash is not looked at before the atoms.
+  defp named(content, name) do
+    place = Atom.to_string(:a_name_in_this_place)
+    body = :erlang.term_to_binary(content, minor_version: 2)
+    [before, rest] = :binary.split(body, <<119, byte_size(place), place::binary>>)
+    <<"AMPP", 1, 0::256, before::binary, 119, byte_size(name), name::binary, rest::binary>>
+  end
+
   defp node_at({nodes, _functions, _main}, kind),
     do: Enum.find_index(Tuple.to_list(nodes), &(elem(&1, 0) == kind))
 
@@ -504,8 +514,9 @@ defmodule Ampule.StoredProgramTest do
             {<<head::binary, body::binary, 0>>, "there are bytes after its end"},
             {<<head::binary, :erlang.term_to_binary(content(stored), compressed: 9)::binary>>,
              "it is compressed"},
-            {<<head::binary, 131, 119, byte_size(name), name::binary>>, "it cannot be decoded"},
-            {<<head::binary, :erlang.term_to_binary(:nope)::binary>>, "it is not a program"},
+            {<<head::binary, 131, 119, byte_size(name), name::binary>>,
+             "it has an atom that no program holds"},
+            {<<head::binary, :erlang.term_to_binary("nope")::binary>>, "it is not a program"},
             {<<head::binary, :erlang.term_to_binary({1, 2})::binary>>, "it is not a program"},
             # The form of a stored program before it had script modules.
             {<<head::binary,
@@ -516,6 +527,124 @@ defmodule Ampule.StoredProgramTest do
       end
 
       assert_raise ArgumentError, fn -> String.to_existing_atom(name) end
+    end
+
+    test "refuses an atom that no program holds with the same words, whether the VM knows it or not",
+         %{stored: stored} do
+      {file, {nodes, functions, layout} = code, debug, modules} = content(stored)
+      refused = {:error, {:damaged, "it has an atom that no program holds"}}
+
+      # An atom of every VM, the name of a module of the host, and a name that
+      # is no atom.
+      fresh = "an_atom_that_#{System.unique_integer([:positive])}_nobody_made"
+      names = ["erlang", "Elixir.Ampule.Test.Toolbox", fresh]
+
+      # Where the name stands: it is the name of the file, a value that is
+      # written out, the kind of a node, the code, a key of what reports need,
+      # a script module, and the whole.
+      places = [
+        {:a_name_in_this_place, code, debug, modules},
+        {file, {put_elem(nodes, 0, {:lit, :a_name_in_this_place}), functions, layout}, debug,
+         modules},
+        {file, {put_elem(nodes, 0, {:a_name_in_this_place, 1}), functions, layout}, debug,
+         modules},
+        {file, :a_name_in_this_place, debug, modules},
+        {file, code, Map.put(debug, :a_name_in_this_place, 1), modules},
+        {file, code, debug, [:a_name_in_this_place]},
+        :a_name_in_this_place
+      ]
+
+      for {place, at} <- Enum.with_index(places), name <- names do
+        assert {at, name, Program.load(named(place, name), Toolbox)} == {at, name, refused}
+      end
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(fresh) end
+    end
+
+    test "refuses the name of an atom where it stands, before the VM reads the binary" do
+      fresh = "an_atom_that_#{System.unique_integer([:positive])}_nobody_made"
+
+      # A tuple of the name and of a byte that is no term. The VM cannot decode
+      # it, whatever the name is: the name is refused before the VM reads it.
+      for name <- ["erlang", fresh] do
+        body = <<131, 104, 2, 119, byte_size(name), name::binary, 255>>
+
+        assert {name, Program.load(<<"AMPP", 1, 0::256, body::binary>>, Toolbox)} ==
+                 {name, {:error, {:damaged, "it has an atom that no program holds"}}}
+      end
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(fresh) end
+    end
+
+    test "refuses what is not a number, a text, an atom, a tuple, a list or a map",
+         %{stored: stored} do
+      {file, {nodes, functions, layout}, debug, modules} = content(stored)
+
+      literal = fn value ->
+        {file, {put_elem(nodes, 0, {:lit, value}), functions, layout}, debug, modules}
+      end
+
+      # A process and a reference have the name of a node in them, and a
+      # function the name of a module: the VM reads them when it has an atom
+      # of that name, and not without.
+      for value <- [self(), make_ref(), &System.halt/0, fn -> :ok end, <<1::3>>] do
+        assert {value, Program.load(stored(literal.(value)), Toolbox)} ==
+                 {value, {:error, {:damaged, "it cannot be decoded"}}}
+      end
+
+      # A struct has its name and the names of its fields as atoms.
+      assert Program.load(stored(literal.(%Ampule.Symbol{name: "x"})), Toolbox) ==
+               {:error, {:damaged, "it has an atom that no program holds"}}
+    end
+
+    test "reads every form in which the VM writes what a program is made of" do
+      for term <- [
+            # Whole numbers of one byte, of four bytes, and larger ones.
+            0,
+            255,
+            256,
+            -1,
+            2_147_483_647,
+            -2_147_483_648,
+            2_147_483_648,
+            Integer.pow(2, 2_000),
+            -Integer.pow(2, 2_100),
+            1.5,
+            -0.0,
+            "",
+            "text",
+            String.duplicate("a", 70_000),
+            # A list of 65,535 bytes at the most is written like a text.
+            [],
+            [1, 2, 3],
+            List.duplicate(7, 65_535),
+            List.duplicate(7, 65_536),
+            [1, 256],
+            [1 | 2],
+            [[], [[]]],
+            {},
+            {1},
+            List.to_tuple(Enum.to_list(1..255)),
+            List.to_tuple(Enum.to_list(1..256)),
+            %{},
+            %{1 => 2},
+            Map.new(1..100, &{&1, {&1}}),
+            nil,
+            true,
+            false,
+            :lit,
+            :no_cond_clause,
+            :!==,
+            {:lit, [%{places: {1.5, "a", [nil | :pany]}}]}
+          ] do
+        assert Verifier.decode(:erlang.term_to_binary(term, minor_version: 2)) == {:ok, term}
+      end
+
+      # The name of an atom is in UTF-8, as Ampule writes it, with its length
+      # in one byte or in two, and in no older form.
+      assert Verifier.decode(<<131, 118, 0, 3, "lit">>) == {:ok, :lit}
+      assert Verifier.decode(<<131, 115, 3, "lit">>) == {:error, "it cannot be decoded"}
+      assert Verifier.decode(<<131, 100, 0, 3, "lit">>) == {:error, "it cannot be decoded"}
     end
 
     test "refuses code that is not the code of its hash", %{stored: stored} do
@@ -534,7 +663,9 @@ defmodule Ampule.StoredProgramTest do
     test "refuses a name of the file that is no text", %{stored: stored} do
       {_file, code, debug, modules} = content(stored)
 
-      for file <- [:file, 5, <<255>>, ["a"], String.duplicate("a", 4097)] do
+      # true is an atom that a stored program holds. Any other is refused before
+      # the name of the file is looked at.
+      for file <- [true, 5, <<255>>, ["a"], String.duplicate("a", 4097)] do
         assert Program.load(stored({file, code, debug, modules}), Toolbox) ==
                  {:error, {:damaged, "the name of its file is not text"}}
       end
@@ -569,8 +700,10 @@ defmodule Ampule.StoredProgramTest do
         fn {nodes, functions, layout} -> {nodes, functions, put_elem(layout, at, value)} end
       end
 
+      # What is wrong is written with a text, a number or an atom of the code:
+      # any other atom is refused before the code is looked at.
       for {change, why} <- [
-            {fn _code -> :nope end, "it is not code"},
+            {fn _code -> "nope" end, "it is not code"},
             {fn {nodes, functions, _library} -> {nodes, functions, 0} end,
              "it does not say where the code of the script ends"},
             {fn {nodes, functions, layout} -> {nodes, functions, put_elem(layout, 0, -1)} end,
@@ -583,30 +716,30 @@ defmodule Ampule.StoredProgramTest do
             {fn {nodes, functions, {count, script, names, _blocks, _handlers, _modules}} ->
                {nodes, functions, {count, script, names}}
              end, "it does not say where the code of the script ends"},
-            {fn {nodes, functions, layout} -> {nodes, functions, put_elem(layout, 3, :nope)} end,
+            {fn {nodes, functions, layout} -> {nodes, functions, put_elem(layout, 3, "nope")} end,
              "it does not say where the code of the script ends"},
-            {layout.(4, [:nope]), "a handler is not an event and a function"},
+            {layout.(4, ["nope"]), "a handler is not an event and a function"},
             {layout.(4, [{"hangup", 0}]), "a block or a handler is not a function of the script"},
-            {layout.(4, [{:hangup, 1}]), "a name is not a name"},
-            {layout.(3, [:nope]), "a block is not a name, a key and a function"},
+            {layout.(4, [{:atom, 1}]), "a name is not a name"},
+            {layout.(3, ["nope"]), "a block is not a name, a key and a function"},
             {layout.(3, [{"route", nil, 10_000}]),
              "a block or a handler is not a function of the script"},
             {layout.(3, [{"route", 1.5, 1}]),
              "the key of a block is not a text, a whole number or an atom"},
-            {layout.(3, [{"route", {:atom, :night}, 1}]), "a name is not a name"},
+            {layout.(3, [{"route", {:atom, :atom}, 1}]), "a name is not a name"},
             {fn {nodes, functions, main} -> {Tuple.to_list(nodes), functions, main} end,
              "it is not code"},
             {fn {nodes, _functions, main} -> {nodes, {}, main} end, "it is not code"},
-            {functions.(&put_elem(&1, 0, :nope)),
+            {functions.(&put_elem(&1, 0, "nope")),
              "the table of functions has something that is not a function"},
             {functions.(&put_elem(&1, 0, {1, [{[:pany], nil, 0}]})),
              "the first function is not a main flow"},
             {functions.(&put_elem(&1, 1, {2, []})), "a function has no clause"},
-            {functions.(&put_elem(&1, 1, {2, [:nope]})),
+            {functions.(&put_elem(&1, 1, {2, ["nope"]})),
              "a function has something that is not a clause"},
             {functions.(&put_elem(&1, 1, {2, [{[:pany], nil, 0}]})),
              "a clause has the wrong number of parameters"},
-            {functions.(&put_elem(&1, 1, {1, [{[:pany], :guard, 0}]})),
+            {functions.(&put_elem(&1, 1, {1, [{[:pany], "guard", 0}]})),
              "a guard has something that is not a test"},
             {functions.(&put_elem(&1, 1, {1, [{[:pany], {:op1, :raise, {:lit, "x"}}, 0}]})),
              "a guard has something that is not a test"},
@@ -616,23 +749,23 @@ defmodule Ampule.StoredProgramTest do
              "a variable is not a number"},
             {functions.(&put_elem(&1, 1, {1, [{[:pany], nil, 99_999}]})),
              "a node names a node that is not there"},
-            {functions.(&put_elem(&1, 1, {1, [{[:nope], nil, 0}]})),
+            {functions.(&put_elem(&1, 1, {1, [{["nope"], nil, 0}]})),
              "it has something that is not a pattern"},
-            {nodes.(&put_elem(&1, 0, :nope)), "it has something that is not a node"},
-            {nodes.(&put_elem(&1, 0, {:jump, 1})), "it has something that is not a node"},
-            {nodes.(&put_elem(&1, 0, {:lit, :gold})),
+            {nodes.(&put_elem(&1, 0, "nope")), "it has something that is not a node"},
+            {nodes.(&put_elem(&1, 0, {"jump", 1})), "it has something that is not a node"},
+            {nodes.(&put_elem(&1, 0, {:lit, :atom})),
              "a value that is written out is not a number or a text"},
             {nodes.(&put_elem(&1, 0, {:lit, [1]})),
              "a value that is written out is not a number or a text"},
-            {nodes.(&put_elem(&1, 0, {:lit, %Ampule.Symbol{name: "x"}})),
+            {nodes.(&put_elem(&1, 0, {:lit, %{"name" => "x"}})),
              "a value that is written out is not a number or a text"},
-            {nodes.(&put_elem(&1, 0, {:lit, self()})),
+            {nodes.(&put_elem(&1, 0, {:lit, {1}})),
              "a value that is written out is not a number or a text"},
             {nodes.(&put_elem(&1, 0, {:lit, Integer.pow(2, 1_024)})),
              "a whole number is over the limit"},
             {nodes.(&put_elem(&1, 0, {:lit, String.duplicate("x", 1_048_577)})),
              "a text is over the limit"},
-            {node.(:atom, fn _node -> {:atom, :gold} end), "a name is not a name"},
+            {node.(:atom, fn _node -> {:atom, :atom} end), "a name is not a name"},
             {node.(:atom, fn _node -> {:atom, <<255>>} end), "a name is not a name"},
             {node.(:atom, fn _node -> {:atom, "nil"} end),
              "nil, true or false is written as a name"},
@@ -640,7 +773,7 @@ defmodule Ampule.StoredProgramTest do
              "nil, true or false is written as a name"},
             {node.(:var, fn _node -> {:var, -1} end), "a variable is not a number"},
             {node.(:var, fn _node -> {:var, "x"} end), "a variable is not a number"},
-            {node.(:list, fn _node -> {:list, :nope} end),
+            {node.(:list, fn _node -> {:list, "nope"} end),
              "the parts of a node are not a list of nodes"},
             {node.(:list, fn _node -> {:list, [0, 99_999]} end),
              "a node names a node that is not there"},
@@ -650,9 +783,9 @@ defmodule Ampule.StoredProgramTest do
             {node.(:map, fn _node -> {:map, [0, 0, 0]} end), "a map has a key without a value"},
             {node.(:update, fn _node -> {:update, [0]} end), "a changed map has no entries"},
             {node.(:update, fn _node -> {:update, [0, 0]} end), "a changed map has no entries"},
-            {node.(:field, fn {:field, id, _name} -> {:field, id, :age} end),
+            {node.(:field, fn {:field, id, _name} -> {:field, id, :field} end),
              "a name is not a name"},
-            {node.(:match, fn {:match, _pattern, id} -> {:match, {:pvar, :x}, id} end),
+            {node.(:match, fn {:match, _pattern, id} -> {:match, {:pvar, "x"}, id} end),
              "a variable is not a number"},
             {node.(:seq, fn _node -> {:seq, {0}} end), "it has something that is not a node"},
             {node.(:seq, fn _node -> {:seq, [0, 0]} end), "it has something that is not a node"},
@@ -661,13 +794,13 @@ defmodule Ampule.StoredProgramTest do
             {node.(:case, fn {:case, subject, _clauses} -> {:case, subject, []} end),
              "it has something that is not a node"},
             {node.(:case, fn {:case, subject, _clauses} ->
-               {:case, subject, [{:pany, :guard, 0}]}
+               {:case, subject, [{:pany, "guard", 0}]}
              end), "a guard has something that is not a test"},
-            {node.(:case, fn {:case, subject, _clauses} -> {:case, subject, [:nope]} end),
+            {node.(:case, fn {:case, subject, _clauses} -> {:case, subject, ["nope"]} end),
              "it has something that is not a clause"},
-            {node.(:op1, fn {:op1, _operator, id} -> {:op1, :spawn, id} end),
+            {node.(:op1, fn {:op1, _operator, id} -> {:op1, :++, id} end),
              "it has something that is not a node"},
-            {node.(:op2, fn {:op2, _operator, l, r} -> {:op2, :send, l, r} end),
+            {node.(:op2, fn {:op2, _operator, l, r} -> {:op2, :raise, l, r} end),
              "it has something that is not a node"},
             {node.(:op2, fn {:op2, operator, l, _r} -> {:op2, operator, l, 99_999} end),
              "a node names a node that is not there"},
@@ -677,47 +810,47 @@ defmodule Ampule.StoredProgramTest do
              "a call names a function that is not there"},
             {node.(:call, fn {:call, f, ids, tail?} -> {:call, f, [0 | ids], tail?} end),
              "a call has the wrong number of arguments"},
-            {node.(:call, fn {:call, f, ids, _tail?} -> {:call, f, ids, :yes} end),
+            {node.(:call, fn {:call, f, ids, _tail?} -> {:call, f, ids, "yes"} end),
              "it has something that is not a node"},
             {node.(:apply, fn {:apply, _f, ids, tail?} -> {:apply, 99_999, ids, tail?} end),
              "a node names a node that is not there"},
-            {node.(:command, fn {:command, _name, ids} -> {:command, :add, ids} end),
+            {node.(:command, fn {:command, _name, ids} -> {:command, :command, ids} end),
              "a name is not a name"},
-            {node.(:effect, fn {:effect, name, _ids} -> {:effect, name, :nope} end),
+            {node.(:effect, fn {:effect, name, _ids} -> {:effect, name, "nope"} end),
              "the parts of a node are not a list of nodes"},
-            {node.(:context, fn _node -> {:context, :level} end), "a name is not a name"},
+            {node.(:context, fn _node -> {:context, :context} end), "a name is not a name"},
             {node.(:fn, fn {:fn, _f, arity, kept} -> {:fn, 0, arity, kept} end),
              "a call names a function that is not there"},
             {node.(:fn, fn {:fn, f, arity, kept} -> {:fn, f, arity + 1, kept} end),
              "a call has the wrong number of arguments"},
             {node.(:fn, fn {:fn, f, arity, [slot]} -> {:fn, f, arity, [slot, slot]} end),
              "a function value keeps a variable twice"},
-            {node.(:fn, fn {:fn, f, arity, _kept} -> {:fn, f, arity, [:x]} end),
+            {node.(:fn, fn {:fn, f, arity, _kept} -> {:fn, f, arity, ["x"]} end),
              "a variable is not a number"},
             {first.(fn _pattern -> {:pvar, -1} end), "a variable is not a number"},
-            {first.(fn _pattern -> {:plit, :gold} end),
+            {first.(fn _pattern -> {:plit, :atom} end),
              "a value that is written out is not a number or a text"},
             {first.(fn _pattern -> {:patom, "false"} end),
              "nil, true or false is written as a name"},
-            {first.(fn _pattern -> {:psym, "gold"} end),
+            {first.(fn _pattern -> {:atom, "gold"} end),
              "it has something that is not a pattern"},
             {first.(fn _pattern -> {:ptuple, 3, [:pany]} end),
              "it has something that is not a pattern"},
-            {first.(fn _pattern -> {:plist, [:pany], :nope} end),
+            {first.(fn _pattern -> {:plist, [:pany], "nope"} end),
              "it has something that is not a pattern"},
             {first.(fn _pattern -> {:plist, [], :pany} end),
              "a pattern of a list has a rest and no element"},
-            {first.(fn _pattern -> {:pmap, [:nope]} end),
+            {first.(fn _pattern -> {:pmap, ["nope"]} end),
              "a pattern of a map has something that is not an entry"},
             {first.(fn _pattern -> {:pmap, [{{:atom, "nil"}, :pany}]} end),
              "nil, true or false is written as a name"},
-            {first.(fn _pattern -> {:pmap, [{{:pin, :x}, :pany}]} end),
+            {first.(fn _pattern -> {:pmap, [{{:pin, "x"}, :pany}]} end),
              "a variable is not a number"},
             {first.(fn _pattern -> {:pmap, [{[1], :pany}]} end),
              "a value that is written out is not a number or a text"},
-            {first.(fn _pattern -> {:pprefix, :text, :pany} end),
+            {first.(fn _pattern -> {:pprefix, 5, :pany} end),
              "it has something that is not a pattern"},
-            {first.(fn _pattern -> {:pboth, :pany, :nope} end),
+            {first.(fn _pattern -> {:pboth, :pany, "nope"} end),
              "it has something that is not a pattern"}
           ] do
         assert {why, Program.load(forge(stored, change), Toolbox)} ==
@@ -757,12 +890,13 @@ defmodule Ampule.StoredProgramTest do
              "it has something that is not a node"},
             {node.(:with, fn {:with, steps, _body, clauses} -> {:with, steps, 99_999, clauses} end),
              "a node names a node that is not there"},
-            {node.(:with, fn {:with, _steps, body, clauses} -> {:with, {:nope}, body, clauses} end),
-             "it has something that is not a clause"},
+            {node.(:with, fn {:with, _steps, body, clauses} ->
+               {:with, {"nope"}, body, clauses}
+             end), "it has something that is not a clause"},
             {node.(:with, fn {:with, steps, body, _clauses} ->
                {:with, steps, body, [{:pany, nil, 99_999}]}
              end), "a node names a node that is not there"},
-            {node.(:fail, fn _node -> {:fail, :no_match} end),
+            {node.(:fail, fn _node -> {:fail, :match} end),
              "it has something that is not a node"},
             {node.(:fail, fn _node -> {:fail, "no_cond_clause"} end),
              "it has something that is not a node"},
@@ -777,10 +911,10 @@ defmodule Ampule.StoredProgramTest do
             {node.(:bits, fn {:bits, ids, segments} -> {:bits, [0 | ids], segments} end),
              "the segments of <<>> do not fit its parts"},
             {node.(:bits, fn {:bits, ids, [_first | rest]} ->
-               {:bits, ids, [{:float, nil, :big} | rest]}
+               {:bits, ids, [{"float", nil, :big} | rest]}
              end), "a segment of <<>> is not one"},
             {node.(:bits, fn {:bits, ids, [_first | rest]} ->
-               {:bits, ids, [{:integer, nil, :native} | rest]}
+               {:bits, ids, [{:integer, nil, "native"} | rest]}
              end), "a segment of <<>> is not one"},
             {node.(:bits, fn {:bits, ids, [_first | rest]} ->
                {:bits, ids, [{:utf8, 8, :big} | rest]}
@@ -794,11 +928,11 @@ defmodule Ampule.StoredProgramTest do
             {node.(:bits, fn {:bits, ids, [_first | rest]} ->
                {:bits, ids, [{:integer, :dynamic, :big} | rest]}
              end), "the segments of <<>> do not fit its parts"},
-            {node.(:op1, fn {:op1, _operator, id} -> {:op1, :is_pid, id} end),
+            {node.(:op1, fn {:op1, _operator, id} -> {:op1, :is_map_key, id} end),
              "it has something that is not a node"},
-            {node.(:op2, fn {:op2, _operator, l, r} -> {:op2, :=~, l, r} end),
+            {node.(:op2, fn {:op2, _operator, l, r} -> {:op2, :not, l, r} end),
              "it has something that is not a node"},
-            {guard.({:field, {:var, 0}, :size}), "a name is not a name"},
+            {guard.({:field, {:var, 0}, :field}), "a name is not a name"},
             {guard.({:field, {:var, 0}, "nil"}), "nil, true or false is written as a name"},
             {guard.({:field, {:var, -1}, "size"}), "a variable is not a number"},
             {guard.({:field, 0, "size"}), "a guard has something that is not a test"},
@@ -806,21 +940,21 @@ defmodule Ampule.StoredProgramTest do
             {guard.({:tuple, {:lit, 1}}), "a guard has something that is not a test"},
             {guard.({:list, [{:lit, [1]}]}),
              "a value that is written out is not a number or a text"},
-            {guard.({:context, :level}), "a name is not a name"},
+            {guard.({:context, :context}), "a name is not a name"},
             {guard.({:op1, :raise, {:lit, "x"}}), "a guard has something that is not a test"},
             {guard.({:op2, :--, {:list, []}, {:list, []}}),
              "a guard has something that is not a test"},
-            {guard.({:and, {:lit, 1}, :nope}), "a guard has something that is not a test"},
+            {guard.({:and, {:lit, 1}, "nope"}), "a guard has something that is not a test"},
             {guard.({:when, {:lit, 1}, 5}), "a guard has something that is not a test"},
             {guard.({:when, {:call, 1, [], false}, {:lit, 1}}),
              "a guard has something that is not a test"},
-            {pattern.({:pbits, :nope}), "it has something that is not a pattern"},
-            {pattern.({:pbits, [:nope]}), "a segment of <<>> is not one"},
-            {pattern.({:pbits, [{:pany, :float, nil, :big, false}]}),
+            {pattern.({:pbits, "nope"}), "it has something that is not a pattern"},
+            {pattern.({:pbits, ["nope"]}), "a segment of <<>> is not one"},
+            {pattern.({:pbits, [{:pany, "float", nil, :big, false}]}),
              "a segment of <<>> is not one"},
-            {pattern.({:pbits, [{:pany, :integer, nil, :native, false}]}),
+            {pattern.({:pbits, [{:pany, :integer, nil, "native", false}]}),
              "a segment of <<>> is not one"},
-            {pattern.({:pbits, [{:pany, :integer, nil, :big, :yes}]}),
+            {pattern.({:pbits, [{:pany, :integer, nil, :big, "yes"}]}),
              "a segment of <<>> is not one"},
             {pattern.({:pbits, [{:pany, :integer, -1, :big, false}]}),
              "a segment of <<>> is not one"},
@@ -828,7 +962,7 @@ defmodule Ampule.StoredProgramTest do
              "a variable is not a number"},
             {pattern.({:pbits, [{:pany, :integer, {:slot, "x"}, :big, false}]}),
              "a variable is not a number"},
-            {pattern.({:pbits, [{:nope, :integer, 8, :big, false}]}),
+            {pattern.({:pbits, [{"nope", :integer, 8, :big, false}]}),
              "a segment of <<>> is not one"},
             # In a pattern, a segment is a variable, a number or a text.
             {pattern.({:pbits, [{{:patom, "gold"}, :integer, 8, :big, false}]}),
@@ -850,17 +984,17 @@ defmodule Ampule.StoredProgramTest do
       {nodes, functions, _main} = code
 
       for {change, why} <- [
-            {fn _debug -> :nope end, "it has not what error reports need"},
+            {fn _debug -> "nope" end, "it has not what error reports need"},
             {&Map.delete(&1, :units), "it has not what error reports need"},
             {&Map.put(&1, :units, Tuple.to_list(&1.units)), "it has not what error reports need"},
             {&Map.put(&1, :units, Tuple.insert_at(&1.units, 0, 0)),
              "what error reports need does not fit the code"},
             {&Map.put(&1, :units, put_elem(&1.units, 1, 1)),
              "a function is in a script module that is not there"},
-            {&Map.put(&1, :units, put_elem(&1.units, 1, :script)),
+            {&Map.put(&1, :units, put_elem(&1.units, 1, "script")),
              "a function is in a script module that is not there"},
             {&Map.delete(&1, :places), "it has not what error reports need"},
-            {&Map.put(&1, :more, 1), "it has not what error reports need"},
+            {&Map.put(&1, "more", 1), "it has not what error reports need"},
             {&Map.put(&1, :places, Tuple.to_list(&1.places)),
              "it has not what error reports need"},
             {&Map.put(&1, :places, Tuple.insert_at(&1.places, 0, {1, 1})),
@@ -871,13 +1005,13 @@ defmodule Ampule.StoredProgramTest do
              "what error reports need does not fit the code"},
             {&Map.put(&1, :places, put_elem(&1.places, 0, {0, 1})),
              "a place is not a line and a column"},
-            {&Map.put(&1, :places, put_elem(&1.places, 0, :here)),
+            {&Map.put(&1, :places, put_elem(&1.places, 0, "here")),
              "a place is not a line and a column"},
             {&Map.put(&1, :owners, put_elem(&1.owners, 0, tuple_size(functions))),
              "a node is in a function that is not there"},
             {&Map.put(&1, :spaces, put_elem(&1.spaces, 0, -1)),
              "a node is in a function that is not there"},
-            {&Map.put(&1, :labels, put_elem(&1.labels, 0, :main)),
+            {&Map.put(&1, :labels, put_elem(&1.labels, 0, 5)),
              "a name is not text that a report can show"},
             {&Map.put(&1, :labels, put_elem(&1.labels, 0, <<255>>)),
              "a name is not text that a report can show"},
@@ -894,12 +1028,12 @@ defmodule Ampule.StoredProgramTest do
             {&Map.put(&1, :slots, %{0 => [{0, "x\ty", 0, 1}]}),
              "a name is not text that a report can show"},
             {&Map.put(&1, :slots, %{99 => []}), "the names of the variables are not by function"},
-            {&Map.put(&1, :slots, %{0 => :none}),
+            {&Map.put(&1, :slots, %{0 => "none"}),
              "the names of the variables are not by function"},
             {&Map.put(&1, :slots, %{0 => [{0, "x"}]}), "a variable has no name"},
             {&Map.put(&1, :slots, %{0 => [{0, "x", 0, 1}, {1, "y", 0, 1}, {0, "z", 0, 1}]}),
              "a variable has two names"},
-            {&Map.put(&1, :slots, %{0 => [{0, :x, 0, 1}]}),
+            {&Map.put(&1, :slots, %{0 => [{0, 5, 0, 1}]}),
              "a name is not text that a report can show"}
           ] do
         assert {why, Program.load(stored({file, code, change.(debug), modules}), Toolbox)} ==

@@ -545,7 +545,9 @@ defmodule Ampule.Program do
   for `Ampule.compile/3`.
 
   **Loading is a border,** as it is for a stored run. Whatever the binary holds,
-  `load/3` does not raise and makes no atom. The code is checked in full before it is
+  `load/3` does not raise and makes no atom, and a refusal does not tell which atoms
+  the VM has: the name of an atom that no stored program holds is refused with the
+  same words whether the VM knows it or not. The code is checked in full before it is
   used: it is code that the compiler could have made, with no function and no
   expression larger than a script within the limit `:source_bytes` can write it, and
   it is the code that its hash was made of. Then what it uses is looked up in the

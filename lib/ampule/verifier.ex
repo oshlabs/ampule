@@ -52,6 +52,29 @@ defmodule Ampule.Verifier do
   @logic [:and, :or, :andalso, :orelse]
   @most bsl(1, 60)
 
+  # Every atom that a stored program holds, by its name: nil, true and false,
+  # the kinds of its nodes, of its tests and of its patterns, the operators,
+  # the words of a segment of <<>>, and the names of what error reports need.
+  # An atom of a script is not among them: the code has it as its name, a text.
+  #
+  # decode/1 refuses a binary that has any other atom. So a new kind of node,
+  # of pattern or of operator is written here as well.
+  @kinds [:lit, :atom, :regex, :var, :tuple, :list, :interp, :cons, :map, :update, :field] ++
+           [:struct, :restruct, :match, :seq, :if, :case, :with, :fail, :no_cond_clause] ++
+           [:bits, :range, :op1, :op2, :call, :apply, :command, :effect, :lib, :context, :fn]
+  @pattern_kinds [:pany, :pvar, :psame, :ppin, :plit, :patom, :ptuple, :plist, :pmap] ++
+                   [:pstruct, :pprefix, :pboth, :pbits, :pin, :slot, :when]
+  @segment_words [:integer, :binary, :utf8, :big, :little, :dynamic]
+  @report_names [:places, :owners, :labels, :spaces, :units, :slots]
+  @names Map.new(
+           [nil, true, false] ++
+             @kinds ++
+             @pattern_kinds ++
+             @segment_words ++
+             @report_names ++ @operators1 ++ @operators2 ++ @logic,
+           &{Atom.to_string(&1), &1}
+         )
+
   # A name has 255 characters at the most, of 4 bytes each. The name of a
   # function in a report has the name of its module in front, and a few words.
   @name 1020
@@ -65,11 +88,28 @@ defmodule Ampule.Verifier do
   first used knows those atoms once this function runs, and not before: read
   anywhere else, a stored program is refused by a VM that has not compiled or
   loaded a program yet.
+
+  The VM is not asked whether a name is an atom. It would answer for any name
+  that whoever wrote the binary chose, and the refusal, or the time that it
+  takes, would tell which atoms the VM knows: the names of the modules of the
+  host are among them. So the binary is gone through before the VM reads it.
+  The name of an atom that no stored program holds is refused wherever it
+  stands, with the same words whether the VM knows the name or not. What is
+  not a number, a text, an atom, a tuple, a list or a map cannot be decoded: a
+  process, a reference and a function have the name of a node or of a module
+  in them.
   """
   @spec decode(binary) :: {:ok, term} | {:error, String.t()}
   def decode(<<131, 80, _rest::binary>>), do: {:error, "it is compressed"}
 
-  def decode(body) when is_binary(body) do
+  def decode(<<131, term::binary>> = body) do
+    with :ok <- names(term, 1), do: read(body)
+  end
+
+  def decode(body) when is_binary(body), do: {:error, "it cannot be decoded"}
+
+  # What the VM makes of a binary whose atoms are those of a stored program.
+  defp read(body) do
     case :erlang.binary_to_term(body, [:safe, :used]) do
       {term, used} when used == byte_size(body) -> {:ok, term}
       {_term, _used} -> {:error, "there are bytes after its end"}
@@ -77,6 +117,61 @@ defmodule Ampule.Verifier do
   rescue
     ArgumentError -> {:error, "it cannot be decoded"}
   end
+
+  # Goes through the terms that a binary begins with, in the form in which the
+  # VM writes a term, and gives :ok when they are made of what a stored program
+  # is made of, with no atom but those of @names.
+  #
+  # `terms` is the number of terms that are still to come. A tuple, a list
+  # and a map put their elements on it, so nothing is kept for how deep the
+  # terms are inside each other. What comes after the last term is not looked
+  # at: the VM does not read it. Every clause begins with the binary, so that
+  # the VM goes through it in one piece and makes no binary for each step.
+  defp names(<<_rest::binary>>, 0), do: :ok
+
+  # A whole number: of one byte, of four bytes, and larger ones.
+  defp names(<<97, _byte, rest::binary>>, terms), do: names(rest, terms - 1)
+  defp names(<<98, _number::32, rest::binary>>, terms), do: names(rest, terms - 1)
+
+  defp names(<<110, size, _sign, _digits::binary-size(size), rest::binary>>, terms),
+    do: names(rest, terms - 1)
+
+  defp names(<<111, size::32, _sign, _digits::binary-size(size), rest::binary>>, terms),
+    do: names(rest, terms - 1)
+
+  # A float.
+  defp names(<<70, _float::64, rest::binary>>, terms), do: names(rest, terms - 1)
+
+  # A binary, and a list of bytes, which is written like one.
+  defp names(<<109, size::32, _bytes::binary-size(size), rest::binary>>, terms),
+    do: names(rest, terms - 1)
+
+  defp names(<<107, size::16, _bytes::binary-size(size), rest::binary>>, terms),
+    do: names(rest, terms - 1)
+
+  # A tuple, the empty list, a list with what follows its last element, and a
+  # map with a key and a value for each entry.
+  defp names(<<104, size, rest::binary>>, terms), do: names(rest, terms - 1 + size)
+  defp names(<<105, size::32, rest::binary>>, terms), do: names(rest, terms - 1 + size)
+  defp names(<<106, rest::binary>>, terms), do: names(rest, terms - 1)
+  defp names(<<108, size::32, rest::binary>>, terms), do: names(rest, terms + size)
+  defp names(<<116, size::32, rest::binary>>, terms), do: names(rest, terms - 1 + 2 * size)
+
+  # An atom, with the length of its name in one byte or in two. Ampule writes
+  # a name in UTF-8, and so does every VM that is asked for this form.
+  defp names(<<119, size, name::binary-size(size), rest::binary>>, terms) do
+    if is_map_key(@names, name),
+      do: names(rest, terms - 1),
+      else: {:error, "it has an atom that no program holds"}
+  end
+
+  defp names(<<118, size::16, name::binary-size(size), rest::binary>>, terms) do
+    if is_map_key(@names, name),
+      do: names(rest, terms - 1),
+      else: {:error, "it has an atom that no program holds"}
+  end
+
+  defp names(_other, _terms), do: {:error, "it cannot be decoded"}
 
   @doc ~S"""
   Looks at the code and at what error reports need. Gives `:ok`, or what is wrong

@@ -542,10 +542,10 @@ defmodule Ampule.RegularExpressionsTest do
             {{:regex, String.duplicate("a", 300), ""},
              "it has a pattern that Ampule cannot work with"},
             {{:regex, "(a{1000}){1000}", ""}, "it has a pattern that Ampule cannot work with"},
-            {{:regex, :a, ""}, "a pattern is not a text with its modifiers"},
+            {{:regex, 5, ""}, "a pattern is not a text with its modifiers"},
             {{:regex, "a", nil}, "a pattern is not a text with its modifiers"},
             {{:regex, "a"}, "it has something that is not a node"},
-            {{:lit, pattern}, "a value that is written out is not a number or a text"}
+            {{:lit, pattern}, "it has an atom that no program holds"}
           ] do
         stored = forged_program(program, &with_pattern(&1, node))
         assert Program.load(stored, @regex) == {:error, {:damaged, message}}, inspect(node)

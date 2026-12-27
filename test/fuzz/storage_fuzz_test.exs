@@ -99,6 +99,25 @@ defmodule Ampule.StorageFuzzTest do
                  "this script:\n\n" <> shown(script)
       end
     end
+
+    property "a stored program#{words} with an atom that its writer chose is refused, whether the VM has the atom or not (seed #{seed})" do
+      check all script <- Generators.built(unquote(scripts)),
+                place <- integer(0..5_000),
+                initial_seed: unquote(seed),
+                max_runs: Fuzz.runs(30) do
+        dialect = dialect(unquote(dialect))
+
+        outcome =
+          Fuzz.guarded(fn -> rules_of_an_atom(script, dialect, place) end,
+            max_heap_bytes: 64 * 1024 * 1024,
+            timeout: 20_000
+          )
+
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} with the atom in place #{place} of this script:\n\n" <>
+                 shown(script)
+      end
+    end
   end
 
   # A script is a text, or a text with the modules that it is built from.
@@ -300,6 +319,54 @@ defmodule Ampule.StorageFuzzTest do
 
     hash = :crypto.hash(:sha256, :erlang.term_to_binary({1, code}, minor_version: 2))
     <<"AMPP", 1, hash::binary, :erlang.term_to_binary(content, minor_version: 2)::binary>>
+  end
+
+  # A stored program with one atom more, in a place that is counted like the
+  # places of Ampule.Test.Mutate. The name of the atom is written into the
+  # binary by hand, as a stranger writes it: once it is the name of an atom
+  # that every VM has, and once a name that is no atom. The refusal is the
+  # same, so it does not tell which atoms the VM has.
+  defp rules_of_an_atom(script, dialect, place) do
+    case compiled(script, dialect) do
+      {:error, [_diagnostic]} ->
+        :kept
+
+      {:ok, program} ->
+        <<"AMPP", 1, hash::binary-size(32), body::binary>> = Program.dump(program)
+
+        content =
+          Mutate.change(:erlang.binary_to_term(body), [{:put, place, :a_name_in_this_place}])
+
+        body = :erlang.term_to_binary(content, minor_version: 2)
+        fresh = "an_atom_that_#{System.unique_integer([:positive])}_nobody_made"
+        refused = {:error, {:damaged, "it has an atom that no program holds"}}
+
+        load = fn name ->
+          Program.load(<<"AMPP", 1, hash::binary, named(body, name)::binary>>, dialect)
+        end
+
+        Fuzz.first_broken([
+          {"the name of an atom of the VM was not refused as an atom that no program holds",
+           fn -> load.("erlang") != refused end},
+          {"a name that is no atom was not refused as an atom that no program holds",
+           fn -> load.(fresh) != refused end},
+          {"a name in a stored program became an atom", fn -> atom?(fresh) end}
+        ])
+    end
+  end
+
+  # The binary with a name where the atom :a_name_in_this_place is written.
+  defp named(body, name) do
+    place = Atom.to_string(:a_name_in_this_place)
+    [before, rest] = :binary.split(body, <<119, byte_size(place), place::binary>>)
+    <<before::binary, 119, byte_size(name), name::binary, rest::binary>>
+  end
+
+  defp atom?(name) do
+    _atom = String.to_existing_atom(name)
+    true
+  rescue
+    ArgumentError -> false
   end
 
   defp loaded_program(stored, dialect) do
