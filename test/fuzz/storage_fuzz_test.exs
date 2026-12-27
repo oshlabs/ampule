@@ -14,6 +14,7 @@ defmodule Ampule.StorageFuzzTest do
   #   - what it gives is one: its limits are limits, it can be looked at, it
   #     goes on under the rules of the interpreter, and it can be stored again
   #     and comes back the same;
+  #   - a program that it gives is about as large as a copy as it is in memory;
   #   - what was not changed comes back as it was.
   #
   # A run that was made from a changed state can end with the error :internal:
@@ -31,6 +32,7 @@ defmodule Ampule.StorageFuzzTest do
   alias Ampule.Test.Generators
   alias Ampule.Test.Host
   alias Ampule.Test.Mutate
+  alias Ampule.Test.Script
   alias Ampule.Test.Toolbox
 
   doctest Ampule.Test.Mutate
@@ -403,7 +405,10 @@ defmodule Ampule.StorageFuzzTest do
     Fuzz.first_broken([
       {"the program does not come back the same when it is stored again",
        fn -> Program.load(Program.dump(program), dialect) != {:ok, program} end},
-      {"the program does not run as a program", fn -> not runs?(program) end}
+      {"the program does not run as a program", fn -> not runs?(program) end},
+      # A host sends a program, and starts processes with it.
+      {"the program is far larger as a copy than it is in memory",
+       fn -> not Script.light?(program) end}
     ])
   end
 
