@@ -587,10 +587,7 @@ defmodule Ampule.Snapshot do
 
     kept = %{
       machine: machine,
-      # What a run owes it has used, so it owes no more than that. With more,
-      # the calls of the host would pay off steps for ever and the run would
-      # not move.
-      debt: min(count(debt, "the steps that are owed"), steps),
+      debt: owed(count(debt, "the steps that are owed"), steps, limits, program.dialect, most),
       steps: steps,
       effects: effects,
       quotas: counted(quotas, known, "a quota"),
@@ -648,6 +645,32 @@ defmodule Ampule.Snapshot do
 
   defp count(count, _what) when is_integer(count) and count >= 0 and count < @most, do: count
   defp count(_other, what), do: damaged("#{what} are not a count")
+
+  # What a run owes it has used, so it owes no more than that. And it owes what
+  # its last step cost beyond the steps of its call, so a snapshot whose
+  # signature was not checked owes no more than a step can cost, whatever it
+  # says. With more, the calls of the host would pay off steps for a long time
+  # and the run would not move.
+  defp owed(debt, steps, _limits, _dialect, nil), do: min(debt, steps)
+
+  defp owed(debt, steps, limits, dialect, _most),
+    do: debt |> min(steps) |> min(one_step(limits, dialect))
+
+  # What one step of a run costs at the most, and some more, as far as a limit
+  # says. The choice of a clause is held to the parts of two comparisons and
+  # the bytes of a script (design 9.2), and work on a text to its bytes. A
+  # call of a command and a request to the host are held to the parts of what
+  # they are given and of what comes back, and a command costs what its
+  # dialect says on top. Work on a list costs a step for each element, and no
+  # limit says how long a list is: a run with a large budget can owe more than
+  # this for one operation. It is held to this number as well when nobody
+  # signed for it, and then goes on a little sooner than it would have.
+  defp one_step(limits, dialect) do
+    dearest = Enum.reduce(dialect.commands, 0, &max(&1.cost, &2))
+
+    2 * limits.compare_parts + limits.source_bytes + limits.value_bytes +
+      4 * limits.value_parts + dearest
+  end
 
   # The counters of the effects, by the names that the dialect has now.
   defp counted(counts, known, what) when is_list(counts) do

@@ -1075,6 +1075,28 @@ defmodule Ampule.RunnerTest do
       assert_receive {:outcome, ^runner, {:error, error}}, @wait
       assert error.reason == :command_failed
     end
+
+    # A run pays what it owes with the steps of its next calls. The text costs
+    # 60,000 steps, which are 1,200 slices here. The worker pays them with one
+    # call, so the runner hears of one slice, and not of 1,200 that did no work.
+    test "pays the steps that it owes in one call, and not slice by slice" do
+      source = ~S"""
+      ask("go")
+      size = byte_size(String.duplicate("0123456789abcdef", 60_000))
+      ask("done")
+      size
+      """
+
+      {runner, _monitor, _program} = start(source, [effect: fn _request -> :wait end], slice: 50)
+      assert_receive {:effect, ^runner, %Request{id: 1}}, @wait
+      :ok = :sys.statistics(runner, true)
+      assert Runner.reply(runner, 1, "now") == :ok
+      assert_receive {:effect, ^runner, %Request{id: 2}}, @wait
+
+      {:ok, statistics} = :sys.statistics(runner, :get)
+      assert Runner.info(runner).steps > 60_000
+      assert statistics[:messages_in] < 20
+    end
   end
 
   describe "a message to the runner" do

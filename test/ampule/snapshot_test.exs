@@ -953,6 +953,35 @@ defmodule Ampule.SnapshotTest do
       assert calls <= div(loaded.steps, 5) + 20
     end
 
+    test "does not take more owed steps than a step can cost from a snapshot that nobody signed",
+         %{snapshot: snapshot, program: program} do
+      # A run that has used nearly all the steps of the largest budget, and says
+      # that it owes them all. A call of 100,000 steps pays as many, so the host
+      # would call ten thousand million times before the run moves.
+      most = Ampule.Limits.ceiling(:run_steps)
+
+      owing = fn {limits, _steps, _debt, effects, quotas, context, machine} ->
+        {put_elem(limits, 1, most), most - 10_000, most - 10_000, effects, quotas, context,
+         machine}
+      end
+
+      assert {:ok, loaded} = Ampule.load(forge(snapshot, owing), program)
+
+      outcomes =
+        loaded
+        |> Ampule.resume("ada", steps: 100_000)
+        |> Stream.iterate(fn
+          {:paused, :slice, run} -> Ampule.continue(run, steps: 100_000)
+          ended -> ended
+        end)
+        |> Enum.take(1_000)
+
+      # With the limits of the dialect a step costs some two million steps at
+      # the most, which 24 calls pay.
+      assert Enum.count(outcomes, &match?({:paused, :slice, _run}, &1)) < 50
+      assert {:done, ["ada", 3, {1, :gold}], _run} = List.last(outcomes)
+    end
+
     test "takes a run whose limits are smaller than those of its program" do
       source = ~S"""
       large = 1_000_000_000_000

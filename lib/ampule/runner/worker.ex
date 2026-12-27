@@ -123,7 +123,14 @@ defmodule Ampule.Runner.Worker do
     end
   end
 
-  defp go_on(state, run), do: worked(state, Ampule.continue(run, steps: state.slice))
+  # A run pays what it owes with the steps of its next calls (design 8.1). The
+  # worker brings those steps on top of the steps of a slice, in one call. A
+  # call for every slice that is owed would do no work, and would tell the
+  # runner each time that the run goes on.
+  defp go_on(state, run) do
+    {_machine, debt} = Run.kept(run)
+    worked(state, Ampule.continue(run, steps: state.slice + debt))
+  end
 
   defp worked(state, {:paused, :slice, run}) do
     tell(state, {:slice, run.steps, Run.node(run)})
