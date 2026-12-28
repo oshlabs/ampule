@@ -5,14 +5,14 @@ The application defines a small language for its own domain, on top of a base la
 like Elixir. A script can use only what that language offers, gets exact limits on processor time
 and memory, and can be stopped wherever it waits, stored, and continued later.
 
-**Status:** version 0.1.0, the first one. The [design](docs/design.md) says how it is built, and
+**Status:** version 0.2.0. The [design](docs/design.md) says how it is built, and
 the [plan](docs/plan.md) lists the milestones that led to it. The
 [threat model](docs/threat-model.md) says what a hostile script can try and what stops it. Nine
 agents have reviewed the code against it, and nobody from outside the project has yet. An attack
 on version 0.1.0 found a script that ends the VM of a host, and others that take more time and
 memory than their limits allow: section 5 of the threat model has them, and they are mended in
-the code after that version. Until somebody from outside has reviewed Ampule, put scripts of
-hostile strangers on a node of their own.
+version 0.2.0. Until somebody from outside has reviewed Ampule, put scripts of hostile strangers
+on a node of their own.
 
 ## Where to start
 

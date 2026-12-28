@@ -3,12 +3,11 @@
 Ampule exists to run scripts of people whom your application does not trust. This page says what
 it promises about such a script, what the promise rests on, and what stays your part.
 
-Ampule is at version 0.1.0. Nine agents have reviewed it against its threat model, and nobody
-outside of its project has reviewed it yet. An attack on that version then found a script that
-ends the VM of a host, and others that take more time and memory than their limits allow. They
-are mended in the code after version 0.1.0, which has them. Treat the promises below as what the design and its
-tests aim at, and put scripts of hostile strangers on a node of their own until that review has
-happened.
+Ampule is at version 0.2.0. Nine agents have reviewed it against its threat model, and nobody
+outside of its project has reviewed it yet. An attack on version 0.1.0 found a script that ends
+the VM of a host, and others that take more time and memory than their limits allow. They are
+mended in version 0.2.0. Treat the promises below as what the design and its tests aim at, and
+put scripts of hostile strangers on a node of their own until that review has happened.
 
 ## Who is trusted
 
@@ -344,7 +343,7 @@ which run with every build.
   made such a copy when it started. A second script ran for an hour on a million steps, because
   one operation cost none. A third kind was found while those were mended: operations that
   follow each other when calls return, with no look at the steps between them. All of them are
-  mended and have tests, and version 0.1.0 has them. The mend for the third had a mistake of
+  mended in version 0.2.0 and have tests. Version 0.1.0 has the mistakes. The mend for the third had a mistake of
   its own, which a fuzz test found: a run that was given its steps in small calls could end at
   another place than a run that was given them at once.
 
@@ -358,8 +357,8 @@ which run with every build.
   handed a script a process identifier. Sealed values and the door were designed after them.
 
   The fuzz tests are part of the product for that reason. The plan asked for a review by
-  somebody outside before a first version. Version 0.1.0 was made without it, by the decision
-  of the owner of the project, and that review is still wanted.
+  somebody outside before a first version. Versions 0.1.0 and 0.2.0 were made without it, by
+  the decision of the owner of the project, and that review is still wanted.
 
 The [threat model](threat-model.md) goes through all of this threat by threat: what a script
 author can try, what stops it, which test holds that, and what is left.
