@@ -719,31 +719,33 @@ defmodule Ampule.Machine do
   # or in a range, are paid for here: a function adds to such a number or
   # divides by it, and none of them counts that.
   defp library({module, function}, args, env, k, gas, depth, m, id) do
-    {shared, limits} = door(m)
     gas = if wide(m), do: gas - given(args, 0), else: gas
 
-    # The two functions that show a value show a struct of the host as its
-    # dialect says, so they are given what the dialect shares. And a function
-    # that works with a regular expression is given the patterns of the
-    # program: a run holds how a pattern is written, and the program has what
-    # the matcher walks.
-    result =
-      cond do
-        module == Patterns ->
-          Patterns.call(function, args, limits, patterns(m))
-
-        module == Shown and function in [:to_string, :inspect] ->
-          Shown.show(function, args, shared, limits)
-
-        true ->
-          module.call(function, args, limits)
-      end
-
-    case result do
+    case native(module, function, args, m) do
       {:ok, value} -> cont(value, env, k, gas, depth, m)
       {:ok, value, cost} -> cont(value, env, k, gas - cost, depth, m)
       {:error, reason, values} -> {:error, reason, values, {id, env, k}, gas}
       {:error, reason, values, cost} -> {:error, reason, values, {id, env, k}, gas - cost}
+    end
+  end
+
+  # Calls the function. The two functions that show a value show a struct of
+  # the host as its dialect says, so they are given what the dialect shares.
+  # And a function that works with a regular expression is given the patterns
+  # of the program: a run holds how a pattern is written, and the program has
+  # what the matcher walks.
+  defp native(module, function, args, m) do
+    {shared, limits} = door(m)
+
+    cond do
+      module == Patterns ->
+        Patterns.call(function, args, limits, patterns(m))
+
+      module == Shown and function in [:to_string, :inspect] ->
+        Shown.show(function, args, shared, limits)
+
+      true ->
+        module.call(function, args, limits)
     end
   end
 
