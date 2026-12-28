@@ -670,6 +670,11 @@ defmodule Ampule.Program do
   # that the script calls come first, in the order of their numbers, and
   # behind them those that they call. The code has passed the verifier, so the
   # code of the script names nothing else of what stands behind it.
+  #
+  # The two are compared with ===. For == the whole number 0 and the float 0.0
+  # are the same, so a stored program could bring the code of the library with
+  # a float where Ampule has a whole number: 34 of the 1,245 whole numbers
+  # behind a script of 30 calls could be changed in that way.
   defp own({nodes, functions, layout}, debug) do
     {script_nodes, script_functions, names, _blocks, _handlers, _modules} = layout
     {script, behind} = nodes |> Tuple.to_list() |> Enum.split(script_nodes)
@@ -684,12 +689,12 @@ defmodule Ampule.Program do
     keys = names |> Enum.take(count) |> Enum.map(&Library.written/1)
 
     with true <-
-           Enum.sort(called) == Enum.to_list(script_functions..(script_functions + count - 1)//1),
+           Enum.sort(called) === Enum.to_list(script_functions..(script_functions + count - 1)//1),
          true <- Enum.all?(keys, &called?/1),
          brought = Compiler.brought(keys, script_nodes, script_functions),
-         true <- brought.nodes == behind,
-         true <- brought.functions == functions |> Tuple.to_list() |> Enum.drop(script_functions),
-         true <- brought.labels == names,
+         true <- brought.nodes === behind,
+         true <- brought.functions === functions |> Tuple.to_list() |> Enum.drop(script_functions),
+         true <- brought.labels === names,
          true <- reported?(brought, debug, script_nodes, script_functions) do
       :ok
     else
@@ -708,12 +713,12 @@ defmodule Ampule.Program do
   defp reported?(brought, debug, script_nodes, script_functions) do
     behind = fn name, from -> debug |> Map.fetch!(name) |> Tuple.to_list() |> Enum.drop(from) end
 
-    brought.places == behind.(:places, script_nodes) and
-      brought.owners == behind.(:owners, script_nodes) and
-      brought.labels == behind.(:labels, script_functions) and
-      brought.spaces == behind.(:spaces, script_functions) and
-      brought.units == behind.(:units, script_functions) and
-      brought.slots ==
+    brought.places === behind.(:places, script_nodes) and
+      brought.owners === behind.(:owners, script_nodes) and
+      brought.labels === behind.(:labels, script_functions) and
+      brought.spaces === behind.(:spaces, script_functions) and
+      brought.units === behind.(:units, script_functions) and
+      brought.slots ===
         Map.filter(debug.slots, fn {space, _names} -> space >= script_functions end)
   end
 

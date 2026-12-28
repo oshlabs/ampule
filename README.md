@@ -129,7 +129,9 @@ end
 ```
 
 A snapshot comes back from wherever the host kept it, so `Ampule.load/3` checks all of it and
-refuses what is damaged or changed, with a reason and without raising.
+refuses what is damaged, with a reason and without raising. A snapshot that was signed is refused
+when somebody changed it. One that nobody signed can be changed into another run that passes the
+checks, so a host that keeps snapshots where others can write signs them.
 
 A dialect can share structs of the application with its scripts. The fields, their defaults and
 the keys that must be given are read from the `defstruct`, so nothing is written twice.
@@ -376,9 +378,10 @@ error inside a module says where, here for the caller `"112"`:
 A dialect can switch regular expressions on. A script then has `~r`, `=~` and the functions of
 `Regex`, with what they mean in Elixir. Ampule looks for a pattern with a matcher of its own, which
 goes through the text once and never goes back, so no pattern and no text can make a search take
-longer than its size says. A search is counted in steps, and a run can be paused and stored in the
-middle of one. For a pattern of the host on a text from a script, `Ampule.Regex` puts a guard
-around Elixir's `Regex`.
+longer than its size says. A function that looks for every match, as `Regex.scan/2` does, starts
+a search behind each match, so its work can grow with the square of the length of the text. All of
+it is counted in steps, and a run can be paused and stored in the middle of a search. For a
+pattern of the host on a text from a script, `Ampule.Regex` puts a guard around Elixir's `Regex`.
 
 ```elixir
 defmodule MyApp.Numbers do

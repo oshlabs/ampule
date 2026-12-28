@@ -69,6 +69,18 @@ defmodule Ampule.StoredProgramTest do
     <<"AMPP", 1, 0::256, before::binary, 119, byte_size(name), name::binary, rest::binary>>
   end
 
+  # A term once for every whole number in it, with that number as a float.
+  defp floats(term) when is_integer(term), do: [term * 1.0]
+
+  defp floats(term) when is_tuple(term),
+    do: term |> Tuple.to_list() |> floats() |> Enum.map(&List.to_tuple/1)
+
+  defp floats([head | tail]),
+    do:
+      for(head <- floats(head), do: [head | tail]) ++ for(tail <- floats(tail), do: [head | tail])
+
+  defp floats(_other), do: []
+
   defp node_at({nodes, _functions, _main}, kind),
     do: Enum.find_index(Tuple.to_list(nodes), &(elem(&1, 0) == kind))
 
@@ -846,6 +858,9 @@ defmodule Ampule.StoredProgramTest do
              "a call names a function that is not there"},
             {node.(:fn, fn {:fn, f, arity, kept} -> {:fn, f, arity + 1, kept} end),
              "a call has the wrong number of arguments"},
+            # The float of the number is not the number.
+            {node.(:fn, fn {:fn, f, arity, kept} -> {:fn, f, arity * 1.0, kept} end),
+             "a call has the wrong number of arguments"},
             {node.(:fn, fn {:fn, f, arity, [slot]} -> {:fn, f, arity, [slot, slot]} end),
              "a function value keeps a variable twice"},
             {node.(:fn, fn {:fn, f, arity, _kept} -> {:fn, f, arity, ["x"]} end),
@@ -1579,6 +1594,38 @@ defmodule Ampule.StoredProgramTest do
     end
   end
 
+  describe "the names of the variables of a stored program" do
+    test "are no more in one function than a script can write" do
+      dialect = %Dialect{limits: Limits.new(source_bytes: 2_000)}
+      program = compile!("a = 1\na + 2", dialect: dialect)
+      {file, code, debug, modules} = content(Program.dump(program))
+      {slot, "a", from, to} = Enum.find(debug.slots[0], &(elem(&1, 1) == "a"))
+
+      # The same variable by the same name, from other nodes on: a report
+      # would look through all of them, and sort them.
+      named = fn count ->
+        names = for extra <- 1..count, do: {slot, "a", from - extra, to + extra}
+        stored({file, code, %{debug | slots: %{debug.slots | 0 => names}}, modules})
+      end
+
+      assert {:ok, _program} = Program.load(named.(2_000), dialect)
+
+      assert Program.load(named.(2_001), dialect) ==
+               {:error,
+                {:damaged, "a function has more names of variables than a script can write"}}
+    end
+
+    test "are fewer than the bytes of the script that binds the most of them" do
+      # Nothing binds a name in fewer bytes than a= does.
+      source = String.duplicate("a=", 999) <> "1"
+      dialect = %Dialect{limits: Limits.new(source_bytes: 2_000)}
+      program = compile!(source, dialect: dialect)
+
+      assert length(program.debug.slots[0]) == 999
+      assert Program.load(Program.dump(program), dialect) == {:ok, program}
+    end
+  end
+
   describe "the functions of the library that a stored program brings along" do
     @library ~S"""
     words = Enum.map(["a", "b"], &String.upcase/1)
@@ -1620,6 +1667,30 @@ defmodule Ampule.StoredProgramTest do
 
         assert {at, Program.load(forged, dialect)} == {at, {:error, :library}}
       end
+    end
+
+    test "are refused with a float where the compiler writes a whole number", %{
+      stored: stored,
+      dialect: dialect
+    } do
+      {file, {nodes, functions, layout}, debug, modules} = content(stored)
+      {script_nodes, script_functions, _names, [], [], []} = layout
+      {script, behind} = nodes |> Tuple.to_list() |> Enum.split(script_nodes)
+      {own, brought} = functions |> Tuple.to_list() |> Enum.split(script_functions)
+
+      # For == the float 0.0 is the whole number 0, so the code behind the
+      # script is held to that of the compiler with ===.
+      changed =
+        for(nodes <- floats(behind), do: {List.to_tuple(script ++ nodes), functions, layout}) ++
+          for functions <- floats(brought), do: {nodes, List.to_tuple(own ++ functions), layout}
+
+      results =
+        for code <- changed, do: Program.load(stored({file, code, debug, modules}), dialect)
+
+      assert length(results) > 200
+      assert Enum.reject(results, &match?({:error, _reason}, &1)) == []
+      # A number that is written out can be a float for the verifier.
+      assert Enum.count(results, &(&1 == {:error, :library})) > 5
     end
 
     test "are refused when the script names them otherwise", %{stored: stored, dialect: dialect} do

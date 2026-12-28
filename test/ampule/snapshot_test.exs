@@ -735,6 +735,31 @@ defmodule Ampule.SnapshotTest do
       end
     end
 
+    test "refuses a function value whose number of arguments is a float" do
+      {:waiting, _request, run} = start(~S|double = fn n -> n * 2 end; ask("how many?"); double|)
+      {:ok, snapshot} = Ampule.dump(run)
+      assert {:ok, _run} = Ampule.load(snapshot, run.program)
+
+      # For == a function of 1.0 arguments is one of 1: it could be called, and
+      # is_function(double, 1) said that it is none.
+      float = fn state ->
+        wait = elem(state, 6)
+
+        variables =
+          Enum.map(elem(wait, 3), fn
+            {:f, index, 1, kept} -> {:f, index, 1.0, kept}
+            other -> other
+          end)
+
+        assert variables !== elem(wait, 3)
+        put_elem(state, 6, put_elem(wait, 3, variables))
+      end
+
+      assert Ampule.load(forge(snapshot, float), run.program) ==
+               {:error,
+                {:damaged, "a function value is of a function that the program does not make"}}
+    end
+
     test "says what is wrong with a state that is none", %{snapshot: snapshot, program: program} do
       limits = fn change -> fn state -> put_elem(state, 0, change.(elem(state, 0))) end end
       machine = fn change -> fn state -> put_elem(state, 6, change.(elem(state, 6))) end end

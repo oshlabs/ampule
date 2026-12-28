@@ -163,7 +163,7 @@ The tests are files under `test/ampule` and `test/fuzz`.
 | A refusal that tells what the VM knows: which names are atoms, and so which modules are loaded | A stored run and a stored program are gone through before the VM reads them, and hold no atom but those of their form: any other is refused in one text, whether the VM has it or not. A struct with a field that it does not have now is refused in one text as well, and the VM is asked for an atom only where a function of the host brings the struct up to date. | `snapshot_test`, `stored_program_test`, `struct_storage_test`, `storage_fuzz_test` |
 | A snapshot with a counter at its end, so that the run cannot be stored again | No counter of a run goes beyond 2^60 - 1. | `snapshot_test` |
 | A stored program that was changed | It is linked and verified again when it is loaded, and its patterns are compiled from their text. The code that it brings for the library must be what this version of Ampule compiles, so only the code of the script is the stranger's, and that is held to the dialect. A stored program cannot be signed: it belongs where the host keeps its code. | `stored_program_test`, `storage_fuzz_test` |
-| A stored program with code that no script compiles to and that the machine does not count: a list pattern of a rest alone, a `case` of two million clauses | The verifier refuses a list pattern without an element, a node or a function with more parts than a script of the largest size can write, and a variable with two names. | `stored_program_test` |
+| A stored program with code that no script compiles to and that the machine does not count: a list pattern of a rest alone, a `case` of two million clauses | The verifier refuses a list pattern without an element, a node or a function with more parts than a script of the largest size can write, a function with more names of variables than such a script has bytes, and a variable with two names. | `stored_program_test` |
 | A stored program that uses a feature which its dialect does not have: a function of `def` that a function value names | What a program needs is read off its nodes and off the numbers of its functions, whatever names them. | `stored_program_test` |
 | Names that hash the same, in a stored program or among the variables of a report | The loader and a report sort names, and keep none as a key of a map. | `stored_program_test`, `report_test` |
 | Reading a snapshot makes atoms or large terms | It holds no atom but those of its form, which is looked at before the VM reads it. It is then read with the safe form of `binary_to_term` and counted as it is walked. | `snapshot_test`, `atoms_fuzz_test` |
@@ -258,6 +258,35 @@ The tests are files under `test/ampule` and `test/fuzz`.
   - What was changed has a test, and design 12.3 with its choices 173 to 197 has the rest. What
     was left is items 19 to 24 of section 6. After the mends `mix fuzz` passed: 199
     tests, 172 of them properties, in 21 minutes.
+- **A model of another maker reviewed version 0.2.0,** on 28 December 2026, with the questions
+  of the attack and a reader for each of five parts of the code. It found no way for the text of
+  a script to end the VM, to get out of the sandbox or to use more than its limits. Each of its
+  findings was measured again before anything was changed, and design choice 199 has the
+  figures.
+  - One was against a row of 4.6. The code that a stored program brings for the library was
+    held to that of the compiler with `==`, for which the float 0.0 is the whole number 0. Of
+    the 1,245 whole numbers behind a script of 30 calls, 34 could be written as floats: four
+    of those programs gave another result, 23 ended with an error of a script, and none with
+    `:internal`. A function value of 1.0 arguments was read in the same way, from a stored
+    program and from a snapshot.
+  - One was work that no step counts, in a stored program: any number of names for the
+    variables of a function, which a report looks through and sorts.
+  - Two were in a dialect that is written by hand. The default of a field of a struct brought
+    the atom `:__struct__` into the vocabulary, and a parameter could be a whole number without
+    a range.
+  - One was a sentence. A function that looks for every match of a pattern can take steps with
+    the square of the length of a text, all of them counted, where the README said that no
+    search takes longer than its size says.
+  - Three were looked at and left. A snapshot that nobody signed can be made to go on at any
+    node of its program: promise 9 and the second row of 4.6 say so, and a run of its own
+    stands behind the code of the script whenever it is inside a function of the library, so
+    no check of the node tells the two apart. A limit for `Ampule.Regex` that counts the texts
+    which its process only points at ended a search of 1,000 bytes out of a text of 100 MB.
+    And a program can be put into the storage of programs after a sweep took its row out, when
+    its process stands still for two sweeps between two lines: it then stays for as long as
+    the storage runs, and counts in what the VM says of its area, which is what the storage
+    asks before it lets a program in.
+  - This was a review by a model and not by a person, so the first lines of this page stand.
 - **The resources of the VM** were gone through one by one (4.4 above, design 9.6).
 - **Every call of the library is measured** with the largest and the most awkward values that the
   limits allow, in a process of 32 MB, against the time that its steps stand for.

@@ -490,6 +490,35 @@ vocabulary [:a, "b"]|)
           {[context: [a: :string]], "context: is a list of names with their types"},
           {[context: [{"a", :any}]], "context: is a list of names with their types"},
           {[commands: [:repeat]], "commands: is a list of commands"},
+          # A whole number from a script has a range, as defcommand asks for.
+          {[
+             commands: [
+               %{name: :f, params: [a: :integer], result: :any, cost: 0, module: Toolbox}
+             ]
+           ], "f/1: give a range for a, for example 0..10_000"},
+          {[
+             commands: [
+               %{
+                 name: :f,
+                 params: [a: {:text, 9}, b: {:list, :integer}],
+                 result: :any,
+                 cost: 0,
+                 module: Toolbox
+               }
+             ]
+           ], "f/2: give a range for b, for example 0..10_000"},
+          {[
+             effects: [
+               %{
+                 name: :pick,
+                 params: [low: :integer],
+                 defaults: [],
+                 result: :integer,
+                 quota: nil,
+                 savepoint: false
+               }
+             ]
+           ], "pick/1: give a range for low, for example 0..10_000"},
           {[
              commands: [
                %{name: :f, params: [a: :nothing], result: :any, cost: 0, module: Toolbox}

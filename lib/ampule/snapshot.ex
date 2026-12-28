@@ -1102,7 +1102,7 @@ defmodule Ampule.Snapshot do
   defp get({:f, index, arity, entries}, left, d) do
     if d.plain, do: damaged("a struct holds a function value")
 
-    if not (is_map_key(d.made, index) and Map.fetch!(d.made, index) == arity),
+    if not (is_map_key(d.made, index) and Map.fetch!(d.made, index) === arity),
       do: damaged("a function value is of a function that the program does not make")
 
     {env, left} = get_env(entries, left - 1, d)

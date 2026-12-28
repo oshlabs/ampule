@@ -230,7 +230,9 @@ defmodule Ampule.Verifier do
       # the nodes that what is being looked at can name: those before it
       below: tuple_size(nodes),
       # whether it is code of the script
-      script?: true
+      script?: true,
+      # the names that the variables of one function of the script can have
+      names: limits.source_bytes
     }
 
     :ok = functions!(functions, v)
@@ -597,7 +599,8 @@ defmodule Ampule.Verifier do
        when is_integer(index) and index > 0 and index < tuple_size(v.arities) do
     if is_map_key(v.starts, index), do: wrong("a call names a block or a handler")
 
-    if elem(v.arities, index) == arity,
+    # With ==, a function value of 1.0 arguments would name a function of 1.
+    if elem(v.arities, index) === arity,
       do: :ok,
       else: wrong("a call has the wrong number of arguments")
   end
@@ -955,6 +958,7 @@ defmodule Ampule.Verifier do
       if mixed?, do: wrong("the code of the script is said to be in a function of the library")
       Enum.each(Tuple.to_list(labels), &shown!(&1, @label))
       Enum.each(slots, &named!(&1, functions))
+      names!(slots, v)
       units!(units, v)
     else
       _other -> wrong("it has not what error reports need")
@@ -1013,6 +1017,22 @@ defmodule Ampule.Verifier do
   end
 
   defp named!(_other, _functions), do: wrong("the names of the variables are not by function")
+
+  # A function of the script has no more names than a script can write. A name
+  # is there for a variable that the text binds, which takes two bytes of it at
+  # the least, as each a= of a=a=1 does. So the text of the largest size gives
+  # half as many names as it has bytes, and as many as it has bytes is the
+  # bound. A report looks through the names of the function in which a run
+  # failed and sorts them, and no step pays for that: with 2,000,000 names in a
+  # stored program of 40 MB, a run of 7 steps took 183 to 263 ms to fail. The
+  # names of the library are Ampule's own, and Ampule.Program holds them to
+  # what the compiler gives.
+  defp names!(slots, v) do
+    if Enum.any?(slots, fn {space, entries} ->
+         space < v.script_functions and length(entries) > v.names
+       end),
+       do: wrong("a function has more names of variables than a script can write")
+  end
 
   defp variable!({slot, name, from, to}) when is_integer(from) and is_integer(to) do
     slot!(slot)

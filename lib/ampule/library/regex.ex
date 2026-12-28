@@ -215,8 +215,12 @@ defmodule Ampule.Library.Regex do
                Ampule looks for a pattern with a matcher of its own, which goes through the text
                once and never goes back. That is what makes the time of a search grow with the
                length of the text and not faster, whatever the pattern is, and what lets a run
-               pause in the middle of a search. The price is what such a matcher cannot do, and a
-               script that asks for it does not compile:
+               pause in the middle of a search. A function that looks for every match starts a
+               search behind each one, and each search can go to the end of the text: `scan`,
+               `replace` and `split` took 3 million steps for `~r/(?:|a*c)/` in a text of
+               1,000 times `a`, and 48 million in one of 4,000. Those steps are counted like any
+               others. The price is what such a matcher cannot do, and a script that asks for it
+               does not compile:
 
                - asking for what a group matched, as in `(a)\\1`
                - looking ahead and behind, as in `a(?=b)`

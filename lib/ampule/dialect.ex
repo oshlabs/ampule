@@ -1426,8 +1426,20 @@ defmodule Ampule.Dialect do
     modules = Enum.map(structs, & &1.module)
 
     case Enum.find(type_structs(dialect), &(&1 not in modules)) do
-      nil -> default_problem(dialect)
+      nil -> default_atom_problem(dialect) || default_problem(dialect)
       module -> "#{inspect(module)}.t() is a struct that this dialect does not expose"
+    end
+  end
+
+  # :__struct__ is the one atom that no vocabulary can have, and a vocabulary
+  # is more than its list: the atoms of the types and those among the defaults
+  # of the structs are in it as well (names/1). No type can name the atom. A
+  # default could hold it: a struct with the default kind: :__struct__ gave its
+  # scripts the map %{__struct__: :id}, which the host takes for a struct.
+  defp default_atom_problem(dialect) do
+    if :__struct__ in struct_atoms(dialect) do
+      "the atom :__struct__ cannot be in a vocabulary, " <>
+        "and the default of a field of a struct holds it"
     end
   end
 
@@ -1927,6 +1939,19 @@ defmodule Ampule.Dialect do
             "commands: is a list of commands, as the declaration defcommand makes them"
     end
 
+    ranged!(commands)
+  end
+
+  # A whole number that a script hands over has a range, in a description that
+  # was written by hand as in one that defcommand and defeffect make: a command
+  # is trusted code with the arguments of a stranger, and without a range that
+  # is any number of up to integer_bits bits.
+  defp ranged!(called) do
+    for %{name: name, params: params} <- called, {param, type} <- params, Type.unranged?(type) do
+      raise ArgumentError,
+            "#{name}/#{length(params)}: give a range for #{param}, for example 0..10_000"
+    end
+
     :ok
   end
 
@@ -1971,6 +1996,8 @@ defmodule Ampule.Dialect do
       raise ArgumentError,
             "effects: is a list of effects, as the declaration defeffect makes them"
     end
+
+    ranged!(effects)
 
     # Every declaration has its shape now, so the types and the defaults of the
     # structs can be looked at.

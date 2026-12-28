@@ -10,6 +10,17 @@ defmodule Ampule.StructHostTest.Wide do
   defstruct list: Enum.map(1..1_200, &{:"wide_#{&1}", &1})
 end
 
+defmodule Ampule.StructHostTest.Odd do
+  @moduledoc false
+  # A default that is the one atom which no vocabulary can have.
+  defstruct kind: :__struct__, id: 0
+end
+
+defmodule Ampule.StructHostTest.Even do
+  @moduledoc false
+  defstruct kind: :plain, id: 0
+end
+
 defmodule Ampule.StructHostTest do
   @moduledoc false
   # The structs of the host, on the side of the host: the declaration, what the
@@ -189,6 +200,12 @@ defmodule Ampule.StructHostTest do
                ~r/^the default of Ampule.StructHostTest.Wide.list cannot be handed to a script: it holds a Ampule.StructHostTest.Wide with the atom :wide_\d+, which the vocabulary of the dialect does not have$/
     end
 
+    test "does not bring :__struct__ into the vocabulary with a default" do
+      assert refused("expose Ampule.StructHostTest.Odd") ==
+               "the atom :__struct__ cannot be in a vocabulary, " <>
+                 "and the default of a field of a struct holds it"
+    end
+
     test "is needed for a struct that a type names" do
       assert refused("context caller: SIP.URI.t()") ==
                "SIP.URI.t() is a struct that this dialect does not expose"
@@ -241,6 +258,30 @@ defmodule Ampule.StructHostTest do
 
       assert fetch_error(change.("SIP.URI", &%{&1 | module: String})) ==
                "String is not a struct: the module has no defstruct"
+    end
+
+    test "does not bring :__struct__ into the vocabulary with a default" do
+      even = declare("expose Ampule.StructHostTest.Even").__dialect__()
+      assert Dialect.fetch!(even) == even
+      [exposed] = even.structs
+
+      # The struct as expose would describe it, and a vocabulary without the
+      # atom: what a script can write is the vocabulary by name, which has the
+      # atoms among the defaults as well.
+      odd = %{
+        exposed
+        | module: Ampule.StructHostTest.Odd,
+          name: "Ampule.StructHostTest.Odd",
+          fields: [kind: :__struct__, id: 0]
+      }
+
+      by_hand = %{even | module: nil, structs: [odd], vocabulary: [:id, :kind]}
+
+      assert fetch_error(by_hand) ==
+               "the atom :__struct__ cannot be in a vocabulary, " <>
+                 "and the default of a field of a struct holds it"
+
+      assert_raise ArgumentError, fn -> Ampule.compile("%{__struct__: :id}", by_hand) end
     end
 
     test "has the struct as its module has it now", %{change: change} do
