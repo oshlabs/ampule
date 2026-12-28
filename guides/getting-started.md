@@ -15,7 +15,7 @@ Add Ampule to the dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ampule, github: "oshlabs/ampule", tag: "v0.2.0"}
+    {:ampule, github: "oshlabs/ampule", tag: "v0.2.1"}
   ]
 end
 ```

@@ -1,11 +1,11 @@
 # Ampule: threat model
 
-Written in milestone 14, for version 0.1.0. This is the page of version 0.2.0.
+Written in milestone 14, for version 0.1.0. This is the page of version 0.2.1.
 
 **Status.** This page was written by those who built Ampule. Nobody from outside has reviewed
 it or the code yet. Nine agents have, each with one border of section 3 to attack, and section 5
 says what they found. They are of the same kind as the one that wrote the code, so that is not
-the review that the plan asked for before a first version. Versions 0.1.0 and 0.2.0 were made
+the review that the plan asked for before a first version. Versions 0.1.0, 0.2.0 and 0.2.1 were made
 without it, by the decision of the owner of the project. That review is still wanted, and the last section
 says where a reviewer should start. Read every "stops it" below as "is meant to stop it, and a
 test holds that it does for the cases the test has".
@@ -16,6 +16,12 @@ end the VM, to make it stop, or to get out of the sandbox. It broke promises 1 t
 refusal that told which atoms the VM has, and text of a script that reached a terminal with
 its control characters. Section 5 says how. The rows and the items below are as they are
 after the mends, which version 0.2.0 has. Version 0.1.0 does not have them.
+
+**After version 0.2.0.** On 28 December 2026 a model of another maker reviewed the code of that
+version. It found no way for the text of a script to end the VM, to get out of the sandbox or
+to use more than its limits. It found a stored program that brought code of the library with a
+float in the place of a whole number, which a row of 4.6 says cannot be, and four smaller
+things. Section 5 says which, and what was left as it is. Version 0.2.1 has the mends.
 
 The [design](design.md) says how Ampule is built, and its section 9 is the long form of what
 this page lists. [Limits and safety](limits-and-safety.md) is the short form for a host
