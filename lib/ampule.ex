@@ -1307,6 +1307,13 @@ defmodule Ampule do
   `continue/2` lets a paused run go on. Raises `ArgumentError` for a run that has
   ended, and for an effect that has no quota.
 
+  A grant has an end. The steps of a run and a quota are 1,000,000,000,000,000 at the
+  most, and an effect without a quota is asked for as often as a run can count
+  (`t:Ampule.Run.t/0`). A run that is paused at such an end cannot be given more, and
+  `grant/2` raises `ArgumentError` for it. In practice only a snapshot that somebody
+  changed brings a run there. So a host that grants at every pause counts what it has
+  given, and gives the run up at a number of its own.
+
   ## Options
 
   - `:steps`: the number of steps to add.

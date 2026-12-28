@@ -331,9 +331,11 @@ something a reviewer may weigh differently.
    the snapshot, and somebody who can write it can write them: six requests under a quota of
    three were shown, and a hidden field of a struct with another owner in it. A snapshot that
    says its steps are at the ceiling makes `Ampule.grant/2` raise, and a runner whose host
-   grants steps ends with that. Only the limits on sizes are held to those of the host, and the
-   steps that a run owes to what one step can cost. A host whose snapshots a script author can
-   write signs them.
+   grants steps ends with that. So does one that says an effect without a quota was asked for
+   2^60 - 1 times: the run pauses with `{:quota, name}` before its next request, and there is
+   nothing to add to. A host that grants at every pause stops at a number of its own. Only the
+   limits on sizes are held to those of the host, and the steps that a run owes to what one
+   step can cost. A host whose snapshots a script author can write signs them.
 14. **Loading takes memory before a limit is looked at.** A snapshot or a stored program is
    decoded as a whole and then checked. A snapshot of 3 MB needed more than 64 MB before it was
    refused. A host bounds the bytes that it hands to `load/3`, or loads in a process with a

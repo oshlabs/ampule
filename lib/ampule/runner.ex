@@ -149,6 +149,11 @@ defmodule Ampule.Runner do
   and can let the run go on with `{:grant, [steps: 1_000_000], state}`, which takes what
   `Ampule.grant/2` takes.
 
+  A grant that `Ampule.grant/2` refuses ends the runner with its `ArgumentError`. It
+  refuses one for a run that cannot be given more, as its documentation says. So a module
+  that grants at every pause counts what it has given, and answers `{:stop, state}` at a
+  number of its own.
+
   ## Telemetry
 
   A runner reports what it does with `:telemetry`. Durations are in the `:native` unit

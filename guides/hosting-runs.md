@@ -161,7 +161,10 @@ Apart from the steps of one call, a run has steps for its whole life, the limit 
 each effect can have a quota. A run that has used one of them up is not over. It comes back
 paused, with all of its state, and the host decides: it grants more, or it gives the run up.
 A grant adds to what the run has: `steps: n` to the steps of its life, and `quota: [name: n]` to
-the requests of an effect.
+the requests of an effect. It has an end: the steps of a run and a quota are
+1,000,000,000,000,000 at the most, and `Ampule.grant/2` raises for a run that cannot be given
+more, which ends a runner. A host that grants at every pause counts what it has given, and
+gives the run up at a number of its own.
 
 ```elixir
 endless = "def count(n), do: count(n + 1)\ncount(0)"
