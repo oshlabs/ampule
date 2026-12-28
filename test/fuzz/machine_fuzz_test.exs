@@ -16,7 +16,10 @@ defmodule Ampule.MachineFuzzTest do
   #   - a run that waits is small as a copy, so it can be sent to another
   #     process;
   #   - a result is no larger than its limits let out;
-  #   - no single call takes long.
+  #   - no single call takes long;
+  #   - a run that may hold whole numbers of more than 1,024 bits keeps these
+  #     rules, and comes to the end that a run with the default limit comes to,
+  #     unless that run had a number that was too large.
   use ExUnit.Case, async: true
   use ExUnitProperties
 
@@ -67,6 +70,29 @@ defmodule Ampule.MachineFuzzTest do
         end
       end
     end
+
+    property "a run that may hold longer whole numbers comes to the same end (seed #{seed})" do
+      # Half of the scripts square a number for 8 rounds more than the others
+      # do: nearly every one of them that squares makes a number of more than
+      # 1,024 bits. The other half mostly stays below, and is held against a
+      # run with the default limit.
+      check all more <- member_of([0, 8]),
+                source <- Generators.script(more),
+                bits <- member_of([2_048, 16_384, 65_536]),
+                slices <- Generators.slices(),
+                initial_seed: unquote(seed),
+                max_runs: Fuzz.runs(40) do
+        outcome =
+          Fuzz.guarded(fn -> rules_of_long_numbers(source, bits, slices) end,
+            max_heap_bytes: 64 * 1024 * 1024,
+            timeout: 20_000
+          )
+
+        assert match?({:ok, :kept, _micros}, outcome),
+               "#{Fuzz.broken(outcome)} with whole numbers of #{bits} bits and calls of " <>
+                 "#{inspect(slices)} steps, this script:\n\n#{source}"
+      end
+    end
   end
 
   # Runs in the guarded process. Gives :kept, or a short text that says which
@@ -77,6 +103,62 @@ defmodule Ampule.MachineFuzzTest do
       {:error, [_diagnostic]} -> :kept
       {:ok, program} -> rules_of_a_run(program, limits, slices)
     end
+  end
+
+  # A run whose limit for whole numbers is above 1,024 bits pays for the size of
+  # a longer number, and a few functions of the library cost more with a
+  # higher limit, whatever their numbers are. Nothing else changes. So a script
+  # that makes no number which the default limit refuses comes to the same end
+  # under both limits, after as many steps or more, unless the steps run out.
+  # And whatever its numbers are, it keeps the rules: it ends as a run, in
+  # small calls as in one, and no call takes long.
+  defp rules_of_long_numbers(source, bits, slices) do
+    case Ampule.compile(source, Toolbox) do
+      {:error, [_diagnostic]} ->
+        :kept
+
+      {:ok, program} ->
+        long = [run_steps: 20_000, integer_bits: bits]
+        plain = Host.drive(Ampule.run(program, limits: [run_steps: 20_000], context: @context))
+        whole = Host.drive(Ampule.run(program, limits: long, context: @context))
+        {pieces, slowest} = timed_slices(program, slices, long)
+
+        Fuzz.first_broken([
+          {"the outcome is none of the outcomes", fn -> not outcome?(whole) end},
+          {fn ->
+             "it ends elsewhere than with the default limit: #{brief(whole)} and #{brief(plain)}"
+           end, fn -> not (too_large?(plain) or same_end?(whole, plain)) end},
+          {fn -> "small calls end elsewhere: #{brief(whole)} and #{brief(pieces)}" end,
+           fn -> summary(whole) != summary(pieces) end},
+          {fn -> "#{elem(whole, 2).steps} steps were taken, far over the budget" end,
+           fn -> elem(whole, 2).steps > allowed_steps(Limits.new(long)) end},
+          {"one call took #{div(slowest, 1_000)} ms", fn -> slowest > @call_millis * 1_000 end}
+        ])
+    end
+  end
+
+  # A number that the default limit refuses: one that the script made, or one
+  # that the host handed to it.
+  defp too_large?({:error, %Ampule.Error{reason: :number_too_large}, _run}), do: true
+
+  defp too_large?({:error, %Ampule.Error{report: report}, _run}),
+    do: Ampule.Report.format(report) =~ "a whole number over the limit"
+
+  defp too_large?(_other), do: false
+
+  # The same end, after as many steps or more. A run that has used up its steps
+  # has not come to its end.
+  defp same_end?({:paused, :budget, _run}, _plain), do: true
+
+  defp same_end?(whole, plain) do
+    same? =
+      case {summary(whole), summary(plain)} do
+        {{:done, value, _steps}, {:done, value, _other}} -> true
+        {{kind, what, _steps, where}, {kind, what, _other, where}} -> true
+        _different -> false
+      end
+
+    same? and elem(whole, 2).steps >= elem(plain, 2).steps
   end
 
   # Runs in a guarded process as well, and gives the same.

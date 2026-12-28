@@ -44,14 +44,15 @@ defmodule Ampule.Test.Generators do
 
   alias Ampule.Symbol
 
-  defstruct vars: %{}, calls: [], call_weight: 0, sloppy: nil
+  defstruct vars: %{}, calls: [], call_weight: 0, sloppy: nil, more: 0
 
   @typep kind :: :int | :float | :text | :bool | :null | :fun | :atom | :list | :pair | :map
   @typep context :: %__MODULE__{
            vars: %{optional(kind) => [String.t()]},
            calls: [{String.t(), [kind], kind}],
            call_weight: non_neg_integer,
-           sloppy: pos_integer | nil
+           sloppy: pos_integer | nil,
+           more: non_neg_integer
          }
 
   @kinds [:int, :float, :text, :bool, :null, :fun, :atom, :list, :pair, :map]
@@ -79,7 +80,8 @@ defmodule Ampule.Test.Generators do
     {"tell", [:int], :atom},
     {"sign", [:int], :atom},
     {"tally", [:list, :int], :int},
-    {"back", [:list, :int], :list}
+    {"back", [:list, :int], :list},
+    {"square", [:int, :int], :int}
   ]
 
   # ------------------------------------------------------------ scripts
@@ -103,11 +105,21 @@ defmodule Ampule.Test.Generators do
   @doc """
   A script with functions, loops, values that grow, and sometimes a mistake. Beside
   its main flow it has handlers for some of the events of the toolbox, or for none.
+
+  One of its functions, `square/2`, squares a whole number for 11 rounds at the most,
+  and its bits double each time: after 8 to 10 rounds the number has more than 1,024
+  bits, which is the default limit. With `more`, it squares for so many rounds more.
+  That is for runs with a higher limit: with 8 more, a script that calls the function
+  makes a number of more than 1,024 bits nearly every time.
+
+      iex> [source] = Ampule.Test.Generators.sample(Ampule.Test.Generators.script(8), 1, 1)
+      iex> source =~ "squared(i, rem(abs(n), 12) + 8)"
+      true
   """
-  @spec script() :: StreamData.t(String.t())
-  def script do
+  @spec script(non_neg_integer) :: StreamData.t(String.t())
+  def script(more \\ 0) when is_integer(more) and more >= 0 do
     bind(member_of([nil, 40, 12]), fn sloppy ->
-      context = %__MODULE__{calls: @calls, sloppy: sloppy}
+      context = %__MODULE__{calls: @calls, sloppy: sloppy, more: more}
       sized(&script(depth(&1), context))
     end)
   end
@@ -729,6 +741,14 @@ defmodule Ampule.Test.Generators do
           "tl([0 | back(l, n - 1)])"
         ]),
         fn each -> "def back(l, n) do\n  if n <= 0, do: l, else: #{each}\nend\n\n" end
+      ),
+      # a whole number that is squared with every round, for 11 rounds at the
+      # most and as many more as the scripts are asked for: its bits double
+      # each time. After 8 to 10 rounds it is over the default limit for whole
+      # numbers, and a run with a higher limit goes on with it
+      constant(
+        "def square(i, n), do: squared(i, rem(abs(n), 12) + #{context.more})\n\n" <>
+          "defp squared(i, n) do\n  if n <= 0, do: i, else: squared(i * i + 1, n - 1)\nend\n\n"
       ),
       # a request to the host with every round, of an effect that has a quota
       map(of_kind(:text, depth, with_vars.(int: ["n"])), fn message ->
