@@ -159,11 +159,11 @@ Each limit is a field of `Ampule.Limits`.
 
 | Limit | Default | When it is reached |
 |---|---|---|
-| `source_bytes` | 262,144 | the script does not compile. It counts a script and its modules together. |
+| `source_bytes` | 262,144 | the script does not compile. It counts a script and its modules together. A stored program is refused when one of its nodes or functions is larger than a script of that size can write it. |
 | `run_steps` | 1,000,000 | the run pauses |
 | `call_depth` | 10,000 | the run ends with an error |
 | `value_bytes` | 1,048,576 | an error, before the text is made |
-| `integer_bits` | 1,024 | an error |
+| `integer_bits` | 1,024 | an error. A dialect can raise it, up to 65,536. Work on a number of more than 1,024 bits then costs steps by the size of the number. |
 | `compare_parts` | 300,000 | an error: one comparison walks through that many parts of two values |
 | `value_parts` | 100,000 | an error: a value that goes to the host or comes from it, and the state of a run that waits, have that many parts |
 
@@ -179,10 +179,11 @@ Ampule.run(program, limits: [run_steps: 500_000])
 ```
 
 A few bounds are fixed, or follow from these. One call of the library makes or copies 65,536
-elements at the most with the default limits. A list of texts to look for, as `String.split/2`,
-`String.replace/3` and `String.contains?/2` take one, has 1,024 bytes together. `inspect/1`
-shows 16 levels of a value that is nested, and "..." for what lies deeper. A regular expression
-is written in 256 bytes.
+elements at the most with the default limits. Whole numbers that do not fit in 64 bits count by
+their bytes where a call makes a list of them out of a range: 6,898 numbers of 1,024 bits. A
+list of texts to look for, as `String.split/2`, `String.replace/3` and `String.contains?/2`
+take one, has 1,024 bytes together. `inspect/1` shows 16 levels of a value that is nested, and
+"..." for what lies deeper. A regular expression is written in 256 bytes.
 
 The limits follow the question of how much one run may cost you. On the machine where this page
 was written, the million steps of the default took between 2 and 55 milliseconds, by what a
@@ -263,9 +264,25 @@ given. A snapshot whose signature was not checked gets the limits on sizes of th
 those of `limits:`, and not the ones that it names itself, and it owes no more steps than one
 step can cost.
 
+Neither a snapshot nor a stored program holds an atom but the few of its own form. Both are
+gone through before the VM reads them, and a name that is not one of theirs is refused in the
+same words whether the VM has an atom of that name or not. So a refusal does not tell a
+stranger which modules your application has loaded, and loading makes no atom.
+
 A stored program cannot be signed. It is held to the dialect like a text, and the code that it
 brings for the library must be what this version of Ampule compiles: after an upgrade of
 Ampule, compile your scripts again.
+
+## Reports and diagnostics
+
+A report and a diagnostic are text that your application shows: to the script author, and in
+its own logs. What they quote from a script, a line of it, the text that it raised, a value, the
+name of a variable, has a space in the place of every character that steers a terminal or a
+log: the control characters, the separators of lines, and the characters that turn the
+direction of text around. So a script cannot clear a terminal with its error, write a line
+that passes for one of your application's, or show a name backwards. That holds for the fields
+of `Ampule.Report` and `Ampule.Diagnostic` as well as for what their `format` functions give.
+It does not make them HTML: escape them where you show them in a page.
 
 ## What the promise rests on
 
@@ -327,7 +344,9 @@ which run with every build.
   made such a copy when it started. A second script ran for an hour on a million steps, because
   one operation cost none. A third kind was found while those were mended: operations that
   follow each other when calls return, with no look at the steps between them. All of them are
-  mended and have tests, and version 0.1.0 has them.
+  mended and have tests, and version 0.1.0 has them. The mend for the third had a mistake of
+  its own, which a fuzz test found: a run that was given its steps in small calls could end at
+  another place than a run that was given them at once.
 
   More of that kind may still be there. A runner ends a worker that takes more memory than it
   may have, or that does not report within two seconds, whatever the reason. What a runner
