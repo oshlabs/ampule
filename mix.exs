@@ -139,6 +139,7 @@ defmodule Ampule.MixProject do
         "docs/design.md": [title: "Design"],
         "docs/threat-model.md": [title: "Threat model"],
         "docs/plan.md": [title: "Plan"],
+        "docs/performance.md": [title: "Performance"],
         "docs/beam-regex-bug.md": [title: "A mistake in the BEAM's regex engine"],
         LICENSE: [title: "Licence"]
       ],

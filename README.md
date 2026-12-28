@@ -26,6 +26,9 @@ on a node of their own.
 | [Limits and safety](guides/limits-and-safety.md) | What is promised about a hostile script, what it rests on, and what stays your part. |
 | [Debugging scripts](guides/debugging-scripts.md) | What the author of a script is told, and what the host developer sees. |
 
+[Performance](docs/performance.md) says how fast a script is next to compiled Elixir, what a
+run, a pause and a stored run cost, and how many runs a machine does in a second.
+
 Two [Livebook](https://livebook.dev) notebooks in `demo/` can be tried. In
 [A dialplan](demo/dialplan.livemd) you write the script of a phone system, see what the compiler
 says while you type, and play the phone system that the script runs against, line by line if you
@@ -455,11 +458,11 @@ starts only by hand. The comment at its top says how to make it run for every pu
 | `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
 | `guides/` | The guides. `test/ampule/pages_test.exs` runs their examples, and those of this page. |
 | `demo/` | Two Livebook notebooks. `test/ampule/demo_test.exs` runs their cells and clicks their buttons. |
-| `docs/` | The design and the plan. |
+| `docs/` | The design, the plan, the threat model, and `docs/performance.md`, which says how fast Ampule is. The build runs the examples of that page as well. |
 
 ### Examples in the documentation
 
-Every example in this page and in the guides is run by the build, and what a page says an
+Every example in this page, in the guides and in `docs/performance.md` is run by the build, and what a page says an
 example gives is compared with what it gives. A comment in front of a block says what the block
 is: `<!-- script -->` for the text of a script, `<!-- result -->` and `<!-- output -->` for what
 the block before it gives, and `<!-- not run -->` for a block that is left alone. The

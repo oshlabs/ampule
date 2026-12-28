@@ -5,7 +5,7 @@ defmodule Ampule.PagesTest do
 
   doctest Ampule.Test.Pages
 
-  @pages Path.wildcard("guides/*.{md,cheatmd}") ++ ["README.md"]
+  @pages Path.wildcard("guides/*.{md,cheatmd}") ++ ["README.md", "docs/performance.md"]
 
   describe "the examples of" do
     for page <- @pages do
