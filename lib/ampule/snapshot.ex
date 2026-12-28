@@ -673,15 +673,20 @@ defmodule Ampule.Snapshot do
   defp owed(debt, steps, limits, dialect, _most),
     do: debt |> min(steps) |> min(one_step(limits, dialect))
 
-  # What one step of a run costs at the most, and some more, as far as a limit
-  # says. The choice of a clause is held to the parts of two comparisons and
-  # the bytes of a script (design 9.2), and work on a text to its bytes. A
-  # call of a command and a request to the host are held to the parts of what
-  # they are given and of what comes back, and a command costs what its
-  # dialect says on top. Work on a list costs a step for each element, and no
-  # limit says how long a list is: a run with a large budget can owe more than
-  # this for one operation. It is held to this number as well when nobody
-  # signed for it, and then goes on a little sooner than it would have.
+  # What one step of a run costs at the most, and some more. The choice of a
+  # clause is held to the parts of two comparisons and the bytes of a script
+  # (design 9.2), a call of the library and a walk along a list to less than
+  # that, and work on a text to its bytes. A call of a command and a request
+  # to the host are held to the parts of what they are given and of what
+  # comes back, and a command costs what its dialect says on top. So a run
+  # owes no more than this by the limits that it ran with, and the number
+  # changes nothing for a run that is read with those.
+  #
+  # A run that is read with lower limits than it ran with can owe more. Its
+  # number is lowered as well, and the run is not refused: it goes on some
+  # calls sooner than it would have, and uses the steps that it would have
+  # used. A refusal would lose that run, and would find out nobody who wrote
+  # a snapshot by hand, since a number that passes is as easy to write.
   defp one_step(limits, dialect) do
     dearest = Enum.reduce(dialect.commands, 0, &max(&1.cost, &2))
 

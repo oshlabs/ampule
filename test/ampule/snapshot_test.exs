@@ -67,6 +67,20 @@ defmodule Ampule.SnapshotTest do
     <<before::binary, 119, byte_size(name), name::binary, rest::binary>>
   end
 
+  # Lets a run go on in calls of 1,000 steps, to where it owes more than `steps`
+  # or stops for something else. With it comes the number of calls.
+  defp until_it_owes(outcome, steps, calls \\ 0)
+
+  defp until_it_owes({:paused, :slice, run} = paused, steps, calls) do
+    {_machine, owed} = Run.kept(run)
+
+    if owed > steps,
+      do: {paused, calls},
+      else: until_it_owes(Ampule.continue(run, steps: 1_000), steps, calls + 1)
+  end
+
+  defp until_it_owes(stopped, _steps, calls), do: {stopped, calls}
+
   # Calls a function of Ampule in a way that its spec does not allow.
   defp misuse(function, arguments), do: apply(Ampule, function, arguments)
 
@@ -1105,6 +1119,58 @@ defmodule Ampule.SnapshotTest do
       # the most, which 24 calls pay.
       assert Enum.count(outcomes, &match?({:paused, :slice, _run}, &1)) < 50
       assert {:done, ["ada", 3, {1, :gold}], _run} = List.last(outcomes)
+    end
+
+    test "keeps what a run owes, and lowers it for a run that it reads with lower limits" do
+      # A comparison is one step, and costs a step for every part that it walks
+      # through, here 40,000. Its call has 1,000 steps, so the run owes the
+      # rest when the comparison is done.
+      source = ~S"""
+      def build(0, list), do: list
+      def build(n, list), do: build(n - 1, [n | list])
+      same = build(20_000, []) == build(20_000, [])
+      [same, ask("who?")]
+      """
+
+      assert {{:paused, :slice, run}, _calls} =
+               until_it_owes(start(source, steps: 1_000), 30_000)
+
+      {_machine, owed} = Run.kept(run)
+      {:ok, plain} = Ampule.dump(run)
+      {:ok, signed} = Ampule.dump(run, sign: "a key of the host")
+
+      # No step costs as much as a snapshot may owe by the limits of its run.
+      # So a run that is read with the limits that it ran with is the run that
+      # it was.
+      assert {:ok, loaded} = Ampule.load(plain, run.program)
+      assert loaded == run
+
+      # With lower limits a step can cost less than this run owes: two
+      # comparisons, a script, a text and four values at the door, and the
+      # dearest command of the dialect, which costs 50. The run is not refused.
+      lower = [compare_parts: 1_000, source_bytes: 1_000, value_bytes: 1_000, value_parts: 1_000]
+      assert {:ok, lowered} = Ampule.load(plain, run.program, limits: lower)
+      assert {_machine, 8_050} = Run.kept(lowered)
+      assert owed > 30_000
+
+      # A snapshot whose signature was checked is taken as it is.
+      assert {:ok, loaded} =
+               Ampule.load(signed, run.program, verify: "a key of the host", limits: lower)
+
+      assert loaded == run
+
+      # The run that owes less goes on sooner. It comes to the same end, and has
+      # used the same steps.
+      assert {{:waiting, _request, waiting}, calls} = until_it_owes({:paused, :slice, run}, owed)
+
+      assert {{:waiting, _request, sooner}, fewer} =
+               until_it_owes({:paused, :slice, lowered}, owed)
+
+      assert fewer < calls
+
+      assert {:done, [true, "ada"], done} = Ampule.resume(waiting, "ada")
+      assert {:done, [true, "ada"], also_done} = Ampule.resume(sooner, "ada")
+      assert also_done.steps == done.steps
     end
 
     test "takes again what dump/2 writes of a run whose counters are at their end" do
