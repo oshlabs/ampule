@@ -384,7 +384,7 @@ defmodule Ampule.Test.GeneratorsTest do
 
     test "uses every operation that needs no function of the script" do
       used =
-        for source <- Generators.sample(Generators.expression(), 500, 2),
+        for source <- Generators.sample(Generators.expression(), 800, 2),
             operation <- operations(compile!(source)),
             uniq: true do
           operation

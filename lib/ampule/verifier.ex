@@ -993,11 +993,22 @@ defmodule Ampule.Verifier do
 
   # The names of the variables that a function sees. A variable has one name:
   # the compiler gives every name that a script binds a variable of its own.
+  # It can say that name more than once. A statement that binds its name twice,
+  # as a = a = 1 does, binds the variable that the name had again, after
+  # another one, and so that variable is named a second time.
   defp named!({space, entries}, functions)
        when is_integer(space) and space >= 0 and space < functions and is_list(entries) do
     Enum.each(entries, &variable!/1)
 
-    if twice?(for {slot, _name, _from, _to} <- entries, do: slot),
+    # Sorted, a variable that is named twice by one name stands next to itself,
+    # and is one after that: see twice?/1 for why no map finds it.
+    named =
+      entries
+      |> Enum.map(fn {slot, name, _from, _to} -> {slot, name} end)
+      |> Enum.sort()
+      |> Enum.dedup()
+
+    if twice?(for {slot, _name} <- named, do: slot),
       do: wrong("a variable has two names")
   end
 

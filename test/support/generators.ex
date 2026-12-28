@@ -946,7 +946,8 @@ defmodule Ampule.Test.Generators do
 
   # The shapes an expression of a kind can have. Those of every kind first.
   defp shapes(kind, context) do
-    [:if, :if_on_one_line, :block, :or_else, :and_also, :case_of_atom, :same_twice] ++
+    [:if, :if_on_one_line, :block, :bound_twice, :or_else, :and_also, :case_of_atom] ++
+      [:same_twice] ++
       [:unless, :cond, :with_pair, :with_guard, :with_plain, :case_guard, :guard_in] ++
       [:guard_alternatives, :guard_field, :fn_clauses] ++
       shapes_of(kind, context) ++
@@ -1230,6 +1231,30 @@ defmodule Ampule.Test.Generators do
       map(
         fixed_list([of_kind(kind_of_variable, depth, context), of_kind(kind, depth, inner)]),
         fn [value, body] -> "(#{name} = #{value}\n#{body})" end
+      )
+    end)
+  end
+
+  # A statement that binds its name twice. The compiler binds the variable
+  # that the name had again, after a new one for the match on the right, so
+  # what error reports need names one variable twice. The name is bound once
+  # more after that, and then stands for a value that the new variable does
+  # not have.
+  defp shape(:bound_twice, kind, depth, context) do
+    bind(member_of(@kinds_of_data), fn kind_of_variable ->
+      name = "v#{depth}"
+      inner = with_variable(context, kind_of_variable, name)
+
+      map(
+        fixed_list([
+          of_kind(kind_of_variable, depth, context),
+          of_kind(kind_of_variable, depth, inner),
+          of_kind(kind_of_variable, depth, inner),
+          of_kind(kind, depth, inner)
+        ]),
+        fn [first, second, third, body] ->
+          "(#{name} = #{first}\n#{name} = #{name} = #{second}\n#{name} = #{third}\n#{body})"
+        end
       )
     end)
   end

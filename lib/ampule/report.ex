@@ -562,15 +562,20 @@ defmodule Ampule.Report do
       id >= from and id <= to and is_map_key(env, slot)
     end)
     # Of two variables with one name, the one that was bound later hides the
-    # other. Sorted, it stands in front of the other. A map of the names would
-    # find it as well, and names can be made that a map cannot tell apart by
-    # their hash, so that it compares each of them with all the others.
-    |> Enum.map(fn {slot, name, _from, _to} -> {name, slot} end)
-    |> Enum.sort(:desc)
-    |> Enum.dedup_by(fn {name, _slot} -> name end)
-    |> Enum.sort_by(fn {_name, slot} -> slot end)
+    # other: it can be seen from a later node on. Where one statement has bound
+    # the name twice, as a = a = 1 does, both can be seen from the same node
+    # on, and the one that was bound later stands in front of the other in
+    # what the compiler wrote. Sorted, the one that hides stands in front of
+    # the others. A map of the names would find it as well, and names can be
+    # made that a map cannot tell apart by their hash, so that it compares
+    # each of them with all the others.
+    |> Enum.with_index()
+    |> Enum.map(fn {{slot, name, from, _to}, index} -> {name, -from, index, slot} end)
+    |> Enum.sort()
+    |> Enum.dedup_by(fn {name, _from, _index, _slot} -> name end)
+    |> Enum.sort_by(fn {_name, _from, _index, slot} -> slot end)
     |> Enum.take(@max_variables)
-    |> Enum.map(fn {name, slot} ->
+    |> Enum.map(fn {name, _from, _index, slot} ->
       {String.slice(name, 0, 40), plain(Render.text(Map.fetch!(env, slot), 70, shared))}
     end)
   end

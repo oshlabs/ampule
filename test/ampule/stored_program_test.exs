@@ -187,6 +187,29 @@ defmodule Ampule.StoredProgramTest do
       assert Program.dump(loaded) == stored
     end
 
+    # A statement that binds its name twice binds the variable that the name
+    # had again, after a new one for the match on the right. What error
+    # reports need then names that variable twice, with its one name.
+    test "comes back as the program it was where a statement binds its name twice" do
+      for source <- [
+            "a = 1\na = a = 2\na",
+            "a = 1\na = (a = 10) + 1\na",
+            "def f(x) do\n  x = x = x + 1\n  x\nend\n\nf(1)"
+          ] do
+        program = compile!(source)
+
+        variables =
+          for {_function, entries} <- program.debug.slots,
+              {slot, _name, _from, _to} <- entries,
+              do: slot
+
+        assert {source, variables -- Enum.uniq(variables)} != {source, []}
+
+        assert {source, Program.load(Program.dump(program), %Dialect{})} ==
+                 {source, {:ok, program}}
+      end
+    end
+
     test "starts with its mark, the version of its form and its hash" do
       program = compile!("1 + 2")
 
@@ -1039,6 +1062,11 @@ defmodule Ampule.StoredProgramTest do
         assert {why, Program.load(stored({file, code, change.(debug), modules}), Toolbox)} ==
                  {why, {:error, {:damaged, why}}}
       end
+
+      # One variable that is named twice by its one name is what the compiler
+      # makes of a statement that binds its name twice, as a = a = 1 does.
+      twice = Map.put(debug, :slots, %{0 => [{0, "x", 1, 1}, {1, "y", 0, 1}, {0, "x", 0, 1}]})
+      assert {:ok, _program} = Program.load(stored({file, code, twice, modules}), Toolbox)
 
       assert tuple_size(debug.places) == tuple_size(nodes)
     end

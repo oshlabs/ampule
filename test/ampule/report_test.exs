@@ -166,6 +166,25 @@ defmodule Ampule.ReportTest do
       assert :erts_debug.flat_size(report) < 300
     end
 
+    # A statement that binds its name twice binds two variables: a new one for
+    # the match on the right, and after it the one that the name had. The name
+    # stands for that one from then on, and the new one keeps what it was
+    # given. Version 0.1.0 showed the new one, which has the larger number.
+    test "shows the value that a name has, also after a statement that has bound it twice" do
+      for {source, variables} <- [
+            {"a = 1\na = a = 2\na = 3\nhd(a)", [{"a", "3"}]},
+            {"a = 1\na = (a = 10) + 1\nhd(a)", [{"a", "11"}]},
+            {"a = 1\na = [a = 2, a]\nhd(hd(a))", [{"a", "[2, 1]"}]},
+            {"a = 1\nb = (a = 10) + 1\na = 5\nhd(a)", [{"a", "5"}, {"b", "11"}]},
+            {"a = 1\ncase 2 do\n  x ->\n    a = a = x\n    a = a + 1\n    hd(a)\nend",
+             [{"x", "2"}, {"a", "3"}]},
+            {"def f(x) do\n  x = x = x + 1\n  x = x * 10\n  hd(x)\nend\n\nf(1)", [{"x", "20"}]},
+            {"f = fn x ->\n  x = x = x + 1\n  x = x * 10\n  hd(x)\nend\n\nf.(1)", [{"x", "20"}]}
+          ] do
+        assert {source, report(source).variables} == {source, variables}
+      end
+    end
+
     # Names can be found that all hash the same in a map of the BEAM, which
     # keeps them in one row and goes through the row for each of them (see
     # Ampule.Test.Colliding). With the names of the variables as the keys of a
