@@ -3,11 +3,12 @@
 Ampule exists to run scripts of people whom your application does not trust. This page says what
 it promises about such a script, what the promise rests on, and what stays your part.
 
-Ampule is at version 0.2.1. Nine agents have reviewed it against its threat model, and so has a
-model of another maker. No person outside of its project has reviewed it yet. An attack on version 0.1.0 found a script that ends
-the VM of a host, and others that take more time and memory than their limits allow. They are
-mended in version 0.2.0. Treat the promises below as what the design and its tests aim at, and
-put scripts of hostile strangers on a node of their own until that review has happened.
+Ampule is at version 0.3.0. Nine agents have reviewed it against its threat model, and so has a
+model of another maker. No person outside of its project has reviewed it yet. An attack on
+version 0.1.0 found a script that ends the VM of a host, and others that take more time and memory
+than their limits allow. They are mended in version 0.2.0. Treat the promises below as what the
+design and its tests aim at, and put scripts of hostile strangers on a node of their own until
+that review has happened.
 
 ## Who is trusted
 
@@ -354,6 +355,11 @@ which run with every build.
   of a script to end the VM or to get out of the sandbox. It found five smaller things, in
   stored programs and in dialects that are written by hand, and version 0.2.1 has the mends.
 
+  After version 0.2.1 one agent attacked the code again, with scripts alone. It could not end the
+  VM, get out of the sandbox or pass the memory limit. It found scripts that took up to some 20
+  times as long as their steps stand for. Version 0.3.0 charges more for the two slowest kinds,
+  and what is left is in the times that this page gives under *The limits* above.
+
   More of that kind may still be there. A runner ends a worker that takes more memory than it
   may have, or that does not report within two seconds, whatever the reason. What a runner
   cannot stop is in the two points above this one.
@@ -364,8 +370,8 @@ which run with every build.
   handed a script a process identifier. Sealed values and the door were designed after them.
 
   The fuzz tests are part of the product for that reason. The plan asked for a review by
-  somebody outside before a first version. Versions 0.1.0, 0.2.0 and 0.2.1 were made without it, by
-  the decision of the owner of the project, and that review is still wanted.
+  somebody outside before a first version. Versions 0.1.0, 0.2.0, 0.2.1 and 0.3.0 were made
+  without it, by the decision of the owner of the project, and that review is still wanted.
 
 The [threat model](threat-model.md) goes through all of this threat by threat: what a script
 author can try, what stops it, which test holds that, and what is left.

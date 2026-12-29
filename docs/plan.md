@@ -95,3 +95,11 @@ The list in section 14 of the design: handlers on the side, a handler for errors
 - Builds: the mends, which are choice 199 of design section 13, each with a test, and the sentences.
 - Done when: every finding is mended or is written down as left, and `mix ci` and `mix fuzz` pass. They do: `mix ci` with 2,774 tests, and `mix fuzz` with 199 tests, 172 of them properties, in 21 minutes.
 - Open: this was the work of a model, so the review by a person from outside is still wanted. The owner of the project made version 0.2.1 of the mends on 28 December 2026 (choice 200). Left as they are, with the reasons in choice 199: a snapshot that nobody signed goes on at any node of its program, the memory limit of `Ampule.Regex` does not count shared texts, and the storage of programs can keep a program whose row a sweep took out.
+
+**The attack on version 0.2.1** (done; version 0.3.0 has the mends)
+
+- Asked: on 29 December 2026 the owner of the project had an agent attack the code with the text of scripts alone: can a script get out of the sandbox, crash the VM, or use more than it should be allowed.
+- Found: no way out of the sandbox, none to end the VM and none past the memory limit. A script could get up to 733 ms out of the million steps of the default, where a plain loop takes some 40, by going through bytes that are no characters in a run that holds much.
+- Builds: the mends, which are choice 201 of design section 13: a price for such bytes, a price for the blanks that a split leaves out, a load test that holds much, and the times in the guide and in the threat model.
+- Done when: the finding is mended or is written down as left, and `mix ci` and `mix fuzz` pass. They do: `mix ci` with 2,781 tests, and `mix fuzz` with 199 tests, 172 of them properties, in 21 minutes.
+- Open: this was the work of an agent of the same kind as the one that wrote most of the code, so the review by a person from outside is still wanted. The owner of the project made version 0.3.0 of the mends on 29 December 2026 (choice 202). Left as it is, by the decision of the owner: text with accents, Korean text and line ends, up to some 500 ms for the million steps (section 6 of the threat model, item 1).

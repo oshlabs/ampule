@@ -1,14 +1,14 @@
 # Ampule: threat model
 
-Written in milestone 14, for version 0.1.0. This is the page of version 0.2.1.
+Written in milestone 14, for version 0.1.0. This is the page of version 0.3.0.
 
 **Status.** This page was written by those who built Ampule. Nobody from outside has reviewed
 it or the code yet. Nine agents have, each with one border of section 3 to attack, and section 5
 says what they found. They are of the same kind as the one that wrote the code, so that is not
-the review that the plan asked for before a first version. Versions 0.1.0, 0.2.0 and 0.2.1 were made
-without it, by the decision of the owner of the project. That review is still wanted, and the last section
-says where a reviewer should start. Read every "stops it" below as "is meant to stop it, and a
-test holds that it does for the cases the test has".
+the review that the plan asked for before a first version. Versions 0.1.0, 0.2.0, 0.2.1 and 0.3.0
+were made without it, by the decision of the owner of the project. That review is still wanted,
+and the last section says where a reviewer should start. Read every "stops it" below as "is meant
+to stop it, and a test holds that it does for the cases the test has".
 
 **After version 0.1.0.** On 27 December 2026 one agent attacked the code of that version, to
 end the VM, to make it stop, or to get out of the sandbox. It broke promises 1 to 4 of section
@@ -22,6 +22,12 @@ version. It found no way for the text of a script to end the VM, to get out of t
 to use more than its limits. It found a stored program that brought code of the library with a
 float in the place of a whole number, which a row of 4.6 says cannot be, and four smaller
 things. Section 5 says which, and what was left as it is. Version 0.2.1 has the mends.
+
+**After version 0.2.1.** On 29 December 2026 one agent attacked the code of that version with the
+text of scripts alone. It found no way to end the VM, to get out of the sandbox or to take more
+memory than the limits allow. It found scripts that took up to some 20 times as long as as many
+plain steps. Version 0.3.0 has the mends for the two slowest kinds, and item 1 of section 6 has
+what is left.
 
 The [design](design.md) says how Ampule is built, and its section 9 is the long form of what
 this page lists. [Limits and safety](limits-and-safety.md) is the short form for a host
@@ -293,6 +299,17 @@ The tests are files under `test/ampule` and `test/fuzz`.
     the storage runs, and counts in what the VM says of its area, which is what the storage
     asks before it lets a program in.
   - This was a review by a model and not by a person, so the first lines of this page stand.
+- **An agent attacked version 0.2.1,** on 29 December 2026, with the text of scripts alone. It was
+  of the same kind as the one that wrote most of the code. It found no way to end the VM, to get
+  out of the sandbox or to pass the memory limit.
+  - It found that going through bytes that are no characters cost what letters cost, and that
+    blanks which `String.split/1` leaves out cost nothing. In a run that holds much, the first
+    got 733 ms out of the million steps of the default and the second 362, where a plain loop
+    takes some 40. Both are charged for now (design choice 201).
+  - The load tests had not seen it, because they made every call in a process that holds little.
+    One of them holds 13 sizes of live data now.
+  - Text with accents that are characters of their own, Korean text and line ends were left as
+    they are, by the decision of the owner of the project: item 1 of section 6.
 - **The resources of the VM** were gone through one by one (4.4 above, design 9.6).
 - **Every call of the library is measured** with the largest and the most awkward values that the
   limits allow, in a process of 32 MB, against the time that its steps stand for.
