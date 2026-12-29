@@ -1,7 +1,7 @@
 defmodule Ampule.DetailsFuzzTest do
   @moduledoc false
-  # The details of random scripts that pause or wait, under small limits and under
-  # the default ones. Details give away the values of a script, which a script can
+  # The details of random scripts that pause, wait or fail, under small limits and
+  # under the default ones. Details give away the values of a script, which a script can
   # make small in memory and huge as a copy, and they are read off the state in
   # another way than a report is. So:
   #
@@ -40,9 +40,12 @@ defmodule Ampule.DetailsFuzzTest do
                 steps <- integer(1..3_000),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(60) do
+        # A run with nearly as many parts as can be stored needs 32 MB for its details
+        # when it has failed, and here it is held beside its snapshot, the run that was
+        # loaded from that, and the details of both.
         outcome =
           Fuzz.guarded(fn -> rules(source, limits, steps) end,
-            max_heap_bytes: 64 * 1024 * 1024,
+            max_heap_bytes: 128 * 1024 * 1024,
             timeout: 20_000
           )
 
@@ -63,7 +66,7 @@ defmodule Ampule.DetailsFuzzTest do
   end
 
   defp first(program, limits, steps),
-    do: Ampule.run(program, steps: steps, limits: limits, context: @context)
+    do: Ampule.run(program, steps: steps, limits: limits, context: @context, keep_failed: true)
 
   # The run is looked at where it stands, and again where it stands next.
   defp stops({:waiting, request, run}, program, more, seen) do
@@ -86,10 +89,17 @@ defmodule Ampule.DetailsFuzzTest do
     with {:kept, what} <- look(run, program), do: {:kept, what ++ seen}
   end
 
-  defp stops({:error, _error, run}, _program, _more, seen) do
-    if Ampule.details(run) == {:error, :not_kept},
-      do: {:kept, [:failed | seen]},
-      else: "a run that failed has details"
+  defp stops({:error, error, run}, program, _more, seen) do
+    cond do
+      Ampule.where(run) != error.report ->
+        "a run that failed has another report than its error"
+
+      Ampule.details(run) == {:error, :too_large} ->
+        {:kept, [:failed_and_too_large | seen]}
+
+      true ->
+        with {:kept, what} <- look(run, program), do: {:kept, what ++ seen}
+    end
   end
 
   defp stops({:done, _value, run}, _program, _more, seen) do
@@ -163,7 +173,8 @@ defmodule Ampule.DetailsFuzzTest do
   end
 
   defp values(details) do
-    for(call <- details.calls, variable <- call.variables, do: variable.value) ++
+    details.failed_on ++
+      for(call <- details.calls, variable <- call.variables, do: variable.value) ++
       for {_name, value} <- details.context, do: value
   end
 
@@ -209,6 +220,7 @@ defmodule Ampule.DetailsFuzzTest do
   defp parts(details) do
     for(call <- details.calls, variable <- call.variables, do: count(variable.value))
     |> Enum.sum()
+    |> Kernel.+(Enum.sum_by(details.failed_on, &count/1))
   end
 
   defp count(%Mark{kind: :too_large}), do: 0
@@ -257,7 +269,7 @@ defmodule Ampule.DetailsFuzzTest do
 
     seen = seen |> List.flatten() |> Enum.frequencies()
 
-    for what <- [:waiting, :paused, :failed, :done, :function, :too_large] do
+    for what <- [:waiting, :paused, :failed, :done, :function, :too_large, :failed_and_too_large] do
       assert Map.get(seen, what, 0) > 10, "#{what} was seen #{Map.get(seen, what, 0)} times"
     end
   end

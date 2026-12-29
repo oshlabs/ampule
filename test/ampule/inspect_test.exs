@@ -51,6 +51,16 @@ defmodule Ampule.InspectTest do
     {:ok, details} = Ampule.details(run)
     assert inspect(details) == "#Ampule.Run.Details<paused, 1 call>"
 
+    source = ~S(secret = "0123456789") <> "\nsecret + 1"
+    {:error, _error, run} = Ampule.run(compile!(source), keep_failed: true)
+    {:ok, details} = Ampule.details(run)
+    assert details.failed_on == ["0123456789", 1]
+
+    for opts <- [[], [limit: :infinity], [structs: true], [printable_limit: :infinity]] do
+      assert inspect(details, opts) == "#Ampule.Run.Details<failed, 1 call>"
+      refute inspect(run, opts) =~ "0123456789"
+    end
+
     mark = %Mark{kind: :too_large, text: "0123456789"}
     assert inspect(mark, limit: :infinity) == "#Ampule.Run.Details.Mark<too_large>"
   end

@@ -270,6 +270,18 @@ defmodule Ampule.ReportTest do
     end
   end
 
+  describe "host/2" do
+    test "gives what the code of the host raised, without characters that steer a terminal" do
+      host = %{message: "no\e[2J", stack: ["a.ex:1\n", "b.ex:2"]}
+      plain = %{message: "no [2J", stack: ["a.ex:1 ", "b.ex:2"]}
+
+      assert Report.host(:command_failed, ["f/1", host]) == plain
+      assert Report.host(:bad_answer, ["f/1", "why", host]) == plain
+      assert Report.host(:command_failed, ["f/1"]) == nil
+      assert Report.host(:not_numbers, [1, nil]) == nil
+    end
+  end
+
   describe "control?/1" do
     test "is true for the characters that do something to a terminal or to a log, and for no other" do
       steering =

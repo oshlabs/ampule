@@ -70,7 +70,7 @@ defmodule Ampule.StructFuzzTest do
   # run ended, and how many structs the host was handed.
   defp verdict(program, answers) do
     Intact.watch()
-    outcome = Ampule.run(program, context: StructGenerators.context())
+    outcome = Ampule.run(program, context: StructGenerators.context(), keep_failed: true)
     {ending, structs, problems} = drive(outcome, program, answers, 0, [])
     {seen, seen_by_commands} = Intact.seen()
 
@@ -93,8 +93,18 @@ defmodule Ampule.StructFuzzTest do
   defp drive({:done, value, _run}, _program, _answers, structs, problems),
     do: {:done, structs + Intact.structs(value), Intact.problems(value) ++ problems}
 
-  defp drive({:error, error, _run}, _program, _answers, structs, problems),
-    do: {error.reason, structs, said(error.report) ++ problems}
+  # What a run failed on can be a struct, and is in no variable.
+  defp drive({:error, error, run}, program, _answers, structs, problems) do
+    problems =
+      if Ampule.details(run) == {:error, :too_large} do
+        problems
+      else
+        {loaded, problems} = stored(run, program, problems)
+        looked(run) ++ looked(loaded) ++ problems
+      end
+
+    {error.reason, structs, said(error.report) ++ problems}
+  end
 
   defp drive({:paused, _why, _run}, _program, _answers, structs, problems),
     do: {:paused, structs, problems}

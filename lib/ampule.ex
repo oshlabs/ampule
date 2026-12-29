@@ -630,6 +630,15 @@ defmodule Ampule do
   - `:entry`: the block at which the run starts, in a dialect whose scripts are made
     of blocks (`Ampule.Dialect.entry/1`): `{name, key}`, or the name alone for a block
     without a key. `Ampule.Program.entries/1` lists the blocks of a program.
+  - `:keep_failed`: `true` to keep what the run holds when it fails, so that
+    `details/2` can look into it and `dump/2` can store it. The run remembers it for
+    as long as it lives, also in its snapshots. A step costs what it costs without it,
+    and a run that fails is counted and written once. A failed run then has the values
+    of its script, with whatever personal data is in them. Without it, which is
+    `false`, only the report of the error is left. Writing it takes
+    memory in the process that calls, for a moment: next to nothing for a simple script,
+    and 16 to 24 MB for one that holds nearly as much as the limit `:value_parts` allows
+    by default. A run in an `Ampule.Runner` is not kept.
 
   Raises `ArgumentError` for a context with a name that the dialect does not have, or
   without one that it has, and for an entry that the program does not have. A host
@@ -658,7 +667,15 @@ defmodule Ampule do
   """
   @spec run(Program.t(), keyword) :: outcome
   def run(%Program{} = program, opts \\ []) when is_list(opts) do
-    opts = Keyword.validate!(opts, steps: nil, limits: [], context: %{}, entry: nil)
+    opts =
+      Keyword.validate!(opts,
+        steps: nil,
+        limits: [],
+        context: %{},
+        entry: nil,
+        keep_failed: false
+      )
+
     steps = steps!(opts[:steps])
 
     case start(program, Keyword.delete(opts, :steps)) do
@@ -675,7 +692,8 @@ defmodule Ampule do
   # a run that cannot start.
   @spec start(Program.t(), keyword) :: {:ok, Run.t()} | {:error, Error.t(), Run.t()}
   def start(%Program{} = program, opts) when is_list(opts) do
-    opts = Keyword.validate!(opts, limits: [], context: %{}, entry: nil)
+    opts = Keyword.validate!(opts, limits: [], context: %{}, entry: nil, keep_failed: false)
+    keep_failed = keep_failed!(opts[:keep_failed])
     limits = Limits.merge(program.dialect.limits, opts[:limits])
     given = given!(program.dialect, opts[:context])
     start = start!(program, opts[:entry])
@@ -683,14 +701,21 @@ defmodule Ampule do
 
     case context(program.dialect.context, given, names, limits, %{}, 0) do
       {:ok, values, parts} ->
-        {:ok, Run.new(program, limits, values, parts, start)}
+        {:ok, %{Run.new(program, limits, values, parts, start) | keep_failed: keep_failed}}
 
       {:error, message} ->
         report = %Report{kind: :error, message: message}
         error = %Error{reason: :bad_context, message: message, report: report}
-        run = Run.new(program, limits, %{}, 0)
-        {:error, error, Run.keep(run, :failed, {:failed, report}, 0)}
+        run = %{Run.new(program, limits, %{}, 0) | keep_failed: keep_failed}
+        {:error, error, ended(run, report, nil, [], 0)}
     end
+  end
+
+  defp keep_failed!(keep) when is_boolean(keep), do: keep
+
+  defp keep_failed!(other) do
+    raise ArgumentError,
+          "the option :keep_failed takes true or false, got: #{inspect(other, limit: 5)}"
   end
 
   # The function at which a run starts: the main flow, or the block that the
@@ -1408,7 +1433,7 @@ defmodule Ampule do
   end
 
   @doc ~S"""
-  Turns a run that can go on into a binary, which `load/3` turns back into the run.
+  Turns a run into a binary, which `load/3` turns back into the run.
 
   The binary holds where the run stands, its context, its limits and its counters. It
   does not hold the program. It names the program by its hash, and the host keeps
@@ -1419,7 +1444,13 @@ defmodule Ampule do
   Then the result is an error with the reason `:state_too_large`, the run is as it
   was, and the host can let it go on to a place where it waits.
 
-  Raises `ArgumentError` for a run that has ended: nothing of it could go on.
+  A run that **failed** can be written when it was started with `keep_failed: true`. The
+  snapshot then holds where the run stood when it failed, with the report of its error,
+  so that somebody can look into it later. It cannot go on. When it held more than may
+  be written out, the result is the same error, `:state_too_large`.
+
+  Raises `ArgumentError` for a run that has ended with a value, and for one that failed
+  and was not to be kept: nothing is left of them.
 
   ## Options
 
@@ -1445,32 +1476,52 @@ defmodule Ampule do
       iex> {:ok, run} = Ampule.load(snapshot, program)
       iex> {:done, {"the plan", :approved}, _run} = Ampule.resume(run, :approved)
 
+      iex> {:ok, program} = Ampule.compile("price = 0\n100 / price", %Ampule.Dialect{})
+      iex> {:error, error, run} = Ampule.run(program, keep_failed: true)
+      iex> {:ok, snapshot} = Ampule.dump(run)
+      iex> {:ok, run} = Ampule.load(snapshot, program)
+      iex> run.status
+      :failed
+      iex> Ampule.where(run) == error.report
+      true
+
   """
   @spec dump(Run.t(), keyword) :: {:ok, binary} | {:error, Error.t()}
   def dump(%Run{} = run, opts \\ []) when is_list(opts) do
     opts = Keyword.validate!(opts, sign: nil)
 
-    if run.status not in [:paused, :waiting] do
-      raise ArgumentError,
-            "dump is for a run that can go on, and this run " <> status_words(run)
+    case Run.kept(run) do
+      {:done} ->
+        raise ArgumentError,
+              "dump is for a run that can go on, or one that failed, and this run has ended"
+
+      {:failed, _report, :not_kept} ->
+        raise ArgumentError,
+              "dump is for a run that can go on, or one that failed and was started with " <>
+                "keep_failed: true, and this run has failed without that"
+
+      _there_is_something ->
+        :ok
     end
 
     case Snapshot.dump(run, key!(opts[:sign], :sign)) do
-      {:ok, snapshot} ->
-        {:ok, snapshot}
-
-      :over ->
-        message =
-          "the run holds more than #{run.limits.value_parts} parts where it stands, " <>
-            "so it cannot be stored now"
-
-        {:error,
-         %Error{
-           reason: :state_too_large,
-           message: message,
-           report: %{where(run) | kind: :error, message: message}
-         }}
+      {:ok, snapshot} -> {:ok, snapshot}
+      :over -> {:error, cannot_be_stored(run)}
     end
+  end
+
+  # The report says where the run stands, and has what is wrong with storing it
+  # in the place of what is said about the run.
+  defp cannot_be_stored(run) do
+    parts = run.limits.value_parts
+
+    message =
+      if run.status == :failed,
+        do: "the run held more than #{parts} parts where it failed, so it cannot be stored",
+        else: "the run holds more than #{parts} parts where it stands, so it cannot be stored now"
+
+    report = %{where(run) | kind: :error, message: message, hint: nil, host: nil}
+    %Error{reason: :state_too_large, message: message, report: report}
   end
 
   @doc ~S"""
@@ -1481,7 +1532,9 @@ defmodule Ampule do
   versions of its scripts.
 
   The run is as it was: it waits for the same request, which is in `run.request`, or
-  it is paused at the same place, with the same limits and counters.
+  it is paused at the same place, with the same limits and counters. A run that had
+  failed has the status `:failed`. It cannot go on: `where/1` gives the report of its
+  error, and `details/2` what it held.
 
   **Loading is a border.** Whatever the binary holds, `load/3` does not raise and
   makes no atom. Everything is checked before it is used: the form and its version,
@@ -1526,6 +1579,9 @@ defmodule Ampule do
   - `:limits`: limits that a run of this program can have and that are above those of
     the program, as for `run/2`. A host that starts runs with `limits:` of their own
     and does not sign its snapshots names the same limits here.
+  - `:keep_failed`: `true` to keep what the run holds when it fails, as for `run/2`,
+    for a run that was started without that. A run that was started with it has it
+    already.
 
   ## Examples
 
@@ -1552,10 +1608,14 @@ defmodule Ampule do
   def load(snapshot, program, opts \\ [])
       when is_binary(snapshot) and (is_struct(program, Program) or is_function(program, 1)) and
              is_list(opts) do
-    opts = Keyword.validate!(opts, verify: nil, limits: [])
-    # A mistake in the limits is one of the host, whatever the binary holds.
+    opts = Keyword.validate!(opts, verify: nil, limits: [], keep_failed: false)
+    # A mistake in the options is one of the host, whatever the binary holds.
     _checked = Limits.new(opts[:limits])
-    Snapshot.load(snapshot, program, key!(opts[:verify], :verify), opts[:limits])
+    keep_failed = keep_failed!(opts[:keep_failed])
+
+    with {:ok, run} <-
+           Snapshot.load(snapshot, program, key!(opts[:verify], :verify), opts[:limits]),
+         do: {:ok, %{run | keep_failed: run.keep_failed or keep_failed}}
   end
 
   defp key!(nil, _option), do: nil
@@ -1619,7 +1679,7 @@ defmodule Ampule do
         do: "the steps of this run are used up",
         else: "the steps of this call are used up"
 
-    report(run.program, :paused, message, nil, {id, env, k})
+    Report.made(run.program, :paused, message, nil, {id, env, k})
   end
 
   defp where(run, {{:effect, id, _values, env, k, _depth}, _debt}) do
@@ -1632,7 +1692,7 @@ defmodule Ampule do
         true -> "the steps of this call are used up"
       end
 
-    report(run.program, :paused, message, nil, {id, env, k})
+    Report.made(run.program, :paused, message, nil, {id, env, k})
   end
 
   defp where(run, {{state, id, _value, env, k, _depth}, _debt}) when state in [:cont, :back] do
@@ -1641,29 +1701,40 @@ defmodule Ampule do
         do: "the steps of this run are used up",
         else: "the steps of this call are used up"
 
-    report(run.program, :paused, message, nil, {id, env, k})
+    Report.made(run.program, :paused, message, nil, {id, env, k})
   end
 
   defp where(run, {{:wait, id, env, k, _depth}, _debt}) do
     {_name, label} = effect(run.program, id)
-    report(run.program, :waiting, "waiting for the host to answer #{label}", nil, {id, env, k})
+
+    Report.made(
+      run.program,
+      :waiting,
+      "waiting for the host to answer #{label}",
+      nil,
+      {id, env, k}
+    )
   end
 
-  defp where(_run, {:failed, %Report{} = report}), do: report
+  defp where(_run, {:failed, %Report{} = report, _kept}), do: report
   defp where(_run, {:done}), do: %Report{kind: :done, message: "the run has ended"}
 
   @doc ~S"""
   Looks into a run: every call that has not returned, with the values of its variables.
 
-  It takes a run that waits or is paused, as it came from `Ampule` or as it was loaded
-  from a snapshot, and changes nothing about it. Where `where/1` gives a report, which
-  is small and made to be logged, this gives the values themselves. See
-  `Ampule.Run.Details` for what is in them, and `Ampule.Run.Details.format/2` for a text
-  of them.
+  It takes a run that waits or is paused, and one that failed after it was started with
+  `keep_failed: true`. The run can come from `Ampule` or be loaded from a snapshot, and
+  nothing about it changes. Where `where/1` gives a report, which is small and made to be
+  logged, this gives the values themselves. See `Ampule.Run.Details` for what is in them,
+  and `Ampule.Run.Details.format/2` for a text of them.
 
-  Gives `{:error, :ended}` for a run that has ended with a value, of which nothing is
-  left, and `{:error, :not_kept}` for one that has failed: a failed run keeps the report
-  of its error and not its state.
+  Gives `{:error, why}` for a run of which nothing is left to look into:
+
+  - `:ended`: it has ended with a value.
+  - `:not_kept`: it failed, and was started without `keep_failed: true`. The report of
+    its error is all there is.
+  - `:too_large`: it failed, and held more parts at that moment than its limit
+    `:value_parts` allows, so it could not be kept.
 
   ## How much there can be
 
@@ -1700,24 +1771,38 @@ defmodule Ampule do
       iex> {main.in, main.line, main.variables}
       {"the main flow", 6, [%{name: "names", value: ["Ada", "Grace"], visible: true}]}
 
-      iex> {:ok, program} = Ampule.compile("1 + 2", %Ampule.Dialect{})
-      iex> {:done, 3, run} = Ampule.run(program)
+      iex> {:ok, program} = Ampule.compile("rate = 21\nrate + nil", %Ampule.Dialect{})
+      iex> {:error, _error, run} = Ampule.run(program, keep_failed: true)
+      iex> {:ok, details} = Ampule.details(run)
+      iex> details.failed_on
+      [21, nil]
+      iex> {:error, _error, run} = Ampule.run(program)
       iex> Ampule.details(run)
-      {:error, :ended}
+      {:error, :not_kept}
 
   """
-  @spec details(Run.t(), keyword) :: {:ok, Details.t()} | {:error, :not_kept | :ended}
+  @spec details(Run.t(), keyword) ::
+          {:ok, Details.t()} | {:error, :not_kept | :too_large | :ended}
   def details(%Run{} = run, opts \\ []) when is_list(opts) do
     opts = Keyword.validate!(opts, calls: 50, hidden: false)
     most = calls!(opts[:calls])
     hidden = hidden!(opts[:hidden])
 
-    case {Run.place(run), run.status} do
-      {nil, :failed} -> {:error, :not_kept}
-      {nil, _done} -> {:error, :ended}
-      {place, _stands} -> {:ok, Reader.read(run, place, where(run), most, hidden)}
-    end
+    with {:ok, place, failed_on} <- stood(run, Run.kept(run)),
+         do: {:ok, Reader.read(run, place, failed_on, where(run), most, hidden)}
   end
+
+  # Where a run stands or stood, and what it failed on.
+  defp stood(_run, {:done}), do: {:error, :ended}
+  defp stood(_run, {:failed, _report, why}) when is_atom(why), do: {:error, why}
+
+  defp stood(run, {:failed, _report, _state}) do
+    # What was kept was written here, or was checked when it was loaded. Should
+    # it not be a state all the same, there is nothing to look into.
+    with :error <- Snapshot.stood(run), do: {:error, :not_kept}
+  end
+
+  defp stood(run, _goes_on), do: {:ok, Run.place(run), []}
 
   defp calls!(calls) when is_integer(calls) and calls > 0, do: calls
 
@@ -1891,21 +1976,23 @@ defmodule Ampule do
     {reason, values} = named(reason, values, run.program, place)
     shared = elem(Program.code(run.program), 3)
     message = words(reason, values, run.limits, shared)
-    report = report(run.program, :error, message, hint(reason, values, shared), place)
+    report = Report.made(run.program, :error, message, hint(reason, values, shared), place)
     report = %{report | host: Report.host(reason, values)}
     error = %Error{reason: reason, message: message, report: report}
-    {:error, error, Run.keep(run, :failed, {:failed, report}, steps)}
+    {:error, error, ended(run, report, place, Report.failed_on(reason, values), steps)}
   end
 
-  # A report is made from what a script left behind. Should making it fail, the
-  # failure stays in here, because an exception would carry values of the script
-  # with it in its stack trace. The report then has no place.
-  defp report(program, kind, message, hint, place) do
-    Report.build(program, kind, message, hint, place)
-  rescue
-    _exception -> %Report{kind: kind, message: message}
-  catch
-    _kind, _reason -> %Report{kind: kind, message: message}
+  # The run after it failed. Its state is dropped, unless the host asked for it:
+  # then it is written out now, and never kept as it is (design 10.9).
+  defp ended(run, report, place, failed_on, steps) do
+    run = Run.keep(run, :failed, {:failed, report, :not_kept}, steps)
+
+    if run.keep_failed do
+      kept = Snapshot.keep(run, report, place, failed_on)
+      Run.keep(run, :failed, {:failed, report, kept}, run.steps)
+    else
+      run
+    end
   end
 
   # A call that no clause takes names its function. When that is a function of

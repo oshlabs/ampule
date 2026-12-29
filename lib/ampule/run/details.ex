@@ -6,7 +6,8 @@ defmodule Ampule.Run.Details do
   `Ampule.where/1` says in a few lines where a run stands, with the variables of one
   call as short texts. Whoever looks for a mistake often needs more: what the callers
   held, and all of a value. `Ampule.details/2` gives that, for a run that waits or is
-  paused, also after it was stored and loaded.
+  paused, and for one that failed after it was started with `keep_failed: true`. All of
+  them can have been stored and loaded in between.
 
   > #### Details hold the values of the script {: .warning}
   >
@@ -59,6 +60,29 @@ defmodule Ampule.Run.Details do
           order = %{amount: 5000, name: "Ada"}
   ```
 
+  ## A run that failed
+
+  The message of an error shows the values that an operation could not work on, and
+  shows them cut. Often no variable has them. `:failed_on` has them as they were:
+
+      iex> source = ~S\"""
+      ...> def shipping(country) do
+      ...>   %{country: country, status: :blocked, reason: "no carrier delivers to this country"}
+      ...> end
+      ...>
+      ...> case shipping("XX") do
+      ...>   %{status: :open} -> :ok
+      ...> end
+      ...> \"""
+      iex> dialect = %Ampule.Dialect{vocabulary: [:blocked, :country, :ok, :open, :reason, :status]}
+      iex> {:ok, program} = Ampule.compile(source, dialect, file: "ship.amp")
+      iex> {:error, _error, run} = Ampule.run(program, keep_failed: true)
+      iex> {:ok, details} = Ampule.details(run)
+      iex> details.failed_on
+      [%{country: "XX", reason: "no carrier delivers to this country", status: :blocked}]
+      iex> inspect(details)
+      "#Ampule.Run.Details<failed, 1 call>"
+
   ## What is not there
 
   A run does not have these any more, so its details do not have them: the value that a
@@ -71,7 +95,7 @@ defmodule Ampule.Run.Details do
   alias Ampule.Run.Details.Mark
 
   @enforce_keys [:report, :calls]
-  defstruct [:report, :calls, more_calls: 0, context: []]
+  defstruct [:report, :calls, more_calls: 0, failed_on: [], context: []]
 
   @typedoc ~S"""
   A value of the script, in the form in which the result of a script comes to the
@@ -121,8 +145,15 @@ defmodule Ampule.Run.Details do
 
   - `:report`: the report that `Ampule.where/1` gives for the run.
   - `:calls`: the calls that have not returned, the nearest first and the main flow
-    last. Each is there by itself, also when a function calls itself many times.
+    last. Each is there by itself, also when a function calls itself many times. There
+    is none for a run that could not start.
   - `:more_calls`: how many calls there are beyond those.
+  - `:failed_on`: for a run that failed, the values of the script that the operation
+    could not work on, in the order in which the message names them. The arguments of a
+    call that no clause takes are there one by one, and at most 255 of them. A value
+    that did not fit beside what the run held has a mark in its place. The list is empty
+    for a run that has not failed, and for an error that is not about a value, such as
+    calls that are nested too deep.
   - `:context`: the values that the script reads with `@name`, in the order of their
     names.
   """
@@ -130,6 +161,7 @@ defmodule Ampule.Run.Details do
           report: Report.t(),
           calls: [call],
           more_calls: non_neg_integer,
+          failed_on: [value],
           context: [{name :: String.t(), value}]
         }
 
@@ -186,6 +218,7 @@ defmodule Ampule.Run.Details do
         calls(details.calls, width) ++
         Report.more_lines(details.more_calls) ++
         parts.waiting ++
+        failed_on(details.failed_on, width) ++
         context(details.context, width) ++
         parts.host
 
@@ -219,6 +252,12 @@ defmodule Ampule.Run.Details do
       "        #{name} = #{Render.shown(value, width)}#{hint}"
     end
   end
+
+  defp failed_on([], _width), do: []
+  defp failed_on([value], width), do: ["    failed on: #{Render.shown(value, width)}"]
+
+  defp failed_on(values, width),
+    do: ["    failed on:" | for(value <- values, do: "        #{Render.shown(value, width)}")]
 
   defp context([], _width), do: []
 

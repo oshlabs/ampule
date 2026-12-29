@@ -39,7 +39,7 @@ defmodule Ampule.Error do
   | `:result_too_large`, `:result_cannot_leave` | ended with a value of more parts than the limit `:value_parts`, or with a function in it |
   | `:bad_argument` | called a command or an effect with an argument that is not of the type of its parameter, or gave a function of the library, or a function or an operator of the language, such as `length` or `in`, a value it cannot work on |
   | `:argument_too_large`, `:argument_cannot_leave` | called a command or an effect with arguments of more parts than the limit `:value_parts`, or with a function in them |
-  | `:state_too_large` | asked for an effect while it held more than the limit `:value_parts` allows a run to hold where it waits. `Ampule.dump/2` gives an error with this reason for a paused run that holds as much, and that run can go on. |
+  | `:state_too_large` | asked for an effect while it held more than the limit `:value_parts` allows a run to hold where it waits. `Ampule.dump/2` gives an error with this reason for a paused run that holds as much, and that run can go on, and for a run that held as much when it failed. |
 
   Some errors are not the doing of the script:
 

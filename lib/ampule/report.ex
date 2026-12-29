@@ -497,6 +497,25 @@ defmodule Ampule.Report do
   end
 
   @doc false
+  # build/5 for a report that is made from what a script left behind. Should that
+  # fail, the failure stays in here, because an exception would carry values of
+  # the script with it in its stack trace. The report then has no place.
+  @spec made(
+          Program.t(),
+          :error | :waiting | :paused,
+          String.t(),
+          String.t() | nil,
+          {non_neg_integer, map, list} | nil
+        ) :: t
+  def made(%Program{} = program, kind, message, hint, place) do
+    build(program, kind, message, hint, place)
+  rescue
+    _exception -> %__MODULE__{kind: kind, message: message, hint: hint}
+  catch
+    _kind, _reason -> %__MODULE__{kind: kind, message: message, hint: hint}
+  end
+
+  @doc false
   # The frame that a handler leaves at the end of its continuation: where the
   # run waited when the event came, read off the continuation of that moment.
   # It keeps the node of the wait and those of the nearest calls of the script.
@@ -978,16 +997,70 @@ defmodule Ampule.Report do
   def hint(_reason, _values, _shared), do: nil
 
   @doc false
-  # The part for the host developer, for the reasons that have one.
+  # The part for the host developer, for the reasons that have one. It is logged
+  # as the rest of a report is, and can have a text of the script in it.
   @spec host(atom, [term]) :: host | nil
   def host(reason, [_name, %{message: _, stack: _} = host])
       when reason in [:command_failed, :check_failed, :text_failed],
-      do: host
+      do: plain_host(host)
 
-  def host(:bad_result, [_label, _why, %{message: _, stack: _} = host]), do: host
-  def host(:bad_answer, [_label, _why, %{message: _, stack: _} = host]), do: host
-  def host(:bad_event, [_label, _why, %{message: _, stack: _} = host]), do: host
+  def host(reason, [_label, _why, %{message: _, stack: _} = host])
+      when reason in [:bad_result, :bad_answer, :bad_event],
+      do: plain_host(host)
+
   def host(_reason, _values), do: nil
+
+  defp plain_host(%{message: message, stack: stack}),
+    do: %{message: plain(message), stack: Enum.map(stack, &plain/1)}
+
+  @doc false
+  # Which of the values that came with a reason are values of the script, in the
+  # order in which the message names them: what the operation that failed was
+  # given. The others are words and numbers for the message.
+  #
+  # A reason that is not here has no such value: what was too large is not there,
+  # and what the host gave is not the script's.
+  @spec failed_on(atom, [term]) :: [term]
+  def failed_on(reason, [a, b])
+      when reason in [
+             :not_numbers,
+             :not_whole_numbers,
+             :not_text,
+             :not_ordered,
+             :not_lists,
+             :range_without_step,
+             :no_field
+           ],
+      do: [a, b]
+
+  def failed_on(reason, [a])
+      when reason in [
+             :division_by_zero,
+             :not_for_text,
+             :no_match,
+             :no_clause,
+             :no_with_clause,
+             :raised,
+             :not_a_function,
+             :improper_list,
+             :not_a_key,
+             :not_a_map,
+             :result_cannot_leave
+           ],
+      do: [a]
+
+  def failed_on(reason, [_word, a]) when reason in [:not_a_number, :not_boolean, :not_a_struct],
+    do: [a]
+
+  def failed_on(:wrong_arity, [function, _count]), do: [function]
+  def failed_on(:no_key, [key, map]), do: [map, key]
+  def failed_on(:no_function_clause, [_name | arguments]), do: arguments
+  def failed_on(:bad_argument, [_name, _needs, value]), do: [value]
+  def failed_on(:bad_argument, [_label, _name, _type, value]), do: [value]
+  def failed_on(:bad_argument, [_label, _name, _type, value, :effect]), do: [value]
+  def failed_on(:argument_cannot_leave, [_label, _name, value]), do: [value]
+  def failed_on(:argument_cannot_leave, [_label, _name, value, :effect]), do: [value]
+  def failed_on(_reason, _values), do: []
 
   defp closest(name, named) do
     case Suggest.closest(name, Enum.map(named, &elem(&1, 0))) do

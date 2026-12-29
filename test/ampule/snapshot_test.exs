@@ -330,13 +330,14 @@ defmodule Ampule.SnapshotTest do
       {:waiting, _request, run} = start(~S|ask("x")|)
 
       assert_raise ArgumentError,
-                   "dump is for a run that can go on, and this run has ended",
+                   "dump is for a run that can go on, or one that failed, and this run has ended",
                    fn ->
                      Ampule.dump(done)
                    end
 
       assert_raise ArgumentError,
-                   "dump is for a run that can go on, and this run has failed",
+                   "dump is for a run that can go on, or one that failed and was started with " <>
+                     "keep_failed: true, and this run has failed without that",
                    fn ->
                      Ampule.dump(failed)
                    end

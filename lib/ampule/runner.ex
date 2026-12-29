@@ -237,7 +237,9 @@ defmodule Ampule.Runner do
   - `:snapshot`: a run to take up, as `c:handle_savepoint/2` or `park/2` gave it, in place
     of `:context` and `:entry`. A snapshot that is signed with the key of the runner has
     the limits of its run. One that is not is held to the limits of the dialect, and to
-    those of `:limits` when a host gave the run others, as `Ampule.load/3` does.
+    those of `:limits` when a host gave the run others, as `Ampule.load/3` does. A run
+    that was started with `keep_failed: true` goes on without that: a runner does not
+    keep what a run holds when it fails, and nor do the snapshots that it makes say so.
   - `:sign`: a key, as a binary. The runner signs the snapshots that it makes with it
     (`Ampule.dump/2`).
   - `:verify`: the key that the snapshot of `:snapshot` must be signed with
@@ -274,7 +276,8 @@ defmodule Ampule.Runner do
   @typedoc ~S"""
   What `start_link/3` gives. A snapshot that is no run of the program is the error
   `{:snapshot, why}`, with the reasons of `t:Ampule.load_error/0`, and with
-  `:out_of_memory`, `:stalled` or `:crashed` for a snapshot that the worker could not read.
+  `:out_of_memory`, `:stalled` or `:crashed` for a snapshot that the worker could not read,
+  and `:failed` for a run that had failed, which cannot go on.
   """
   @type on_start :: {:ok, pid} | :ignore | {:error, {:already_started, pid} | term}
 

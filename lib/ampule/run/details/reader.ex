@@ -50,26 +50,45 @@ defmodule Ampule.Run.Details.Reader do
   @cut %Mark{kind: :too_large, text: "..."}
 
   @doc ~S"""
-  The details of a run that stands at a place. The report is the one that
-  `Ampule.where/1` gives for the run.
+  The details of a run that stands at a place, or that failed there. The report is
+  the one that `Ampule.where/1` gives for the run.
+
+  A run that failed has the values that the operation failed on, with `:cut` for one
+  that was left out. An error without a place, such as one of the context, has `nil`
+  for it, and no calls.
   """
-  @spec read(Run.t(), {non_neg_integer, map, list}, Report.t(), pos_integer, boolean) ::
-          Details.t()
-  def read(%Run{} = run, {_id, _env, _k} = place, %Report{} = report, most, hidden)
-      when is_integer(most) and is_boolean(hidden) do
+  @spec read(
+          Run.t(),
+          Run.place() | nil,
+          [{:ok, term} | :cut],
+          Report.t(),
+          pos_integer,
+          boolean
+        ) :: Details.t()
+  def read(%Run{} = run, place, failed_on, %Report{} = report, most, hidden)
+      when is_list(failed_on) and is_integer(most) and is_boolean(hidden) do
     look = look(run.program, hidden)
     cap = run.limits.value_parts
     {calls, more} = place |> open(look) |> Enum.split(most)
     {calls, beyond} = within(calls, cap, look)
-    {calls, _count} = Enum.map_reduce(calls, count(cap), &call(&1, &2, look))
+    # What a failed run holds was counted when it was kept, so all of it fits.
+    {failed_on, count} = Enum.map_reduce(failed_on, count(cap), &failed_on(&1, &2, look))
+    {calls, _count} = Enum.map_reduce(calls, count, &call(&1, &2, look))
 
     %Details{
       report: report,
       calls: calls,
       more_calls: beyond + length(more),
+      failed_on: failed_on,
       context: context(Run.context(run), cap, look)
     }
   end
+
+  defp failed_on(:cut, count, _look), do: {@cut, count}
+
+  # A variable is a part by itself, and this value is in none.
+  defp failed_on({:ok, value}, %{left: left} = count, look),
+    do: value(value, %{count | left: left + 1}, look)
 
   # What stays the same while a run is read.
   defp look(program, hidden) do
@@ -129,6 +148,7 @@ defmodule Ampule.Run.Details.Reader do
   #
   # The calls inside the library are left out, as in a report. Of those between
   # two calls of the script, the outermost says what the script had called.
+  defp open(nil, _look), do: []
   defp open({id, env, k}, look), do: open([{:ret, env, id} | k], nil, look)
 
   defp open([], _through, _look), do: []

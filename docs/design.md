@@ -71,7 +71,7 @@ The design was shaped by two example domains, and the demo covers both: a teleph
 | Parked | Said of a run that waits for longer, with its state stored and no process holding it. |
 | Savepoint | A wait at which the run is stored. |
 | Snapshot | A run in stored form: a binary. |
-| Details | What a run holds where it stands, as data to look at: every call that has not returned, with its variables and their values (section 10.9). |
+| Details | What a run holds where it stands, or held where it failed, as data to look at: every call that has not returned, with its variables and their values (section 10.9). |
 | Event | Something the host tells a waiting run, such as a hangup or a deadline. |
 | Step | The unit in which the interpreter counts work. |
 | The door | The one check that every value passes when it goes into a script or comes out of one. |
@@ -1028,7 +1028,7 @@ Each of the first four returns an outcome:
 
 **Budgets pause, caps fail.** A run that has used up steps or a quota still has its whole state, so a host can look at where it stands and let it go on. A run that reaches a cap on size or depth has asked for something that cannot be done, and ends with an error. **(P14)**
 
-Options: `entry:` and `context:` and `limits:` for `run`, and `steps:` for every function that runs. Without `steps:` a call runs until the script needs the host or its budget is used up. `entry:` names the block at which a run of a program of blocks starts (section 6.8). A program with a main flow takes no `entry:`.
+Options: `entry:`, `context:`, `limits:` and `keep_failed:` for `run`, and `steps:` for every function that runs. Without `steps:` a call runs until the script needs the host or its budget is used up. With `keep_failed: true` a run that fails can be looked into and stored (section 10.9). `entry:` names the block at which a run of a program of blocks starts (section 6.8). A program with a main flow takes no `entry:`.
 
 A call that makes no sense, such as answering a run that does not wait or starting at an entry the program does not have, raises `ArgumentError`. It is a mistake of the host developer and not of the script. **(P15)**
 
@@ -1143,7 +1143,7 @@ A snapshot holds the version of its format, the hash of the program, the state o
 
 **A run that waits can always be stored. (B35)** What a run holds is measured when it asks for an effect, before the request is made: its variables and its calls, as large as they are written out, against the limit `value_parts`. The arguments of the request are measured apart, like those of a command. A run that holds more ends with the error `:state_too_large`. The walk is charged to the run, one step for every 4 parts. A call that is being worked out counts with the nodes that it has still to work on, one part for each: they are a piece of the program and cost nothing in memory, and a copy of the run has them for itself. **(B176)** A run that waits is therefore never larger than the limit when it is written out or sent to another process, and `dump/2` does not fail on it. The alternative is to measure only when a run is stored. A host would then learn that a run cannot be stored after the request has gone out. The price is that a script cannot wait while it holds more than `value_parts`, so a dialect that sets that limit low sets it for waits as well.
 
-**A paused run is measured when it is stored. (B30)** It holds whatever its script was working on. `dump/2` counts first, with a walk that builds nothing, and gives `{:error, error}` with the reason `:state_too_large` for a run that holds too much. The run is as it was, and can go on to a place where it waits. So `dump/2` returns `{:ok, binary}` or that error. It raises for a run that has ended, which is a mistake of the host.
+**A paused run is measured when it is stored. (B30)** It holds whatever its script was working on. `dump/2` counts first, with a walk that builds nothing, and gives `{:error, error}` with the reason `:state_too_large` for a run that holds too much. The run is as it was, and can go on to a place where it waits. So `dump/2` returns `{:ok, binary}` or that error. It raises for a run that has ended, which is a mistake of the host. A run that failed can be stored when the host asked for that before it failed (section 10.9).
 
 **A text is counted once for every place that holds it.** The walk that measures a run counts what it would write, and a text that two variables hold is written twice. With the default limit of 100,000 parts, at 8 bytes of text for a part, a paused run can be stored while the texts in its variables and in its calls are under 800 KB together. A run in the middle of a search holds the text of the search in the function of the library that searches, and usually in a variable of the script as well. So a search through a text of over about 400 KB cannot be stored while it goes on, and `dump/2` says so with `:state_too_large`. The run is as it was and can go on. Counting and writing a text once is in section 14.
 
@@ -1153,7 +1153,7 @@ A snapshot holds the version of its format, the hash of the program, the state o
 
 **Loading is a border.** `Ampule.load/3` treats every snapshot as text from a stranger and checks it in full. A signature proves in addition that the host wrote it.
 
-- **The binary is gone through before the VM reads it. (B190)** A stored run holds 36 atoms: `nil`, `true` and `false`, the five places at which a run can stand, the 21 kinds of frames, and seven marks of values that are written in a form of their own. An atom of a script and an atom of the host are in it as their names, which are texts. Any other atom is refused where it stands with "it has an atom that no run holds", whether the VM has an atom of that name or not, and a process, a reference, a function and bits that are not whole bytes cannot be decoded. The safe form of `binary_to_term` by itself answered for every name: one that is an atom of the VM was read and went on to the checks, and one that is none could not be decoded. So a refusal told which atoms the VM has, and with them which modules the host has loaded.
+- **The binary is gone through before the VM reads it. (B190)** A stored run holds 38 atoms: `nil`, `true` and `false`, the six places at which a run can stand, one of which is where it failed, the 21 kinds of frames, seven marks of values that are written in a form of their own, and one for a value that was left out. An atom of a script and an atom of the host are in it as their names, which are texts. Any other atom is refused where it stands with "it has an atom that no run holds", whether the VM has an atom of that name or not, and a process, a reference, a function and bits that are not whole bytes cannot be decoded. The safe form of `binary_to_term` by itself answered for every name: one that is an atom of the VM was read and went on to the checks, and one that is none could not be decoded. So a refusal told which atoms the VM has, and with them which modules the host has loaded.
 - It is then decoded with the `:safe` option. That alone is not enough: in the trial, `binary_to_term` with `:safe` still decoded a callable `&System.halt/0`.
 - So everything is checked: the format version, that the hash is the hash of the given program, that every node number exists and is of the right kind for its frame, that every value passes the door (which also puts atoms into their form and checks structs against their shape and the host's check), that the limits are limits (section 9.7), that the counters are numbers within them, and that the whole has no more parts than the limit. The run that is handed back is made anew from what was read.
 - **The frame of a block and the frame of a handler are checked like the others. (B91)** Such a frame is the last of what remains to be done, and nowhere else. It names a block or a handler of the program. That of a handler names a wait that is an effect, and at most 5 calls that are calls.
@@ -1286,7 +1286,7 @@ The functions are `start_link/3` and `start/3`, `reply/3`, `signal/3`, `park/2` 
 
 - **The worker holds the run, and the runner never does.** A run that is paused holds values that nobody has measured (rule 1 in section 9.8). The worker reports with small messages: that a slice is done, with the steps and the number of the node where the run stands; that the run waits, with the request, which has passed the door; that it has ended, with the value, which has passed the door, or with the error, which is text. The runner keeps the last place for the report of a run that it loses, and no state of the run. Whatever is raised in the worker is caught there and reported as one atom, the run ends with the error `:internal`, and the worker ends normally. The two are linked, so that neither outlives the other, and the runner traps exits.
 - **A run that is lost ends with one of three errors. (B126)** `:out_of_memory` when the worker was killed, `:stalled` when the watchdog ended it, and `:worker_failed` when it ended in any other way. Their report has the place where the run stood when its worker reported last, and no variables. For a run that stood inside a function of the library, that is the call of the script into the library **(B171)**. The VM says `killed` for a worker that went over its limit, and says the same when another process kills it, so that is `:out_of_memory` as well. The watchdog is a timer of the runner that looks at the time of the last report. A run that waits is not watched.
-- **A snapshot of the start is read by the worker,** under its limit, and `start_link/3` waits for it. One that is no run of the program gives `{:error, {:snapshot, why}}` with the reason of `Ampule.load/3`, and no callback but `init/1` has run. A run that is taken up asks `handle_effect/2` again for the request that it waited for, with the same number. So a host that parks runs makes its effects safe to ask for twice.
+- **A snapshot of the start is read by the worker,** under its limit, and `start_link/3` waits for it. One that is no run of the program gives `{:error, {:snapshot, why}}` with the reason of `Ampule.load/3`, or with `:failed` for a run that failed and was kept (section 10.9), and no callback but `init/1` has run. A run that is taken up asks `handle_effect/2` again for the request that it waited for, with the same number. So a host that parks runs makes its effects safe to ask for twice.
 - **A savepoint comes before its effect.** At a wait for an effect with `savepoint: true` the worker writes the run out and sends the binary with its report. `handle_savepoint/2` is given it before `handle_effect/2` is asked, and before an event that the runner holds takes the wait. **(B127)** So what the host has stored is a run that waits for that request, whatever happens next.
 - **Parking.** `{:park, state}` from a callback ends the runner at once, and the run is what the host stored last. `park/2` asks from outside, for a run of any dialect: a run that waits is written out by its worker now, a run that is working when it next waits, and the caller gets the binary as the runner ends. A run that ends first gives `{:error, :ended}`. Events that the runner holds at that moment are not in the binary. They are lost with the runner, and telemetry tells of each.
 - **Events.** A run that waits takes an event at once, and its request is given up. No callback tells the host of that: the host gave the event itself, and the telemetry event of the effect ends with `answered: false`. **(B128)** A run that is working has its events held, 32 at the most, and `signal/3` gives `{:error, :full}` for one more. At the next wait the first of them takes it, and `handle_effect/2` is not asked for that request. An event that the run did not come to is reported by telemetry with `taken: false` when the runner ends.
@@ -2012,7 +2012,7 @@ Elixir stays ahead in the last three rows. Warnings and several errors are plann
 
 ### 10.9 Looking into a run
 
-**Status.** Designed on 29 December 2026 with the owner of the project. The first of the four steps under "Building it" is built: the details of a run that waits or is paused, and their text. That part is in section 11 as well. Keeping a run that failed, the callbacks of a runner and the tools are not built. Unless it says otherwise, a measurement is of a throwaway version that ran on a copy of version 0.3.0.
+**Status.** Designed on 29 December 2026 with the owner of the project. The first two of the four steps under "Building it" are built: the details of a run and their text, and keeping a run that failed. That part is in section 11 as well. The callbacks of a runner and the tools are not built. Unless it says otherwise, a measurement is of a throwaway version that ran on a copy of version 0.3.0.
 
 A report is small on purpose: it has the variables of one call, each cut to 70 characters. Whoever looks for a mistake often needs more: what the callers held, and more of a value. And of a run that failed nothing is left but its report. This section adds two things: the **details** of a run, with the variables of every call that has not returned, and a snapshot of a run that failed.
 
@@ -2036,7 +2036,7 @@ A report is small on purpose: it has the variables of one call, each cut to 70 c
 :failed = run.status
 ```
 
-**The option is given once, to `run/2`, and the run remembers it, (B207)** also in its snapshots. A script that waits for days is continued from another place in the code of the host, where an option of each call is soon forgotten. `load/3` takes the option as well, for a run that was stored without it. A run without the option is written as it is today, so the snapshots of version 0.3.0 can still be read.
+**The option is given once, to `run/2`, and the run remembers it, (B207)** also in its snapshots. A script that waits for days is continued from another place in the code of the host, where an option of each call is soon forgotten. `load/3` takes the option as well, for a run that was stored without it. A run without the option is written as it was before, so the snapshots of version 0.3.0 can still be read, and version 0.3.0 can read them. That was tried with 1,070 runs in each direction.
 
 **What the option does.** While the script runs, nothing: the machine does not see it, and a step costs what it cost. When the script fails, the machine gives the reason, the node, the variables and the continuation. The report is made of them, as today, and then they are dropped. With the option they are first counted and written, as `dump/2` counts and writes a paused run, and the failed run keeps the binary. `dump/2` then only puts the header in front, and the signature when there is a key.
 
@@ -2046,9 +2046,13 @@ A report is small on purpose: it has the variables of one call, each cut to 70 c
 
 **A failed run does not go on.** `continue/2`, `resume/3`, `signal/4` and `grant/2` refuse one, as they do now. One that was loaded has the status `:failed` and is refused in the same way, and a runner that is started with one gives `{:error, {:snapshot, :failed}}`.
 
+**A run that could not start is kept as well. (B219)** The value that the host gave for a name of the context can be wrong because of what the host was sent, so a run that fails for `:bad_context` is nothing unusual. With the option it has its report and no calls. So a host that asks for failed runs can store every one of them, and `dump/2` never raises for one.
+
 **What the snapshot holds beside the state** is the message of the error, its hint and its part for the host developer, as text, and the values that the failing operation was given. The place, the calls and the variables of the report are made again from the state, so `where/1` gives the report of the error for a loaded run as well.
 
-**What the operation failed on is kept as it was. (B206)** The message shows it cut, and often nothing else has it. A `case` on the result of a function, a map of six fields that no clause took, gave a message with room for three of them, and the field that mattered was not among the three. No variable held the map. The machine gives those values to the report mixed with words for the message, as in `[:length, "a list", 5]`, so each reason of an error says which of them are values of the script. When the run fits and those values with it do not, the run is written without them.
+**What the operation failed on is kept as it was. (B206)** The message shows it cut, and often nothing else has it. A `case` on the result of a function, a map of six fields that no clause took, gave a message with room for three of them, and the field that mattered was not among the three. No variable held the map. The machine gives those values to the report mixed with words for the message, as in `[:length, "a list", 5]`, so each reason of an error says which of them are values of the script. They are counted after what the run holds, one by one. One that does not fit has a mark in its place, and the others are there: when a map has no such key, the map can be huge, and the key is what one wants to see. **(B218)** At most 255 values are kept, and after the first that does not fit the others are looked at up to 64 parts.
+
+**A run that was loaded is written anew. (B220)** A snapshot that nobody signed can name limits, and the run gets them only as far as the host allows. The binary that a failed run keeps still named the others. When the host then stored the run with a signature, it would have signed them, and limits under its signature are taken as they are. So `load/3` writes the binary again from what it has checked.
 
 #### The details of a run
 
@@ -2120,8 +2124,6 @@ defmodule Ampule.Run.Details.Mark do
 end
 ```
 
-What is built so far has no `failed_on` and does not give `:too_large`: both belong to a run that failed, and come with the second step. Until then a run that failed gives `:not_kept`.
-
 In the example `shipping/1` is a command of the host, and no clause takes what it gives. The message was cut before `status: :blocked`, which is why none does. As data the same value is this, in a dialect that does not declare the names:
 
 ```elixir
@@ -2147,6 +2149,7 @@ In the example `shipping/1` is a command of the host, and no clause takes what i
 - **What the work is bounded by. (B214)** A value that does not fit was counted for nothing, and a script can hold thousands of those. So that counting has a limit of its own, ten times `value_parts`, and after it a value is looked at up to 64 parts. The first 1,000 marks of a value that does not fit have its first characters, 200 at the most, and the others have `...`. A call that would bring the variables of all calls over `value_parts` is counted with `more_calls`. The nearest call is always there.
 - **A variable that cannot be read at the place,** because the branch that bound it is over, is there and is marked as not visible. The ones that can be read come first, and are counted first. **(B215)** A name that was bound more than once is visible once, with the value that a report shows (choice 197).
 - **A field of a struct that scripts cannot read has a mark in the place of its value. (B209)** So whoever looks sees that something was left out. With `hidden: true` the value is there. A snapshot holds those fields in any case, because a run that goes on needs them.
+- **`failed_on` is a list,** in the order in which the message names the values: for `a + b` both, for a call that no clause takes its arguments one by one. It is empty for a run that has not failed, and for an error that is not about a value of the script, such as calls that are nested too deep, a value that would have been too large, and a command that failed.
 - `calls:` is the most calls, 50 when it is not given.
 - `format/2` writes values as a script writes them, with the renderer of reports. It takes `source:`, `loader:` and `host:` as `Ampule.Report.format/2` does, and `width:`, the most characters of a value, 1,000 when it is not given. What it gives passes `Ampule.Report.plain/1` (rule 22 in section 9.8).
 
@@ -2162,7 +2165,7 @@ A snapshot has the numbers of nodes and of variables. Their names and places are
 - **It keeps the program itself and does not compile the text again.** The hash covers neither names nor places (section 7.3), so a program of the same script in another layout is taken, and shows its own lines and names.
 - **A later version of Ampule can refuse the program,** and with it the snapshot, as for a run that waits (choice 154).
 
-A failed run is also read like any other in that its structs are checked by the host. When the check has become stricter since, the snapshot is refused with `{:invalid_struct, why}`.
+A failed run is also read like any other in that its structs are checked by the host. When the check has become stricter since, the snapshot is refused with `{:invalid_struct, why}`. Looking into a run that is in memory does not ask the host again, because its structs were checked when they came in. **(B222)**
 
 #### Safety
 
@@ -2179,6 +2182,7 @@ A failed run is also read like any other in that its structs are checked by the 
 - **Neither is `handle_savepoint/2`:** a host stores what that one is given as the place to start again from, and a run that failed must not take the place of the last good savepoint.
 - **Neither is called** for a run that ended with a value, for one that waits, at the end of a slice, for a run whose worker is gone, and for one that did not start because its context was refused.
 - **The worker tells the error first and writes the snapshot after that.** The run is written in the process that holds it, because sending its state to another one is what must not happen. That process has a limit on its memory, and a run that fails can be close to it. When the worker is killed while it writes, the host is given the error of the script and no snapshot, where it would otherwise read `:out_of_memory`. So the worker does not use the option of `run/2`, which writes before the error is given back. It holds the state for the moment between the two, and the state never leaves it.
+- **A run that was started with `keep_failed: true` goes on in a runner without it. (B221)** Its snapshot can come from a run outside of a runner. For the reason above, the worker takes the option off when it loads the run, and the snapshots that it makes do not have it. A host that loads one with `load/3` can give the option again.
 - **`Ampule.Runner.snapshot/2` takes a snapshot from outside, and the run goes on.** A run that waits or is paused is written at once, and one that is working at the end of its slice, for which the worker looks at its messages between two slices. **(B211)** That is the answer to "what is it doing all this time?". It is a snapshot like any other: a host that starts a second run with it asks for the effects that follow a second time. A command that does not return holds this up as it holds up everything else, until the watchdog ends it.
 - **Telemetry** has `[:ampule, :runner, :kept]` for both callbacks, with the bytes of the snapshot and whether the run failed or is paused, or with the word that it was too large.
 
@@ -2205,7 +2209,9 @@ A failed run is also read like any other in that its structs are checked by the 
 - **Making the details** took 11 µs in the middle and 1.8 ms at the most. The throwaway version made every value into a text of up to 1,000 characters.
 - **The version that was built,** which gives the values themselves, was measured on the same scripts, stopped at a random step. It took 67 µs in the middle, 1.1 ms for 95 of 100 and 10 ms at the most, and as a copy the details had 4 KB, 22 KB and 8.9 MB. The 123 paused runs that are too large for a snapshot all have details, and 119 of them a mark for what does not fit.
 - **Scripts that were written to make it slow** came to 46 ms, with 20,000 variables that each hold a tuple of 2^60 parts, and to a copy of 17 MB, with 98,000 variables in 50 calls. A run that holds nearly 100,000 parts in function values needs a process of 12 MB for its details, as much as for its snapshot.
-- **Not tried:** storing what the operation failed on.
+- **Keeping a run that failed, as it was built,** was measured on another 3,000 scripts, which ran to their end. Of 2,124 that failed, 1,801 were kept, and each came back from its snapshot as the same run, with the report of its error. 323 were too large. The option took 5 µs in the middle, 2.5 ms for 95 of 100 and 9 ms at the most. A snapshot had 711 bytes, 538 KB and 1.1 MB. Reading it back, which writes it again, took 33 µs, 8 ms and 27 ms, and the details 56 µs, 5 ms and 16 ms. 1,256 of the runs had failed on a value of the script, and ten of those on one that did not fit.
+- **A script that does not fail** takes as long with the option as without it.
+- **Keeping a run takes memory in the process that runs it,** as much as storing a paused run. The worst that the fuzz tests found is a script that puts function values into each other until they have nearly 100,000 parts. It runs in a process of 1 MB, and needs 16 MB when it is kept, 24 MB when it is loaded and 32 MB for its details. The same script, paused shortly before it fails, needs 16 MB, 24 MB and 20 MB. Simple scripts are far from that: one with two orders in a list takes 128 KB with the option and without it, and one with 10,000 orders 8 MB in the place of 4 MB. Of 357 random scripts that were kept, half needed 512 KB or less to run and be kept, and the largest 24 MB.
 - **One failed run in six was too large.** The generator makes large values on purpose. Most often it was a script that calls itself without end, which holds 10,000 calls when it fails, or one that made a value over a limit.
 - **No process was killed while it wrote.** That the worker tells the error first is a precaution, and costs nothing.
 
@@ -2214,7 +2220,7 @@ A failed run is also read like any other in that its structs are checked by the 
 Each step is of use without the next.
 
 1. `Ampule.details/2` and `Ampule.Run.Details.format/2`, for a run that waits or is paused. That works for every run that is stored today. (done)
-2. `keep_failed: true`, and `dump/2`, `load/3`, `where/1` and `details/2` for a run that failed.
+2. `keep_failed: true`, and `dump/2`, `load/3`, `where/1` and `details/2` for a run that failed. (done)
 3. `handle_failed/2`, `handle_paused/2` and `Ampule.Runner.snapshot/2`.
 4. The task and the view in the notebooks, and a part of the guide on debugging.
 
@@ -2265,7 +2271,7 @@ defmodule Ampule do
   @spec grant(Ampule.Run.t(), keyword) :: Ampule.Run.t()
   @spec where(Ampule.Run.t()) :: Ampule.Report.t()
   @spec details(Ampule.Run.t(), keyword) ::
-          {:ok, Ampule.Run.Details.t()} | {:error, :not_kept | :ended}
+          {:ok, Ampule.Run.Details.t()} | {:error, :not_kept | :too_large | :ended}
   @type load_error ::
           :not_a_snapshot
           | {:format, non_neg_integer}
@@ -2298,6 +2304,7 @@ defmodule Ampule.Run do
           effects: %{atom => pos_integer},
           quotas: %{atom => pos_integer},
           limits: Ampule.Limits.t(),
+          keep_failed: boolean,
           state: state
         }
 end
@@ -2323,6 +2330,7 @@ defmodule Ampule.Run.Details do
           report: Ampule.Report.t(),
           calls: [call],
           more_calls: non_neg_integer,
+          failed_on: [value],
           context: [{name :: String.t(), value}]
         }
 
@@ -2932,6 +2940,14 @@ Made while the first step of it was built, on the same day. The owner of the pro
 215. **The variables that can be read at the place come first,** and the others after them, each in the order of their slots. So what most readers want to see is counted before the values of branches that are over. The alternative is one order for all, with the ones that cannot be read in between.
 216. **A function value that is held too often does not fit as a whole.** What a function value holds is counted as part of it, as a snapshot counts it, and it gets the mark `:too_large` and not `:function` when that is too much. The alternative is a mark with its place and with marks for what it holds, which needs a rule for where such a mark stops.
 217. **A variable that the last statement of a block binds is not there.** Nothing can read it, so the compiler gives it no name, and a report does not have it either.
+
+Made while the second step was built, on the same day. The owner of the project was shown them before the step was committed:
+
+218. **Of the values that an operation failed on, each is kept that fits.** Section 10.9 said that the run is written without them when they do not all fit. Then the key that a huge map does not have is lost with the map. The price is a mark more in the form of a snapshot, and a limit on the counting: 255 values, and 64 parts for each after the first that does not fit.
+219. **A run that could not start is kept when the host asks for failed runs,** with its report, no calls and no context. The value that was refused is in the message, cut, and in nothing else. The alternative is that `dump/2` raises for it, and a host then has to tell this error from all others before it stores a run.
+220. **A failed run that is loaded is written anew.** Keeping the binary as it came is cheaper, and would bring limits that a stranger wrote under the signature of the host. Writing it is at most a fifth of the time that reading a failed run takes, in the middle, and at most 37 of 100 over all runs that were measured.
+221. **A runner takes the option off a run that it loads.** The alternative is to refuse such a snapshot, or to let the worker write the run before it tells the error, which can end the worker without the error being told. With the third step a runner has its own way to keep a run.
+222. **`details/2` does not ask the host about the structs of a failed run,** and `load/3` does. Otherwise a check with another answer than a moment ago, for instance one that looks at a date, would keep the host from looking into a run that it has in its hands.
 
 ## 14. Later
 

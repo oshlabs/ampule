@@ -27,6 +27,7 @@ defmodule Ampule.StorageFuzzTest do
   alias Ampule.Report
   alias Ampule.Request
   alias Ampule.Run
+  alias Ampule.Run.Details
   alias Ampule.Test.Blocks
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
@@ -62,11 +63,12 @@ defmodule Ampule.StorageFuzzTest do
                 answers <- integer(0..3),
                 pick <- integer(0..3),
                 event <- event(),
+                keep <- boolean(),
                 changes <- Mutate.changes(:run),
                 flips <- flips(),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(60) do
-        start = {dialect(unquote(dialect)), pick, limits, steps, answers, event}
+        start = {dialect(unquote(dialect)), pick, limits, steps, answers, event, keep}
 
         outcome =
           Fuzz.guarded(fn -> rules_of_a_run(script, start, changes, flips) end,
@@ -77,6 +79,7 @@ defmodule Ampule.StorageFuzzTest do
         assert match?({:ok, :kept, _micros}, outcome),
                "#{Fuzz.broken(outcome)} with limits #{inspect(limits)}, block #{pick}, a first call of #{steps} steps, " <>
                  "#{answers} answers, the event #{inspect(event, limit: 20, printable_limit: 100)}, " <>
+                 "#{if keep, do: "kept when it fails", else: "not kept when it fails"}, " <>
                  "the changes #{inspect(changes, limit: 30)} and the bits #{inspect(flips)}, " <>
                  "this script:\n\n" <> shown(script)
       end
@@ -109,10 +112,11 @@ defmodule Ampule.StorageFuzzTest do
                 answers <- integer(0..3),
                 pick <- integer(0..3),
                 event <- event(),
+                keep <- boolean(),
                 place <- integer(0..5_000),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(30) do
-        start = {dialect(unquote(dialect)), pick, limits, steps, answers, event}
+        start = {dialect(unquote(dialect)), pick, limits, steps, answers, event, keep}
 
         outcome =
           Fuzz.guarded(fn -> rules_of_an_atom_in_a_run(script, start, place) end,
@@ -166,12 +170,13 @@ defmodule Ampule.StorageFuzzTest do
   # Runs in the guarded process, and gives :kept or which rule was broken.
   defp rules_of_a_run(
          script,
-         {dialect, _pick, _limits, _steps, _answers, _event} = start,
+         {dialect, _pick, _limits, _steps, _answers, _event, _keep} = start,
          changes,
          flips
        ) do
     with {:ok, program} <- compiled(script, dialect),
-         {kind, _what, run} when kind in [:waiting, :paused] <- stop(program, start),
+         {kind, _what, run} when kind != :done <- stop(program, start),
+         true <- kind != :error or run.keep_failed,
          {:ok, snapshot} <- Ampule.dump(run) do
       Fuzz.first_broken([
         {"a snapshot that nobody changed came back as another run",
@@ -182,16 +187,17 @@ defmodule Ampule.StorageFuzzTest do
          fn -> loaded(flipped(snapshot, flips), program) != :kept end}
       ])
     else
-      # The script does not compile, the run has ended, or it holds too much
-      # to be stored where it is paused.
+      # The script does not compile, the run has ended and is not kept, or it
+      # holds too much to be stored where it is paused or failed.
       _nothing_to_store -> :kept
     end
   end
 
   # The run after a first call, some answers and an event. A script of blocks
   # starts at one of its blocks.
-  defp stop(program, {_dialect, pick, limits, steps, answers, event}) do
-    opts = [steps: steps, limits: limits, context: @context] ++ entry(program, pick)
+  defp stop(program, {_dialect, pick, limits, steps, answers, event, keep}) do
+    opts =
+      [steps: steps, limits: limits, context: @context, keep_failed: keep] ++ entry(program, pick)
 
     program
     |> Ampule.run(opts)
@@ -212,10 +218,12 @@ defmodule Ampule.StorageFuzzTest do
   defp answered(outcome, _answers), do: outcome
 
   # A run that waits is told of the event. When a handler takes it over and
-  # does not end at once, the run is stored inside the handler.
+  # does not end at once, the run is stored inside the handler, and one that is
+  # kept when it fails is stored where the handler failed.
   defp told({:waiting, _request, run} = outcome, {event, value}) do
     case Ampule.signal(run, event, value, steps: 200) do
       {kind, _what, _run} = handling when kind in [:waiting, :paused] -> handling
+      {:error, _error, %Run{keep_failed: true}} = failed -> failed
       _ended -> outcome
     end
   end
@@ -269,11 +277,19 @@ defmodule Ampule.StorageFuzzTest do
   defp a_run(run) do
     Fuzz.first_broken([
       {"the limits of the run are not limits", fn -> not Limits.valid?(run.limits) end},
-      {"the run neither waits nor is paused", fn -> run.status not in [:waiting, :paused] end},
+      {"the run neither waits, nor is paused, nor has failed and was kept",
+       fn ->
+         run.status not in [:waiting, :paused] and
+           {run.status, run.keep_failed} != {:failed, true}
+       end},
       {"the run waits without a request, or has a request and does not wait",
        fn -> run.status == :waiting != is_struct(run.request, Request) end},
       {"where/1 gives no report that can be shown", fn -> not shown?(Ampule.where(run)) end},
-      {"the run does not go on as a run", fn -> not outcome?(gone_on(run)) end},
+      {"the run does not go on as a run",
+       fn -> run.status != :failed and not outcome?(gone_on(run)) end},
+      {"a run that failed goes on", fn -> run.status == :failed and goes_on?(run) end},
+      {"the run cannot be looked into",
+       fn -> not match?({:ok, %Details{}}, Ampule.details(run)) end},
       {"the run does not come back the same when it is stored again",
        fn -> not stored_again?(run) end}
     ])
@@ -290,6 +306,26 @@ defmodule Ampule.StorageFuzzTest do
     do: Ampule.resume(run, Host.answer(run.request), steps: 300)
 
   defp gone_on(%Run{status: :paused} = run), do: Ampule.continue(run, steps: 300)
+
+  # Whether one of the functions that let a run go on takes it.
+  defp goes_on?(run) do
+    Enum.any?(
+      [
+        &Ampule.continue(&1, steps: 300),
+        &Ampule.resume(&1, nil, steps: 300),
+        &Ampule.signal(&1, :poke, nil, steps: 300),
+        &Ampule.grant(&1, steps: 300)
+      ],
+      &takes?(&1, run)
+    )
+  end
+
+  defp takes?(function, run) do
+    _taken = function.(run)
+    true
+  rescue
+    ArgumentError -> false
+  end
 
   defp outcome?({:done, _value, %Run{status: :done}}), do: true
   defp outcome?({:waiting, %Request{}, %Run{status: :waiting}}), do: true
@@ -370,18 +406,19 @@ defmodule Ampule.StorageFuzzTest do
 
   defp rules_of_an_atom_in_a_run(
          script,
-         {dialect, _pick, _limits, _steps, _answers, _event} = start,
+         {dialect, _pick, _limits, _steps, _answers, _event, _keep} = start,
          place
        ) do
     with {:ok, program} <- compiled(script, dialect),
-         {kind, _what, run} when kind in [:waiting, :paused] <- stop(program, start),
+         {kind, _what, run} when kind != :done <- stop(program, start),
+         true <- kind != :error or run.keep_failed,
          {:ok, <<"AMPR", 1, 0, hash::binary-size(32), body::binary>>} <- Ampule.dump(run) do
       an_atom(body, place, "it has an atom that no run holds", fn body ->
         Ampule.load(<<"AMPR", 1, 0, hash::binary, body::binary>>, program)
       end)
     else
-      # The script does not compile, the run has ended, or it holds too much
-      # to be stored where it is paused.
+      # The script does not compile, the run has ended and is not kept, or it
+      # holds too much to be stored where it is paused or failed.
       _nothing_to_store -> :kept
     end
   end
@@ -485,7 +522,14 @@ defmodule Ampule.StorageFuzzTest do
     assert a_run(%{run | request: nil}) =~ "waits without a request"
 
     {:done, _value, done} = Ampule.resume(run, "ada")
-    assert a_run(done) =~ "neither waits nor is paused"
+    assert a_run(done) =~ "neither waits, nor is paused, nor has failed"
+
+    {:error, _error, failed} = Ampule.resume(run, 5)
+    assert a_run(failed) =~ "neither waits, nor is paused, nor has failed"
+    {:error, _error, failed} = Ampule.resume(%{run | keep_failed: true}, 5)
+    assert a_run(failed) == :kept
+    refute goes_on?(failed)
+    assert goes_on?(run)
 
     assert refusal_of_a_run?({:damaged, "it is not the state of a run"})
     refute refusal_of_a_run?({:damaged, :nope})
@@ -501,8 +545,9 @@ defmodule Ampule.StorageFuzzTest do
 
     assert loaded(flipped(snapshot, [{50, 0}]), program) == :kept
     assert flipped(<<0, 0>>, [{3, 1}]) == <<0, 2>>
-    start = {dialect(Toolbox), 0, [], 100, 0, nil}
+    start = {dialect(Toolbox), 0, [], 100, 0, nil, true}
     assert rules_of_a_run("x = 1\nask(\"a\")", start, [{:add, 0, 1}], [{60, 3}]) == :kept
+    assert rules_of_a_run("x = 1\nx + nil", start, [{:add, 0, 1}], [{60, 3}]) == :kept
     assert rules_of_a_run("1 +", start, [{:add, 0, 1}], [{60, 3}]) == :kept
 
     stored = Program.dump(program)
@@ -520,10 +565,43 @@ defmodule Ampule.StorageFuzzTest do
     assert rules_of_a_program("1 +", Toolbox, [{:add, 5, 1}], [{60, 3}]) == :kept
   end
 
+  # The property says little about runs that failed when few of them are stored,
+  # or when every change to one is refused.
+  test "runs that failed are stored, and what is changed in them is refused or loaded" do
+    scripts = Generators.sample(Generators.script(), 600, 1)
+    changes = Generators.sample(Mutate.changes(:run), 600, 2)
+    start = {dialect(Toolbox), 0, [], 3_000, 2, nil, true}
+
+    seen =
+      for {source, changes} <- Enum.zip(scripts, changes) do
+        outcome = Fuzz.guarded(fn -> failed_and_changed(source, start, changes) end)
+        assert {:ok, seen, _micros} = outcome, source
+        seen
+      end
+
+    seen = Enum.frequencies(seen)
+    assert Map.get(seen, :failed, 0) > 20, "a changed run that failed was loaded seldom"
+    assert Map.get(seen, :refused, 0) > 100, "a changed run that failed was refused seldom"
+  end
+
+  defp failed_and_changed(source, start, changes) do
+    with {:ok, program} <- compiled(source, elem(start, 0)),
+         {:error, _error, run} <- stop(program, start),
+         {:ok, snapshot} <- Ampule.dump(run) do
+      case Ampule.load(changed(snapshot, changes), program) do
+        {:ok, loaded} -> loaded.status
+        {:error, _why} -> :refused
+      end
+    else
+      {:error, %Ampule.Error{reason: :state_too_large}} -> :too_large
+      _no_failed_run -> :other
+    end
+  end
+
   test "a run is stored inside a handler and at a block" do
     source = "ask(\"a\")\n\non :poke, what do\n  [what, ask(\"b\")]\nend"
     {:ok, program} = Ampule.compile(source, Toolbox, file: "fuzz.amp")
-    start = fn event -> {dialect(Toolbox), 0, [], 100, 0, event} end
+    start = fn event -> {dialect(Toolbox), 0, [], 100, 0, event, false} end
 
     # The event took the run over, and the frame of the handler is what is stored.
     assert {:waiting, %Request{args: ["b"]}, handling} = stop(program, start.({:poke, 1}))
@@ -542,7 +620,7 @@ defmodule Ampule.StorageFuzzTest do
 
     blocks = "main do\n  1\nend\n\nstep 2 do\n  ask(\"a\")\nend\n\non :stop do\n  ask(\"b\")\nend"
     {:ok, program} = Ampule.compile(blocks, Blocks.dialect(), file: "fuzz.amp")
-    start = fn pick, event -> {Blocks.dialect(), pick, [], 100, 0, event} end
+    start = fn pick, event -> {Blocks.dialect(), pick, [], 100, 0, event, false} end
 
     assert entry(program, 5) == [entry: {:step, 2}]
     assert {:done, 1, _run} = stop(program, start.(0, nil))
@@ -565,10 +643,14 @@ defmodule Ampule.StorageFuzzTest do
 
     toolbox = Toolbox.__dialect__()
     {:ok, program} = compiled(built, toolbox)
-    assert {:waiting, %Request{args: ["a"]}, _run} = stop(program, {toolbox, 0, [], 100, 0, nil})
+
+    assert {:waiting, %Request{args: ["a"]}, _run} =
+             stop(program, {toolbox, 0, [], 100, 0, nil, false})
 
     for change <- [[{:add, 0, 1}], [{:add, 5, 1}], [{:put, 3, []}], [{:drop, 2}, {:twice, 9}]] do
-      assert rules_of_a_run(built, {toolbox, 0, [], 100, 0, nil}, change, [{60, 3}]) == :kept
+      assert rules_of_a_run(built, {toolbox, 0, [], 100, 0, nil, true}, change, [{60, 3}]) ==
+               :kept
+
       assert rules_of_a_program(built, toolbox, change, [{700, 3}]) == :kept
     end
 

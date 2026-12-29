@@ -645,6 +645,33 @@ defmodule Ampule.RunnerTest do
       refute_received {:outcome, _runner, _outcome}
     end
 
+    test "of a run that failed is an error of the start" do
+      program = Script.compile!("1 + nil", dialect: Tools)
+      opts = [context: @context, keep_failed: true]
+      {:error, _error, run} = Ampule.run(program, opts)
+      {:ok, snapshot} = Ampule.dump(run)
+
+      assert started(Flow, [owner: self()], program: program, snapshot: snapshot) ==
+               {:error, {:snapshot, :failed}}
+
+      refute_received {:outcome, _runner, _outcome}
+    end
+
+    # The worker tells the error of a run, and must not first take the memory to
+    # write out what the run held.
+    test "of a run that is to be kept when it fails goes on without that" do
+      program = Script.compile!(@review, dialect: Tools)
+      {:waiting, _request, run} = Ampule.run(program, context: @context, keep_failed: true)
+      {:ok, snapshot} = Ampule.dump(run)
+
+      host = [owner: self(), effect: fn _request -> :wait end]
+      {:ok, runner} = started(Flow, host, program: program, snapshot: snapshot)
+      assert_receive {:effect, ^runner, %Request{id: 1}}, @wait
+      assert {:ok, parked} = Runner.park(runner)
+      assert {:ok, loaded} = Ampule.load(parked, program)
+      assert loaded == %{run | keep_failed: false}
+    end
+
     test "of a run that is paused goes on at once" do
       program =
         Script.compile!("def count(n), do: if(n < 2000, do: count(n + 1), else: n)\ncount(0)",

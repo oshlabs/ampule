@@ -109,19 +109,28 @@ defmodule Ampule.Runner.Worker do
 
   defp begin(state, {:load, snapshot, program, key, limits}) do
     case Ampule.load(snapshot, program, verify: key, limits: limits) do
-      {:ok, %Run{status: :waiting} = run} ->
-        tell(state, {:loaded, run.limits})
-        tell(state, {:waiting, run.request, nil, run.steps, Run.node(run)})
-        idle(state, run)
+      # It can be looked into, and cannot go on.
+      {:ok, %Run{status: :failed}} ->
+        tell(state, {:not_loaded, :failed})
 
       {:ok, %Run{} = run} ->
         tell(state, {:loaded, run.limits})
-        go_on(state, run)
+        loaded(state, %{run | keep_failed: false})
 
       {:error, why} ->
         tell(state, {:not_loaded, why})
     end
   end
+
+  # A run that keeps what it holds when it fails writes that before its error is
+  # given back. In here that could take the memory that is left, and the worker
+  # would end without having told the error. So a runner does not keep it.
+  defp loaded(state, %Run{status: :waiting} = run) do
+    tell(state, {:waiting, run.request, nil, run.steps, Run.node(run)})
+    idle(state, run)
+  end
+
+  defp loaded(state, run), do: go_on(state, run)
 
   # A run pays what it owes with the steps of its next calls (design 8.1). The
   # worker brings those steps on top of the steps of a slice, in one call. A

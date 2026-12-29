@@ -44,7 +44,8 @@ defmodule Ampule.Run do
     request: nil,
     steps: 0,
     effects: %{},
-    quotas: %{}
+    quotas: %{},
+    keep_failed: false
   ]
 
   @typedoc ~S"""
@@ -55,7 +56,18 @@ defmodule Ampule.Run do
   @type status :: :waiting | :paused | :done | :failed
 
   @typedoc false
-  @type kept :: {Machine.state(), debt :: integer} | {:done} | {:failed, Report.t()}
+  # What is left of a run that failed is the report of its error and, when the
+  # host asked for it, the state as a binary, as Ampule.Snapshot writes it. The
+  # state itself is not there: a script can make one that is small in memory and
+  # huge as a copy, and a run that failed is sent to another process like any
+  # other plain data.
+  @type kept ::
+          {Machine.state(), debt :: integer}
+          | {:done}
+          | {:failed, Report.t(), binary | :not_kept | :too_large}
+
+  @typedoc false
+  @type place :: {node :: non_neg_integer, variables :: map, continuation :: list}
 
   @typedoc "What the interpreter keeps of a run. A host must not rely on what is inside."
   @opaque state :: {kept, context :: map}
@@ -71,6 +83,8 @@ defmodule Ampule.Run do
   - `:quotas`: how often it can ask for each effect that has a quota. A run starts with
     the quotas of its dialect, and `Ampule.grant/2` raises them for one run.
   - `:limits`: its limits. `Ampule.grant/2` raises the steps of one run.
+  - `:keep_failed`: whether what it holds is kept when it fails, as `Ampule.run/2` was
+    told with the option of that name.
   - `:state`: what the interpreter keeps.
 
   No counter of a run goes beyond 2^60 - 1. The steps stay at that number, and a run
@@ -87,6 +101,7 @@ defmodule Ampule.Run do
           effects: %{atom => pos_integer},
           quotas: %{atom => pos_integer},
           limits: Limits.t(),
+          keep_failed: boolean,
           state: state
         }
 
@@ -144,7 +159,8 @@ defmodule Ampule.Run do
 
   @doc false
   # What the interpreter keeps: for a run that can go on where it stands and the
-  # steps that its last call took beyond its own, for a failed run the report.
+  # steps that its last call took beyond its own, for a failed run the report
+  # and what was kept of it.
   @spec kept(t) :: kept
   def kept(%__MODULE__{state: {kept, _context}}), do: kept
 
@@ -172,7 +188,7 @@ defmodule Ampule.Run do
   @doc false
   # Where a run stands that can go on: the node, the variables of the active
   # function and the continuation. Gives nil for a run that has ended.
-  @spec place(t) :: {non_neg_integer, map, list} | nil
+  @spec place(t) :: place | nil
   def place(%__MODULE__{state: {{machine, debt}, _context}}) when is_integer(debt) do
     # Every state of the machine has its node in the second place, and ends with
     # the variables, the continuation and the depth of the calls.

@@ -11,7 +11,17 @@ defmodule Ampule.Snapshot do
   #
   # The state is where the run stands, the context, the limits and the counters
   # of the run. The program is not in it: a snapshot names its program by the
-  # hash, and the host keeps programs.
+  # hash, and the host keeps programs. A run that is to be kept when it fails has
+  # one element more in its state, which is true.
+  #
+  # ## A run that failed
+  #
+  # It is written at the moment it fails, when the host asked for that, and the
+  # run keeps the binary in the place of its state (design 10.9). It stands where
+  # it failed, so it is written and read like a paused run. With it go the texts
+  # of its report that cannot be made again, which are the message, the hint and
+  # the part for the host developer, and the values that the operation which
+  # failed was given. The rest of the report is made again when the run is read.
   #
   # ## Writing
   #
@@ -71,6 +81,7 @@ defmodule Ampule.Snapshot do
   alias Ampule.Pattern
   alias Ampule.Pattern.Compiled
   alias Ampule.Program
+  alias Ampule.Report
   alias Ampule.Request
   alias Ampule.Run
   alias Ampule.Stored
@@ -92,11 +103,23 @@ defmodule Ampule.Snapshot do
   #
   # decode/1 refuses a binary that has any other atom. So a new state of the
   # machine, a new kind of frame and a new mark are written here as well.
-  @states [:eval, :effect, :cont, :back, :wait]
+  @states [:eval, :effect, :cont, :back, :wait, :failed]
   @frames [:seq, :match, :if, :case, :op1, :op2l, :op2r, :logic, :interp, :build, :field] ++
             [:args, :cargs, :eargs, :largs, :applyf, :applya, :with, :ret, :block, :took]
-  @marks [:a, :t, :m, :f, :x, :r, :s]
+  @marks [:a, :t, :m, :f, :x, :r, :s, :cut]
   @names Map.new([nil, true, false] ++ @states ++ @frames ++ @marks, &{Atom.to_string(&1), &1})
+
+  # What is kept of the values that an operation failed on: so many at the most,
+  # and once one of them did not fit, the others are looked at up to so many
+  # parts. A call can have hundreds of arguments, each of them huge as a copy.
+  @most_failed_on 255
+  @few 64
+
+  # The bytes of a text of a report, and the frames of the host in it. Ampule
+  # makes them much shorter, but for a message that has a long type of the
+  # dialect in it.
+  @text_bytes 10_000
+  @most_frames 20
 
   @typedoc "Why a binary is not a run that can be loaded."
   @type refusal ::
@@ -266,13 +289,71 @@ defmodule Ampule.Snapshot do
   """
   @spec dump(Run.t(), binary | nil) :: {:ok, binary} | :over
   def dump(%Run{} = run, key) when is_binary(key) or is_nil(key) do
-    {machine, debt} = Run.kept(run)
+    case Run.kept(run) do
+      {:failed, _report, body} when is_binary(body) ->
+        {:ok, seal(run.program.hash, body, key)}
+
+      {:failed, _report, :too_large} ->
+        :over
+
+      # A paused run can hold far more than may be written. Its state is counted
+      # first, by the walk that builds nothing, so that a run which is refused
+      # costs no memory.
+      {machine, debt} ->
+        if storable?(machine, run.limits.value_parts),
+          do: {:ok, seal(run.program.hash, body(run, machine, debt), key)},
+          else: :over
+    end
+  catch
+    :over -> :over
+  end
+
+  @doc ~S"""
+  What a run keeps when it fails: the state in which it failed, as a binary.
+
+  The run has the status and the counters of a failed run. The place is where it
+  failed, or `nil` for an error that has none, and the values are those that the
+  operation which failed was given (`Ampule.Report.failed_on/2`). A value that does
+  not fit beside what the run holds is left out, with a mark in its place.
+
+  Gives `:too_large` for a run that holds more parts than its limit `:value_parts`
+  allows, where it failed.
+  """
+  @spec keep(Run.t(), Report.t(), Run.place() | nil, [term]) :: binary | :too_large
+  def keep(%Run{} = run, %Report{} = report, place, values) when is_list(values) do
     cap = run.limits.value_parts
 
-    # A paused run can hold far more than may be written. Its state is counted
-    # first, by the walk that builds nothing, so that a run which is refused
-    # costs no memory.
-    if storable?(machine, cap), do: written(run, machine, debt, cap, key), else: :over
+    case held_at(place, cap) do
+      {:ok, parts} ->
+        values = values |> Enum.take(@most_failed_on) |> fitting(cap - parts, cap)
+        body(run, {:failed, place, report, values}, 0)
+
+      :over ->
+        :too_large
+    end
+  rescue
+    # Whatever goes wrong here must not take the error of the script with it, nor
+    # carry its values out in a stack trace. A run that cannot be written is one
+    # that cannot be stored.
+    _exception -> :too_large
+  catch
+    _kind, _reason -> :too_large
+  end
+
+  defp held_at(nil, _cap), do: {:ok, 0}
+  defp held_at({_id, env, k}, cap), do: measure(env, k, cap)
+
+  # A value that does not fit was counted for nothing, so after the first of
+  # them the others are looked at up to a few parts.
+  defp fitting([], _left, _most), do: []
+
+  defp fitting([value | values], left, most) do
+    looked = min(left, most)
+
+    case left_after(value, looked) do
+      :over -> [:cut | fitting(values, left, @few)]
+      rest -> [{:ok, value} | fitting(values, left - (looked - rest), most)]
+    end
   end
 
   # A run that waits was measured when it began to wait.
@@ -288,8 +369,9 @@ defmodule Ampule.Snapshot do
   defp storable?(:over, _env, _k), do: false
   defp storable?(left, env, k), do: measure(env, k, left) != :over
 
-  defp written(run, machine, debt, cap, key) do
+  defp body(run, machine, debt) do
     limits = run.limits
+    cap = limits.value_parts
 
     state =
       {{limits.source_bytes, limits.run_steps, limits.call_depth, limits.value_bytes,
@@ -297,9 +379,8 @@ defmodule Ampule.Snapshot do
        counts(run.effects), counts(run.quotas), put_context(Run.context(run), cap),
        put_machine(machine, run.request, cap)}
 
-    {:ok, seal(run.program.hash, :erlang.term_to_binary(state, minor_version: 2), key)}
-  catch
-    :over -> :over
+    state = if run.keep_failed, do: Tuple.insert_at(state, tuple_size(state), true), else: state
+    :erlang.term_to_binary(state, minor_version: 2)
   end
 
   defp seal(hash, body, nil), do: <<@magic, @format, 0, hash::binary, body::binary>>
@@ -358,6 +439,46 @@ defmodule Ampule.Snapshot do
     whole!(left)
     {:wait, id, args, env, k}
   end
+
+  defp put_machine({:failed, place, report, values}, _request, cap) do
+    {place, left} = put_place(place, cap)
+    {values, left} = put_failed_on(values, left)
+    whole!(left)
+    {:failed, place, put_report(report), values}
+  end
+
+  defp put_place(nil, left), do: {nil, left}
+
+  defp put_place({id, env, k}, left) do
+    {env, left} = put_env(env, left)
+    {k, left} = put_frames(k, left)
+    {{id, env, k}, left}
+  end
+
+  defp put_failed_on([], left), do: {[], left}
+
+  defp put_failed_on([:cut | values], left) do
+    {values, left} = put_failed_on(values, left)
+    {[:cut | values], left}
+  end
+
+  defp put_failed_on([{:ok, value} | values], left) do
+    {value, left} = put(value, left)
+    {values, left} = put_failed_on(values, left)
+    {[value | values], left}
+  end
+
+  defp put_report(%Report{message: message, hint: hint, host: host}) do
+    host = if host, do: {short(host.message), short(Enum.take(host.stack, @most_frames))}
+    {short(message), short(hint), host}
+  end
+
+  defp short(nil), do: nil
+  defp short(texts) when is_list(texts), do: Enum.map(texts, &short/1)
+  defp short(text) when byte_size(text) <= @text_bytes, do: text
+
+  defp short(text),
+    do: text |> binary_part(0, @text_bytes - 10) |> String.replace_invalid("") |> Kernel.<>("...")
 
   # The last part can take the count below zero.
   defp whole!(left) when left >= 0, do: :ok
@@ -576,8 +697,71 @@ defmodule Ampule.Snapshot do
   defp invalid(name, why), do: throw({:invalid_struct, name <> ": " <> why})
 
   defp checked(body, program, most) do
-    {limits, steps, debt, effects, quotas, context, machine} = shape(decode(body))
+    {{limits, steps, debt, effects, quotas, context, machine}, keep_failed} = shape(decode(body))
     limits = within(limits(limits), most)
+    d = facts(program, limits)
+
+    known = Map.new(program.dialect.effects, &{Atom.to_string(&1.name), &1.name})
+    effects = counted(effects, known, "an effect that was asked for")
+    {machine, args} = machine(machine, d, limits.value_parts)
+
+    if elem(machine, 0) == :failed and not keep_failed,
+      do: damaged("the run failed and was not one to be kept")
+
+    context = context(context, program, d, limits.value_parts)
+    if elem(machine, 0) != :failed, do: needed!(program, context)
+    steps = count(steps, "the steps")
+
+    kept = %{
+      machine: machine,
+      debt: owed(count(debt, "the steps that are owed"), steps, limits, program.dialect, most),
+      steps: steps,
+      effects: effects,
+      quotas: counted(quotas, known, "a quota"),
+      request: request(machine, args, effects, d)
+    }
+
+    run = %{Run.restore(program, limits, context, kept) | keep_failed: keep_failed}
+    {:ok, ended(run, machine)}
+  end
+
+  # A run that failed gets its report again, and keeps what was read in the form
+  # in which it is written. That is written anew: the snapshot can have named
+  # limits that the run was not given, and structs of an older shape.
+  defp ended(run, {:failed, place, said, values}) do
+    report = Report.made(run.program, :error, said.message, said.hint, place)
+    report = %{report | host: said.host}
+    body = body(run, {:failed, place, report, values}, 0)
+    Run.keep(run, :failed, {:failed, report, body}, run.steps)
+  end
+
+  defp ended(run, _goes_on), do: run
+
+  @doc ~S"""
+  Where a run stood when it failed, out of what it kept: the place, or `nil` for an
+  error that had none, and the values that the operation failed on, with `:cut` for
+  one that was left out.
+
+  The run was written here, or was checked when it was loaded, so the host is not
+  asked again whether it takes the structs. Gives `:error` should it not be a
+  state all the same.
+  """
+  @spec stood(Run.t()) :: {:ok, Run.place() | nil, [{:ok, term} | :cut]} | :error
+  def stood(%Run{program: program, limits: limits} = run) do
+    {:failed, _report, body} = Run.kept(run)
+    {{_, _, _, _, _, _, machine}, true} = shape(decode(body))
+    d = facts(program, limits)
+    d = %{d | structs: Map.new(d.structs, fn {name, one} -> {name, %{one | check: nil}} end)}
+    {{:failed, place, _said, values}, nil} = machine(machine, d, limits.value_parts)
+    {:ok, place, values}
+  rescue
+    _exception -> :error
+  catch
+    _kind, _reason -> :error
+  end
+
+  # What the state of a run is held against: the program, and the limits.
+  defp facts(program, limits) do
     {nodes, _functions, layout, names, {patterns, _commands, asks}} = Program.code(program)
     {_script_nodes, _script_functions, _names, blocks, handlers, _modules} = layout
 
@@ -587,7 +771,7 @@ defmodule Ampule.Snapshot do
     # is checked against the larger of the two.
     written = program.dialect.limits
 
-    d = %{
+    %{
       nodes: nodes,
       names: names,
       structs:
@@ -608,23 +792,6 @@ defmodule Ampule.Snapshot do
       whole: bsl(1, max(limits.integer_bits, written.integer_bits)),
       depth: limits.call_depth
     }
-
-    known = Map.new(program.dialect.effects, &{Atom.to_string(&1.name), &1.name})
-    effects = counted(effects, known, "an effect that was asked for")
-    {machine, args} = machine(machine, d, limits.value_parts)
-
-    steps = count(steps, "the steps")
-
-    kept = %{
-      machine: machine,
-      debt: owed(count(debt, "the steps that are owed"), steps, limits, program.dialect, most),
-      steps: steps,
-      effects: effects,
-      quotas: counted(quotas, known, "a quota"),
-      request: request(machine, args, effects, d)
-    }
-
-    {:ok, Run.restore(program, limits, context(context, program, d, limits.value_parts), kept)}
   end
 
   # The VM is not asked whether a name is an atom: see Ampule.Stored for why.
@@ -635,7 +802,12 @@ defmodule Ampule.Snapshot do
     end
   end
 
-  defp shape({_limits, _steps, _debt, _effects, _quotas, _context, _machine} = state), do: state
+  defp shape({_limits, _steps, _debt, _effects, _quotas, _context, _machine} = state),
+    do: {state, false}
+
+  defp shape({limits, steps, debt, effects, quotas, context, machine, true}),
+    do: {{limits, steps, debt, effects, quotas, context, machine}, true}
+
   defp shape(_other), do: damaged("it is not the state of a run")
 
   defp limits(
@@ -733,13 +905,17 @@ defmodule Ampule.Snapshot do
   end
 
   # The values of the context that the dialect still declares, each checked
-  # against its type. The program must find every name that it reads.
+  # against its type.
   defp context(stored, program, d, cap) do
     types = Map.new(program.dialect.context, fn {name, type} -> {Atom.to_string(name), type} end)
-    context = context(stored, types, d, cap, %{})
+    context(stored, types, d, cap, %{})
+  end
 
+  # The program must find every name that it reads. A run that failed reads none
+  # any more, and one that failed because its context was refused has none.
+  defp needed!(program, context) do
     case Enum.find(program.needs.context, &(not is_map_key(context, &1))) do
-      nil -> context
+      nil -> :ok
       name -> damaged("the context has no value for @#{name}, which the program reads")
     end
   end
@@ -836,7 +1012,72 @@ defmodule Ampule.Snapshot do
     {{:wait, id, env, k, depth}, args}
   end
 
+  # Where a run failed can be any node. What it says beside that is text for a
+  # report, and values like those of a variable.
+  defp machine({:failed, place, said, values}, d, cap) do
+    said = said(said)
+    {place, left} = get_place(place, cap, d)
+
+    if not few?(values, @most_failed_on),
+      do: damaged("what the run failed on is not a list of a few values")
+
+    {values, left} = get_failed_on(values, left, d)
+    full!(left)
+    {{:failed, place, said, values}, nil}
+  end
+
   defp machine(_other, _d, _cap), do: damaged("it does not say where the run stands")
+
+  defp get_place(nil, left, _d), do: {nil, left}
+
+  defp get_place({id, env, k}, left, d) do
+    _node = node!(id, d)
+    {env, left} = get_env(env, left, d)
+    {k, _depth, left} = get_frames(k, left, d)
+    {{id, env, k}, left}
+  end
+
+  defp get_place(_other, _left, _d), do: damaged("it does not say where the run failed")
+
+  defp get_failed_on([], left, _d), do: {[], left}
+
+  defp get_failed_on([:cut | values], left, d) do
+    {values, left} = get_failed_on(values, left, d)
+    {[:cut | values], left}
+  end
+
+  defp get_failed_on([value | values], left, d) do
+    {value, left} = get(value, left, d)
+    {values, left} = get_failed_on(values, left, d)
+    {[{:ok, value} | values], left}
+  end
+
+  # The texts of a report, which is printed and logged as it is.
+  defp said({message, hint, host}) do
+    %Report{
+      kind: :error,
+      message: text!(message),
+      hint: if(hint != nil, do: text!(hint)),
+      host: if(host != nil, do: said_by_host(host))
+    }
+  end
+
+  defp said(_other), do: damaged("it does not say what went wrong")
+
+  defp said_by_host({message, frames}) do
+    if not few?(frames, @most_frames),
+      do: damaged("the frames of the host are not a list of a few")
+
+    %{message: text!(message), stack: Enum.map(frames, &text!/1)}
+  end
+
+  defp said_by_host(_other), do: damaged("it does not say what went wrong in the host")
+
+  defp text!(text) do
+    if is_binary(text) and byte_size(text) <= @text_bytes and String.valid?(text),
+      do: text |> whole() |> Report.plain(),
+      else: damaged("a text of the report is not a text within the limit")
+  end
 
   # The request of a run that waits is made again from what the snapshot says:
   # the effect of the node, the arguments, and the number, which is how many

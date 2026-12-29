@@ -6,7 +6,7 @@ defmodule Ampule.Run.Details.Mark do
   value, or the part of it, has a mark in its place. The `:kind` says why:
 
   - `:too_large`: the value did not fit in what is left of the count of parts (see
-    `Ampule.details/2`). `:text` has its first characters, 200 at the most.
+    `Ampule.details/2`). `:text` has its first characters, 200 at the most, or `...`.
   - `:hidden`: a field of a struct that scripts cannot read. With `hidden: true` the
     details have its value.
   - `:function`: a function value. `:text` says where in the script it was written, and

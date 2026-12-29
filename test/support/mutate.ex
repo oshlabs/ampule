@@ -91,7 +91,8 @@ defmodule Ampule.Test.Mutate do
   # the form in which they are written.
   @of_a_run [:eval, :wait, :cont, :back, :effect, :ret, :seq, :a, {:a, "gold"}, {:a, "x"}] ++
               [{:t, []}, {:m, []}, {:m, [1, 2]}, {:f, 1, 1, []}, {:r, 1, 2, 1}, {:x, "a", ""}] ++
-              [{:s, "Alpha", []}, {:if, 0}, {:block, 0}]
+              [{:s, "Alpha", []}, {:if, 0}, {:block, 0}] ++
+              [:failed, :cut, {"a", nil, nil}, {"a", ["b"]}]
 
   # Atoms and tuples of a stored program: nodes and patterns.
   @of_a_program [:pany, :lit, :places, {:pvar, 0}, {:lit, 1}, {:var, 0}, {:atom, "nil"}] ++
