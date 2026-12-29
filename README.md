@@ -194,7 +194,6 @@ What else a script author may try, and what is there to stop it:
 | hang the regex engine with `~r/^(a+)+$/` | A matcher of Ampule's own, which never goes back in the text and is counted like everything else. |
 | forge a struct or a function | A script builds only the structs that you allow, and your own check decides whether one is valid. Functions are sealed, and nothing in the language opens one. |
 | ask for a costly effect in a loop | An effect can have a quota. |
-| change a stored run | A snapshot is checked in full when it is loaded, and can be signed. |
 
 Unit tests and fuzz tests hold Ampule to this with every build. That is not a proof, and a script
 still shares a VM with your application. [Limits and safety](guides/limits-and-safety.md) says

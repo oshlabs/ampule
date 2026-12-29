@@ -30,7 +30,11 @@ anybody on the internet. Ampule assumes that a script author will try each of th
 | make the interpreter fail, to stop the node or to learn about the host | Every operation checks what it is given and gives an error as a value. Reports of errors are small and hold no value of a script. |
 | forge a value of the interpreter, such as a function or a struct | Such values are sealed: nothing in the language can open one or make one. |
 | repeat a costly effect very often | Effects have quotas, and a run has steps for its whole life. |
-| change a stored run | A snapshot is checked in full when it is loaded, and can be signed. |
+
+A script author writes scripts and nothing else. Your application writes its stored runs and
+programs and reads them back, and a script author cannot change one. *Stored runs and programs*
+below says what is checked all the same, and what to do when others can write where you keep
+them.
 
 ## Time
 
@@ -251,21 +255,22 @@ which bounds it.
 
 ## Stored runs and programs
 
-A snapshot and a stored program come back from wherever your application kept them, and
-somebody may have changed them there. Both are checked in full when they are loaded: the form,
+Your application writes its snapshots and stored programs, and no script author can change
+them where they are kept. Both are checked in full all the same when they are loaded: the form,
 every reference inside, the sizes against the limits, the structs against the rules of the
-dialect, the hash of the code. What is damaged or changed is refused with a reason, and nothing
-in it makes the loading function raise.
+dialect, the hash of the code. What was stored can be damaged, can belong to another program, or
+can be from before you changed your dialect. Then it is refused with a reason, and nothing in it
+makes the loading function raise.
 
 The check makes sure that what is loaded stays within the dialect and within the limits. It
 cannot know whether it is what your application stored. Whoever can write where snapshots are
 kept can give a run other values in its variables, more steps, or effects that were never
-counted, and can make a run that ends with the error `:internal`. Keep them where script authors
-cannot write, or sign them with `Ampule.dump(run, sign: key)` and load them with
-`Ampule.load(snapshot, program, verify: key)`. The signature is looked at only when `verify:` is
-given. A snapshot whose signature was not checked gets the limits on sizes of the dialect, or
-those of `limits:`, and not the ones that it names itself, and it owes no more steps than one
-step can cost.
+counted, and can make a run that ends with the error `:internal`. So keep them where only your
+application can write. Where others can write as well, sign them with
+`Ampule.dump(run, sign: key)` and load them with `Ampule.load(snapshot, program, verify: key)`.
+The signature is looked at only when `verify:` is given. A snapshot whose signature was not
+checked gets the limits on sizes of the dialect, or those of `limits:`, and not the ones that it
+names itself, and it owes no more steps than one step can cost.
 
 Neither a snapshot nor a stored program holds an atom but the few of its own form. Both are
 gone through before the VM reads them, and a name that is not one of theirs is refused in the

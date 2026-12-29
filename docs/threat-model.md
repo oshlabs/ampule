@@ -39,13 +39,18 @@ developer.
 |---|---|---|
 | The **host developer**, who is also the **dialect author** | yes | The application, the dialect, the commands and effects, the limits, where runs and programs are stored. |
 | The **script author** | **no** | The text of scripts and of script modules. Through a script: every argument of a command and of an effect, and the result of a run. |
-| Whoever can **write where the host stores** snapshots and programs | no, unless the host signs what it stores | The bytes that `Ampule.load/3` and `Ampule.Program.load/2` are given. |
+| Whoever can **write where the host stores** snapshots and programs | yes: this is the host and nobody else. A script author cannot write there. A host that shares its store with others signs its snapshots. | The bytes that `Ampule.load/3` and `Ampule.Program.load/2` are given. |
 | Whoever **sends values through the host** to a run: the answer to an effect, the value of an event, the context | as far as the host trusts them | Values that pass the door on their way in. The host decides who may send what. |
 
 The model is the one that was agreed for the design: the dialect author is trusted and the
 script author is not. Two things follow that are easy to lose sight of. A command is trusted
 code that is handed untrusted arguments. And everything that a host shows a script author, a
 diagnostic, a report, the result of a run, is output to a stranger.
+
+A script author reads and writes scripts and nothing else. The host stores its snapshots and
+loads them, and a script author can neither hand one in nor change one where it is kept. So a
+snapshot that somebody changed is no matter of safety (design choices 200 and 231). What this
+page says about one is for a host that shares its store with others, and such a host signs.
 
 ## 2. What is defended
 
@@ -66,18 +71,21 @@ diagnostic, a report, the result of a run, is output to a stranger.
    cannot be forged or taken apart by a script.
 8. **What a script author is told.** Reports and diagnostics hold nothing of the host: no stack
    trace of Elixir, no module name, no exception of a command.
-9. **Stored runs.** A snapshot that the host signed and somebody changed is refused. One that
-   nobody signed is refused, or is a run within the limits that the host names. It can hold
-   what no script could have put there, and it can end with the error `:internal` (section 6).
+9. **Stored runs.** No script author can write one (section 1). A snapshot that is damaged, or
+   that belongs to another program, is refused with a reason, and nothing in it makes
+   `Ampule.load/3` raise. For a host that shares its store with others: a snapshot that the host
+   signed and somebody changed is refused. One that nobody signed is refused, or is a run within
+   the limits that the host names. It can hold what no script could have put there, and it can
+   end with the error `:internal` (section 6).
 
-## 3. Where a stranger's bytes arrive
+## 3. Where bytes arrive
 
 | Border | What arrives | Code |
 |---|---|---|
 | Compiling | the text of a script and of its modules | `Ampule.Syntax`, `Ampule.Compiler`, `Ampule.Pattern.Parser` |
 | Running | the program that was made from that text | `Ampule.Machine`, `Ampule.Walk`, `Ampule.Library.*`, `Ampule.Pattern.Matcher` |
 | The door | values out of a script: arguments, requests, results. Values into one: the context, results of commands, answers, events | `Ampule.Door` |
-| Loading | a snapshot, a stored program | `Ampule.Snapshot`, `Ampule.Verifier`, `Ampule.Program` |
+| Loading | a snapshot, a stored program: what the host stored, and not a script author's (section 1) | `Ampule.Snapshot`, `Ampule.Verifier`, `Ampule.Program` |
 | Telling | values of a script inside reports and diagnostics | `Ampule.Render`, `Ampule.Report`, `Ampule.Diagnostic` |
 | The runner | answers and events from any process of the host | `Ampule.Runner` |
 
@@ -87,7 +95,8 @@ anything that a command does not hand it.
 ## 4. Threats
 
 Each row names what a script author can try, what stops it, and the tests that hold that.
-The tests are files under `test/ampule` and `test/fuzz`.
+Section 4.6 is the exception: it names nothing that a script author can try. The tests are
+files under `test/ampule` and `test/fuzz`.
 
 ### 4.1 Compiling
 
@@ -166,20 +175,26 @@ The tests are files under `test/ampule` and `test/fuzz`.
 
 ### 4.6 Stored runs and programs
 
-| Threat | What stops it | Tests |
+Nothing in this section is something that a script author can try. A script author cannot write
+where the host keeps its snapshots and programs, and cannot hand one in (section 1). The rows
+say what loading does with what the host gives it: a store can damage what it keeps, and a host
+can load the snapshot of another program, or one from before it changed its dialect. A host that
+shares its store with others signs its snapshots.
+
+| What is loaded | What loading does | Tests |
 |---|---|---|
-| A snapshot that was changed where it is stored | It is checked in full when it is loaded: its form, every reference, the sizes against the limits, the structs against the dialect, the hash of the program. What is wrong is refused with a reason, and nothing raises. | `snapshot_test`, `storage_fuzz_test`, which changes stored runs at random |
-| A changed snapshot that is still well formed: other values in the variables or in the hidden fields of a struct, more steps, effects that were never counted | The check cannot know what the host stored. The host keeps snapshots away from script authors, or signs them: `Ampule.dump(run, sign: key)`. The signature is looked at only when `load/3` is given `verify:`. | `snapshot_test` |
-| A snapshot that names limits of its own: a text of a gigabyte, a comparison without end | A snapshot whose signature was not checked has the limits on sizes of the dialect, or of `limits:` where the host gave the run others, and owes no more steps than it has used, and than one step can cost. | `snapshot_test`, `runner_test` |
-| A snapshot of a run that failed, which somebody made or changed: to let it go on, to steer a terminal with its message, or to have its limits signed by the host | It is checked like a run that is paused. No function lets a run go on that failed, and a runner refuses it. Its texts are held to 10,000 bytes and pass `Ampule.Report.plain/1`. What the run keeps is written anew from what was checked, with the limits that the host allows. What the message says is what the snapshot says: whoever can write it can write the message, unless the host signs. | `failed_test`, `storage_fuzz_test` |
-| A snapshot with many values that are read and then dropped | A name of the context that the dialect does not declare is dropped without a look at its value. | `snapshot_test` |
-| A refusal that tells what the VM knows: which names are atoms, and so which modules are loaded | A stored run and a stored program are gone through before the VM reads them, and hold no atom but those of their form: any other is refused in one text, whether the VM has it or not. A struct with a field that it does not have now is refused in one text as well, and the VM is asked for an atom only where a function of the host brings the struct up to date. | `snapshot_test`, `stored_program_test`, `struct_storage_test`, `storage_fuzz_test` |
-| A snapshot with a counter at its end, so that the run cannot be stored again | No counter of a run goes beyond 2^60 - 1. | `snapshot_test` |
-| A stored program that was changed | It is linked and verified again when it is loaded, and its patterns are compiled from their text. The code that it brings for the library must be what this version of Ampule compiles, so only the code of the script is the stranger's, and that is held to the dialect. A stored program cannot be signed: it belongs where the host keeps its code. | `stored_program_test`, `storage_fuzz_test` |
+| A snapshot that is damaged, or that belongs to another program | It is checked in full when it is loaded: its form, every reference, the sizes against the limits, the structs against the dialect, the hash of the program. What is wrong is refused with a reason, and nothing raises. | `snapshot_test`, `storage_fuzz_test`, which changes stored runs at random |
+| A snapshot that is well formed and is not what the host stored: other values in the variables or in the hidden fields of a struct, more steps, effects that were never counted | The check cannot know what the host stored. Only the host writes its store. A host that shares its store with others signs: `Ampule.dump(run, sign: key)`. The signature is looked at only when `load/3` is given `verify:`. | `snapshot_test` |
+| A snapshot that names limits which the host does not allow: a text of a gigabyte, a comparison without end | A snapshot whose signature was not checked has the limits on sizes of the dialect, or of `limits:` where the host gave the run others, and owes no more steps than it has used, and than one step can cost. | `snapshot_test`, `runner_test` |
+| A snapshot of a run that failed | It is checked like a run that is paused. No function lets a run go on that failed, and a runner refuses it. Its texts are held to 10,000 bytes and pass `Ampule.Report.plain/1`. What the run keeps is written anew from what was checked, with the limits that the host allows. Its message is what the snapshot says. | `failed_test`, `storage_fuzz_test` |
+| A snapshot with a name of the context that the dialect does not declare | The name is dropped without a look at its value. | `snapshot_test` |
+| A snapshot or a stored program with a name that is none of its form | A stored run and a stored program are gone through before the VM reads them, and hold no atom but those of their form: any other is refused in one text, whether the VM has it or not. A struct with a field that it does not have now is refused in one text as well, and the VM is asked for an atom only where a function of the host brings the struct up to date. So a refusal does not tell which names are atoms of the VM, and with them which modules are loaded. | `snapshot_test`, `stored_program_test`, `struct_storage_test`, `storage_fuzz_test` |
+| A snapshot with a counter at its end | No counter of a run goes beyond 2^60 - 1, so the run can be stored again. | `snapshot_test` |
+| A stored program that is not what Ampule wrote | It is linked and verified again when it is loaded, and its patterns are compiled from their text. The code that it brings for the library must be what this version of Ampule compiles, so only the code of the script is a script author's, and that is held to the dialect. A stored program cannot be signed: it belongs where the host keeps its code. | `stored_program_test`, `storage_fuzz_test` |
 | A stored program with code that no script compiles to and that the machine does not count: a list pattern of a rest alone, a `case` of two million clauses | The verifier refuses a list pattern without an element, a node or a function with more parts than a script of the largest size can write, a function with more names of variables than such a script has bytes, and a variable with two names. | `stored_program_test` |
 | A stored program that uses a feature which its dialect does not have: a function of `def` that a function value names | What a program needs is read off its nodes and off the numbers of its functions, whatever names them. | `stored_program_test` |
 | Names that hash the same, in a stored program or among the variables of a report | The loader and a report sort names, and keep none as a key of a map. | `stored_program_test`, `report_test` |
-| Reading a snapshot makes atoms or large terms | It holds no atom but those of its form, which is looked at before the VM reads it. It is then read with the safe form of `binary_to_term` and counted as it is walked. | `snapshot_test`, `atoms_fuzz_test` |
+| A snapshot that would make atoms or large terms when it is read | It holds no atom but those of its form, which is looked at before the VM reads it. It is then read with the safe form of `binary_to_term` and counted as it is walked. | `snapshot_test`, `atoms_fuzz_test` |
 
 ### 4.7 Telling
 
@@ -391,7 +406,8 @@ something a reviewer may weigh differently.
    run with the error `:internal`, which no compiled script can bring about and which a host
    may take for a bug of Ampule. The report is of fixed size, and nothing else was reached
    that way: of 7,317 copies of a stored program with one byte changed, 778 ended so.
-13. **What a snapshot counts is what it says, unless it is signed.** The steps that a run has
+13. **What a snapshot counts is what it says, unless it is signed.** A script author cannot
+   write one, so this is for a host that shares its store with others. The steps that a run has
    used, the effects that it has asked for, its quotas and the number of its request are in
    the snapshot, and somebody who can write it can write them: six requests under a quota of
    three were shown, and a hidden field of a struct with another owner in it. A snapshot that
@@ -489,10 +505,11 @@ The places where a mistake would matter most, in the order in which they are wor
 4. **Design 9.9:** whether the keys that fit into a word really cannot be made to hash the same
    in numbers, on every OTP that is supported, and whether the price is right.
 5. **`Ampule.Snapshot` and `Ampule.Verifier`:** what a changed snapshot or program can be made
-   to do before it is refused, and after it is accepted. The gravest finding of the review was
-   here, and item 12 of section 6 is what is left of it. `Ampule.Stored` goes through the bytes
-   of what is stored before the VM reads them, with a walk that was written for it: is there a
-   form that the VM reads and the walk does not know, or reads otherwise?
+   to do before it is refused, and after it is accepted. A script author cannot write either
+   (section 1), so this is about a host that shares its store. The gravest finding of the review
+   was here, and item 12 of section 6 is what is left of it. `Ampule.Stored` goes through the
+   bytes of what is stored before the VM reads them, with a walk that was written for it: is
+   there a form that the VM reads and the walk does not know, or reads otherwise?
 6. **`Ampule.Pattern.Parser` and `Ampule.Pattern.Matcher`:** the bound on the work of a search,
    and the one place where the engine of the BEAM is asked about a character.
 7. **`Ampule.Syntax`:** the limits of the process that parses, and what the parser of a later

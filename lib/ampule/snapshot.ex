@@ -52,15 +52,18 @@ defmodule Ampule.Snapshot do
   #
   # ## Reading
   #
-  # A snapshot is text from a stranger until the opposite is shown. Reading
-  # starts with the signature when the host asks for that. Then the binary is
-  # gone through before the VM reads it: it holds no atom but the few that a
-  # stored run is written with (@names), so the VM is never asked whether a
-  # name that a stranger chose is an atom, and no atom is made. Nothing of what
-  # comes out is used before it is checked: every node that the state names
-  # exists and is of the kind that its frame needs, every value is one that a
-  # script can hold, the counters are numbers, and the whole has no more parts
-  # than the limit. What is handed back is made anew from what was read.
+  # The host writes its snapshots, and no script author can change one. Reading
+  # still takes nothing in a snapshot at its word: what was stored can be
+  # damaged, can belong to another program, or can come from a store that the
+  # host shares with others. Reading starts with the signature when the host
+  # asks for that. Then the binary is gone through before the VM reads it: it
+  # holds no atom but the few that a stored run is written with (@names), so
+  # the VM is never asked whether a name in it is an atom, and no atom is made.
+  # Nothing of what comes out is used before it is checked: every node that the
+  # state names exists and is of the kind that its frame needs, every value is
+  # one that a script can hold, the counters are numbers, and the whole has no
+  # more parts than the limit. What is handed back is made anew from what was
+  # read.
   #
   # A struct of the host is held against what the dialect says about it now. One
   # that was stored with other fields than the struct has today goes to the
