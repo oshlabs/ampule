@@ -4,8 +4,9 @@
 # The script prices an order. It is compiled, stored and loaded, run in one process
 # and in many at the same time, stopped at an effect, written out, read back and
 # finished. The same order is priced by the same lines compiled as Elixir, to see
-# what the interpreter costs. Then many runs wait at the same time, each in a
-# runner, and a loop shows the steps of a second on one core and on all of them.
+# what the interpreter costs. The program is kept in five ways, to see what a run
+# pays to get it. Then many runs wait at the same time, each in a runner, and a
+# loop shows the steps of a second on one core and on all of them.
 #
 # The runs that wait take memory: about 70 KB each while they start, so 100,000 of
 # them take about 7 GB for a moment. AMPULE_BENCH_RUNS sets another number.
@@ -190,6 +191,46 @@ defmodule Ampule.Bench.Hosting do
     end
   end
 
+  @doc "Calls a function in a process of its own, and waits until that process is over."
+  @spec apart((-> term)) :: :ok
+  def apart(fun) do
+    {process, monitor} = spawn_monitor(fun)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^process, :normal} -> :ok
+    end
+  end
+
+  @doc """
+  The time of one call in microseconds, as `median/2` gives it, with every call in a
+  process of its own. The start of that process is not in the time.
+  """
+  @spec median_apart((-> term), pos_integer) :: float
+  def median_apart(fun, ms \\ 1_500) do
+    _warm = repeat(fn -> apart(fun) end, now() + 300, 0)
+    times = Enum.sort(timed_apart(fun, now() + ms, []))
+    Enum.at(times, div(length(times), 2)) / 1_000
+  end
+
+  defp timed_apart(fun, deadline, times) do
+    if now() >= deadline do
+      times
+    else
+      to = self()
+
+      :ok =
+        apart(fn ->
+          start = System.monotonic_time(:nanosecond)
+          _result = fun.()
+          send(to, {:took, System.monotonic_time(:nanosecond) - start})
+        end)
+
+      receive do
+        {:took, time} -> timed_apart(fun, deadline, [time | times])
+      end
+    end
+  end
+
   @doc "The calls of a second, of so many processes that do nothing else."
   @spec rate((-> term), pos_integer, pos_integer) :: non_neg_integer
   def rate(fun, processes, ms \\ 2_000) do
@@ -239,6 +280,51 @@ defmodule Ampule.Bench.Hosting do
     IO.puts(
       "  " <> String.pad_trailing(name, 46) <> Enum.map_join(columns, &String.pad_leading(&1, 12))
     )
+  end
+end
+
+defmodule Ampule.Bench.Keeping do
+  @moduledoc false
+
+  # The places where a host can keep a program between two runs of it.
+
+  @doc "Puts the program into each place that is in memory."
+  @spec keep(Ampule.Program.t()) :: :ok
+  def keep(program) do
+    :persistent_term.put(__MODULE__, program)
+    __MODULE__ = :ets.new(__MODULE__, [:named_table, :public, read_concurrency: true])
+    true = :ets.insert(__MODULE__, {:program, program})
+    {:ok, _agent} = Agent.start_link(fn -> program end, name: __MODULE__)
+    :ok
+  end
+
+  @doc "Takes it out again."
+  @spec drop() :: :ok
+  def drop do
+    :ok = Agent.stop(__MODULE__)
+    true = :ets.delete(__MODULE__)
+    true = :persistent_term.erase(__MODULE__)
+    :ok
+  end
+
+  @doc "The places by name, each with the function that gets the program from there."
+  @spec places(String.t(), binary, module) :: [{String.t(), (-> Ampule.Program.t())}]
+  def places(source, stored, dialect) do
+    [
+      {"in :persistent_term", fn -> :persistent_term.get(__MODULE__) end},
+      {"in an ETS table", fn -> :ets.lookup_element(__MODULE__, :program, 2) end},
+      {"in another process, an Agent", fn -> Agent.get(__MODULE__, & &1) end},
+      {"stored, and loaded for every run",
+       fn ->
+         {:ok, program} = Ampule.Program.load(stored, dialect)
+         program
+       end},
+      {"nowhere, the text is compiled for every run",
+       fn ->
+         {:ok, program} = Ampule.compile(source, dialect, file: "order.amp")
+         program
+       end}
+    ]
   end
 end
 
@@ -298,6 +384,7 @@ defmodule Ampule.Bench.Waiting do
 end
 
 alias Ampule.Bench.Hosting
+alias Ampule.Bench.Keeping
 alias Ampule.Bench.Orders
 alias Ampule.Bench.Shop
 alias Ampule.Bench.Waiting
@@ -333,10 +420,12 @@ the run at its savepoint: #{Hosting.number(byte_size(snapshot))} bytes, #{Hostin
 #{:erlang.system_info(:schedulers_online)} schedulers, Erlang/OTP #{System.otp_release()}, Elixir #{System.version()}
 """)
 
-whole = fn ->
+whole_of = fn program ->
   {:done, _value, _run} =
     program |> Ampule.run(context: context) |> Ampule.drive(&Hosting.answer/1)
 end
+
+whole = fn -> whole_of.(program) end
 
 to_savepoint = fn ->
   {:waiting, _request, run} = Ampule.run(program, context: context)
@@ -350,13 +439,15 @@ from_savepoint = fn ->
   {:done, _value, _run} = Ampule.resume(run, :ok)
 end
 
-in_a_runner = fn ->
+in_a_runner_of = fn program ->
   {:ok, runner} = Runner.start(Orders, {self(), :now}, program: program, context: context)
 
   receive do
     {:over, ^runner, {:done, _value}} -> :ok
   end
 end
+
+in_a_runner = fn -> in_a_runner_of.(program) end
 
 compile = fn -> {:ok, _program} = Ampule.compile(source, Shop) end
 load = fn -> {:ok, _program} = Program.load(stored, Shop) end
@@ -399,6 +490,25 @@ for {name, fun} <- [
     ] do
   Hosting.row(name, for(count <- processes, do: Hosting.number(Hosting.rate(fun, count))))
 end
+
+# A host starts most runs in a process that does not have the program yet.
+:ok = Keeping.keep(program)
+IO.puts("\nWhere the program is kept, with a new process for every run:")
+Hosting.row("", ["to get it", "and a run", "in a runner", "32 at once"])
+
+for {name, get} <- Keeping.places(source, stored, Shop) do
+  run = fn -> Hosting.apart(fn -> whole_of.(get.()) end) end
+  run_in_a_runner = fn -> Hosting.apart(fn -> in_a_runner_of.(get.()) end) end
+
+  Hosting.row(name, [
+    Hosting.time(Hosting.median_apart(get)),
+    Hosting.time(Hosting.median(run)),
+    Hosting.time(Hosting.median(run_in_a_runner)),
+    Hosting.number(Hosting.rate(run, 32))
+  ])
+end
+
+:ok = Keeping.drop()
 
 # Runs that wait at the same time, each in a runner.
 many = String.to_integer(System.get_env("AMPULE_BENCH_RUNS", "100000"))

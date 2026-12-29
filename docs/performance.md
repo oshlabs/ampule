@@ -1,6 +1,7 @@
 # Ampule: performance
 
-Measured on 28 December 2026, for version 0.2.0.
+Measured on 28 December 2026, for version 0.2.0. The part *Where to keep the program*, at the end
+of section 5, was measured on 29 December, for version 0.3.0.
 
 A script in Ampule is slower than the same lines compiled as Elixir. That is the price of what a
 script is: every step of it is counted, every value that it makes has a size that is checked, its
@@ -257,7 +258,9 @@ figures of a run of the script, of compiling and of storing differed by 5% at th
 the three, and this page has those of the third. The loop that only counts is another matter: it
 took 213 ms in one start of the VM and 267 ms in another, and the same within one start every
 time. Why is not known. The processor has cores of two kinds, which may be it. So the steps of a
-second, and the factors of section 4, are right to about a quarter.
+second, and the factors of section 4, are right to about a quarter. The figures of *Where to keep
+the program* are from three runs of their own, a day later. They differed by about 5% at the most,
+and the page has those of the third.
 
 ## 4. Elixir and a script, side by side
 
@@ -454,7 +457,8 @@ What follows from it:
 
 - **Compile once, and keep the program.** Compiling takes 18 times as long as a run. The program
   is 212 KB in memory. The runs of one process share it, and the runs in runners share one copy
-  in the whole VM, however many they are.
+  in the whole VM, however many they are. Where a host keeps it makes a difference too, which the
+  end of this section shows.
 - **A stored program is not much faster to load than its text is to compile:** 1.58 ms against
   3.21 ms. Loading checks the program as if a stranger had written it, because somebody may have.
   Storing programs is for runs that must go on with the program that they started with, not for
@@ -466,13 +470,62 @@ What follows from it:
   the worker that the script runs in, and messages between them and the host. For that, a run
   has an owner, a limit on its memory and a watchdog.
 
-The size of the text matters for compiling and for nothing else:
+The size of the text matters for compiling, and where a program is copied, as below:
 
 | Text | To compile it |
 |---|---|
 | 12 lines | 68 µs |
 | 514 lines, 12.7 KB | 3.21 ms |
 | 14,000 variables, 200 KB | 66 ms |
+
+### Where to keep the program
+
+A host starts most runs in a process that does not have the program yet: the process of a web
+request, of a phone call, of a job. The VM copies a value that comes out of an ETS table or from
+another process, and this program is 212 KB. What it does not copy is a value in
+`:persistent_term`, which all processes read where it stands:
+
+```elixir
+:persistent_term.put({MyShop, :order}, program)
+
+{:waiting, request, _run} =
+  {MyShop, :order} |> :persistent_term.get() |> Ampule.run(context: context)
+
+request.effect
+```
+
+<!-- result -->
+```text
+:notify
+```
+
+Five ways to come by the program of the 514 lines. Every run has a new process, which gets the
+program first:
+
+| The program is kept | To get it | That and a whole run | That and a run in a runner | Runs a second, 32 processes |
+|---|---|---|---|---|
+| In `:persistent_term` | under 0.1 µs | 190 µs | 231 µs | 95,000 |
+| In an ETS table | 50 µs | 261 µs | 292 µs | 64,000 |
+| In another process, an `Agent` | 79 µs | 292 µs | 330 µs | 17,000 |
+| Stored, and loaded for every run | 1.63 ms | 1.87 ms | 1.96 ms | 8,400 |
+| Nowhere: the text is compiled for every run | 3.15 ms | 3.85 ms | 3.93 ms | 3,000 |
+
+- **In memory, wherever that is.** Loading the program for every run makes the run 10 times as
+  long, and compiling it 20 times.
+- **`:persistent_term` is the fastest, for scripts that seldom change.** When an entry is replaced
+  or taken out, the VM looks through the memory of every process. And the room for all entries is
+  fixed, 1 GB unless the VM is started with another: a VM that runs out of it ends. So it is no
+  place for any number of scripts that users write.
+- **An ETS table suits many scripts, or scripts that change often.** Each run pays for a copy, and
+  a smaller program is a smaller copy. How large the table may grow is for the host to bound.
+- **One process that hands the program out is a queue.** With 32 processes that ask, it gives a
+  fifth of the runs that `:persistent_term` gives.
+- **Runners share one copy among themselves,** wherever the host keeps its own. What a runner costs
+  more with an ETS table is the copy of the process that starts it. The runners give their copy up
+  a minute or two after the last run of the program, so a host still keeps one: see
+  `Ampule.Runner`.
+- **After a start of the VM** the texts are compiled again, some 3,300 of this size a second on all
+  cores. A stored program is for a run that waits while its script is changed.
 
 ## 6. What each capability costs
 
@@ -614,7 +667,7 @@ wait for a person or a service.
 ## 11. Measure it yourself
 
     mix bench                                                    # every file in bench/
-    mix bench bench/hosting_bench.exs                            # sections 5, 7, 8 and 9, two minutes
+    mix bench bench/hosting_bench.exs                            # sections 5, 7, 8 and 9, three minutes
     mix bench bench/baseline_bench.exs bench/machine_bench.exs   # section 4, one minute
     mix bench bench/storage_bench.exs                            # section 6, half a minute
 
