@@ -1,222 +1,215 @@
-# Ampule
+# <img src="assets/logo.svg" alt="" height="38" align="top"> Ampule
 
-Ampule is an Elixir library for running scripts written by people an application does not trust.
-The application defines a small language for its own domain, on top of a base language that looks
-like Elixir. A script can use only what that language offers, gets exact limits on processor time
-and memory, and can be stopped wherever it waits, stored, and continued later.
+**Let your users write scripts for your Elixir application, without trusting them with it.**
 
-**Status:** version 0.3.0. The [design](docs/design.md) says how it is built, and
-the [plan](docs/plan.md) lists the milestones that led to it. The
-[threat model](docs/threat-model.md) says what a hostile script can try and what stops it. Nine
-agents have reviewed the code against it, and so has a model of another maker. No person from
-outside the project has yet. An attack
-on version 0.1.0 found a script that ends the VM of a host, and others that take more time and
-memory than their limits allow: section 5 of the threat model has them, and they are mended in
-version 0.2.0. Version 0.2.1 has the mends of what the other model found, in stored programs and
-in dialects that are written by hand. An attack on version 0.2.1 found no way out of the sandbox
-and none to end the VM, but scripts that took up to some 20 times as long as their steps stand
-for. Version 0.3.0 charges more for the two slowest kinds. Until somebody from outside has
-reviewed Ampule, put scripts of hostile strangers on a node of their own.
+Ampule is a small scripting language that you put inside your application. Scripts look like
+Elixir, but Elixir never runs them. Ampule compiles them itself and runs them in an interpreter of
+its own, which counts every step, checks the size of a value before making it, and can stop
+anywhere and go on later, even in another VM.
 
-## Where to start
+You decide which words the language has. A phone system gives its scripts `ring` and
+`voicemail`, a web shop gives them `approve` and `refund`. Behind each word is your own Elixir
+code. Whatever you did not offer does not exist.
 
-| Guide | What it is about |
-|---|---|
-| [Getting started](guides/getting-started.md) | A first script, a first dialect, and a run that waits. |
-| [Writing a dialect](guides/writing-a-dialect.md) | Each declaration of a dialect, with two dialects built on the way. |
-| [The language](guides/the-language.md) | For the author of a script: what a script can say. |
-| [The language on one page](guides/language-summary.cheatmd) | The same, as a summary to keep open. |
-| [Hosting runs](guides/hosting-runs.md) | Effects, savepoints, events and budgets, and the runner that owns a run in production. |
-| [Limits and safety](guides/limits-and-safety.md) | What is promised about a hostile script, what it rests on, and what stays your part. |
-| [Debugging scripts](guides/debugging-scripts.md) | What the author of a script is told, and what the host developer sees. |
+[Getting started](guides/getting-started.md) ·
+[Writing a dialect](guides/writing-a-dialect.md) ·
+[The language](guides/the-language.md) ·
+[Limits and safety](guides/limits-and-safety.md) ·
+[All documentation](#documentation)
 
-[Performance](docs/performance.md) says how fast a script is next to compiled Elixir, what a
-run, a pause and a stored run cost, and how many runs a machine does in a second.
+> **Status: version 0.3.0, and young.** AI agents have attacked the code, and what they
+> found was mended or written down. No person from outside the project has reviewed it yet. Until
+> that has happened, run scripts of hostile strangers on a node of their own. The
+> [threat model](docs/threat-model.md) says what was found, and what is still open.
 
-Two [Livebook](https://livebook.dev) notebooks in `demo/` can be tried. In
-[A dialplan](demo/dialplan.livemd) you write the script of a phone system, see what the compiler
-says while you type, and play the phone system that the script runs against, line by line if you
-like. In [A document process](demo/document_process.livemd) a flow runs up to a review that takes
-days, and you kill the process that owns it and start it again from what was stored.
+## Why Ampule
 
-## What there is
+Sooner or later a customer wants a rule that only they need: ring the desk for twenty seconds, and
+then the mobile. Ask a manager, but only above 500 euros. You can build a settings page with a
+hundred checkboxes, or you can let them write five lines of code. Then you have to run code that
+you did not write.
 
-What runs so far is the base language, dialects, effects and stored runs: numbers, text, atoms,
-lists, tuples, maps, ranges, variables, patterns and guards, `if`, `cond`, `case`, `with`,
-functions with several clauses, `fn` and `&`, tail calls, `raise`, and the bit syntax for
-dialects that switch it on. A script is compiled, runs for as many steps as it is given, can be paused and
-continued, and every error says where in the script it happened. An atom that a script makes up
-never becomes an atom of the VM, and what a script gives back is measured before the host gets
-it. An application declares the commands, the effects and the context of its own dialect. A
-script that calls an effect hands the host a request and waits, and a run that waits can be
-stored as a small binary and finished later, in another VM. A script has a library under the
-names of Elixir: `String`, `Integer`, `Float`, `List`, `Tuple`, `Map`, `Keyword` and `Enum`, each
-function priced by the size of its work. A dialect can share structs of the application with its
-scripts: a script reads, matches, builds and changes them, and the application is handed real
-structs that its own rule has checked. A dialect can say that its scripts are made of blocks, such
-as `route "internal" do ... end`, and declare events, such as a hangup, that the host tells a run
-while it waits. Functions that many scripts share go into script modules, which the host keeps
-under their names, and a run stays on the modules that it was started with. A dialect can switch
-regular expressions on, which are looked for by a matcher of Ampule's own that no pattern can make
-slow.
+**Evaluating it as Elixir is the short way, and a risky one.** The script then runs on the BEAM as
+real code, behind a list of what it may call. One gap in that list, and it has your whole VM. And
+it needs no gap to do harm: memory, processor time and the table of atoms are shared with
+everything else that runs there, so each of them needs a guard of its own.
+
+**[Luerl](https://github.com/rvirding/luerl) shows a better way:** an interpreter, for which a
+script is only data. But it speaks Lua. Ampule takes that idea to people who like the syntax of
+Elixir, with pattern matching, pipes and `case`, and builds the limits, the pausing and the
+storing into the interpreter from the start.
+
+## A first look
+
+A platform for web shops lets every shop write its own rule for refunds. It declares what such a
+rule can use, in a module that is called a **dialect**:
 
 ```elixir
-defmodule MyApp.Dialplan do
+defmodule MyShop.Refunds do
   use Ampule.Dialect
 
-  # What the host gives a run when it starts. A script reads it with @caller.
-  context caller: text(max: 32), attempts: 0..10
+  # What a script can read, as @customer and @amount. The amount is in cents.
+  context customer: text(max: 64), amount: 0..1_000_000
 
-  @doc "The country of a number, by its prefix."
-  defcommand country(number :: text(max: 32)) :: :nl | :be | :unknown do
-    case number do
-      "+31" <> _rest -> :nl
-      "+32" <> _rest -> :be
-      _other -> :unknown
-    end
+  @doc "How many orders a customer has placed."
+  defcommand orders(customer :: text(max: 64)) :: integer do
+    # Any Elixir code of yours. It runs at once.
+    Map.get(%{"ada" => 31, "bob" => 2}, customer, 0)
   end
+
+  @doc "Asks a team to decide. That can take days."
+  defeffect approve(amount :: 0..1_000_000, team :: text(max: 32)) ::
+              {:approved, text} | {:rejected, text},
+            savepoint: true
+
+  @doc "Pays money back."
+  defeffect refund(amount :: 0..1_000_000) :: :ok, quota: 1
+
+  @doc "Sends the customer a message."
+  defeffect message(body :: text(max: 2_000)) :: :ok, quota: 3
 end
-
-source = """
-def greeting(country) do
-  case country do
-    :nl -> "welkom"
-    :be -> "bienvenue"
-    _ -> "welcome"
-  end
-end
-
-greeting(country(@caller))
-"""
-
-{:ok, program} = Ampule.compile(source, MyApp.Dialplan)
-
-# 5 steps, and then the rest
-{:paused, :slice, run} = Ampule.run(program, steps: 5, context: %{caller: "+3120123", attempts: 0})
-{:done, "welkom", run} = Ampule.continue(run)
 ```
 
-The signature of a command is checked on every call, before its body runs. A script that calls
-`country(1555)` ends with an error that says where it happened, and the code of the command never
-sees the number:
+And this is the rule of one shop, a script in that dialect:
 
+<!-- script: dialect: MyShop.Refunds, compile: true, as: :source -->
+```elixir
+def pay(note) do
+  refund(@amount)
+  message("Your money is on its way.")
+  "refunded, #{note}"
+end
+
+cond do
+  @amount <= 2_500 ->
+    pay("a small amount")
+
+  @amount <= 10_000 and orders(@customer) > 10 ->
+    pay("a loyal customer")
+
+  true ->
+    case approve(@amount, "finance") do
+      {:approved, by} -> pay("approved by #{by}")
+      {:rejected, reason} -> message("Sorry, no refund: #{reason}")
+    end
+end
+```
+
+Your application compiles that text, here `source`, and starts a run. A small refund for a loyal
+customer would go straight through. This one is large, so the script comes to `approve` and stops
+there:
+
+```elixir
+{:ok, program} = Ampule.compile(source, MyShop.Refunds, file: "refunds.amp")
+
+{:waiting, request, run} = Ampule.run(program, context: %{customer: "bob", amount: 48_000})
+{request.effect, request.args}
+```
+
+<!-- result -->
 ```text
-** (script error) country/1: number must be a text of at most 32 bytes, but this is 1555
-    script:1:1: in the main flow
+{:approve, [48000, "finance"]}
 ```
 
-A command is worked off inside the interpreter. An effect is what the host does for a script, in
-its own time: the script stops there, and the host answers when it can. In between, the run is
-plain data that can be stored.
+The finance team answers on Monday. Until then the run needs no process, and not even a VM. It is
+a value, and you can store it wherever you like:
 
 ```elixir
-defmodule MyApp.Reviews do
-  use Ampule.Dialect
+{:ok, snapshot} = Ampule.dump(run, sign: "a secret of yours")
 
-  @doc "Asks a group of people to review a document. A run is stored while it waits here."
-  defeffect review(title :: text(max: 200), group :: text(max: 64)) :: :approved | :rejected,
-    savepoint: true
-end
+# On Monday, in another VM:
+{:ok, run} = Ampule.load(snapshot, program, verify: "a secret of yours")
+{:waiting, request, _run} = Ampule.resume(run, {:approved, "grace"})
 
-{:ok, program} = Ampule.compile(~S|{"The plan", review("The plan", "editors")}|, MyApp.Reviews)
-
-# The script asks the host, and waits.
-{:waiting, request, run} = Ampule.run(program)
-%Ampule.Request{id: 1, effect: :review, args: ["The plan", "editors"], savepoint: true} = request
-
-# The run as a binary of 215 bytes, signed with a key of the host.
-{:ok, snapshot} = Ampule.dump(run, sign: "a key of the host")
-
-# Days later, in another Erlang VM:
-{:ok, run} = Ampule.load(snapshot, program, verify: "a key of the host")
-{:done, {"The plan", :approved}, _run} = Ampule.resume(run, :approved)
+{byte_size(snapshot), request.effect, request.args}
 ```
 
-A snapshot comes back from wherever the host kept it, so `Ampule.load/3` checks all of it and
-refuses what is damaged, with a reason and without raising. A snapshot that was signed is refused
-when somebody changed it. One that nobody signed can be changed into another run that passes the
-checks, so a host that keeps snapshots where others can write signs them.
+<!-- result -->
+```text
+{266, :refund, [48000]}
+```
 
-A dialect can share structs of the application with its scripts. The fields, their defaults and
-the keys that must be given are read from the `defstruct`, so nothing is written twice.
+That is a script in the middle of a `case`, in a few hundred bytes. Its author wrote no callback,
+no state machine and no job queue, only `case approve(...) do`.
 
+## Go on, try to break it
+
+Here are three scripts of a user that you would rather not have. Under each is what Ampule says.
+
+**Read a file.** There is no such word, so it does not compile:
+
+<!-- script: error: true -->
 ```elixir
-defmodule MyApp.URI do
-  @enforce_keys [:host]
-  defstruct user: nil, host: nil, port: 5060
-
-  def validate(%__MODULE__{user: user, host: host, port: port}) do
-    cond do
-      not (is_nil(user) or is_binary(user)) -> {:error, "user is a text or nil"}
-      not is_binary(host) -> {:error, "host is a text"}
-      port not in 1..65_535 -> {:error, "port is from 1 to 65535"}
-      true -> :ok
-    end
-  end
-
-  def to_string(uri), do: "sip:#{uri.user}@#{uri.host}:#{uri.port}"
-end
-
-defmodule MyApp.Call do
-  defstruct [:id]
-end
-
-defmodule MyApp.Phones do
-  use Ampule.Dialect
-
-  @doc "The address of a phone."
-  expose MyApp.URI, build: true, check: &MyApp.URI.validate/1, text: &MyApp.URI.to_string/1
-
-  @doc "A call. A script holds it, and can neither look into it nor make one."
-  expose MyApp.Call, fields: []
-
-  context call: MyApp.Call.t(), caller: MyApp.URI.t()
-
-  @doc "Rings a phone, and says how that ended."
-  defeffect ring(call :: MyApp.Call.t(), phone :: MyApp.URI.t()) :: :answered | :busy
-end
+File.read!("/etc/passwd")
 ```
 
-A script of that dialect builds an address, and the host is handed structs of its own modules:
+<!-- output -->
+```text
+** (compile error) module File is not available
+    script:1:6
+      |
+    1 | File.read!("/etc/passwd")
+      |      ^
+```
 
+**Never stop.** Every step is counted, and the steps of a run are limited:
+
+<!-- script: error: true -->
 ```elixir
-source = ~S"""
-desk = %MyApp.URI{user: "desk", host: @caller.host}
+def forever(n), do: forever(n + 1)
 
-case ring(@call, desk) do
-  :answered -> "answered at #{desk}"
-  :busy -> ring(@call, %{desk | user: "voicemail"})
-end
-"""
-
-{:ok, program} = Ampule.compile(source, MyApp.Phones)
-context = %{call: %MyApp.Call{id: 7}, caller: %MyApp.URI{user: "alice", host: "example.com"}}
-
-# The host is handed its own structs, and the URI has passed MyApp.URI.validate/1.
-{:waiting, request, run} = Ampule.run(program, context: context)
-[%MyApp.Call{id: 7}, %MyApp.URI{user: "desk", host: "example.com", port: 5060}] = request.args
-
-{:done, "answered at sip:desk@example.com:5060", _run} = Ampule.resume(run, :answered)
+forever(0)
 ```
 
-In a script a struct is not a map, and the rule of the application is asked about every struct
-that a script makes. So the code of the application can use what it is handed as it is:
+<!-- output -->
+```text
+** (script error) the script used up the 1000000 steps of its run
+    script:1:29: in forever/1
+    called from the main flow, script:3
+    variables there: n = 249999
+```
 
-| A script writes | and gets |
+**Eat all the memory.** The size of the text is worked out first, and the text is never made:
+
+<!-- script: error: true -->
+```elixir
+line = String.duplicate("=", 1_000)
+String.duplicate(line, 100_000)
+```
+
+<!-- output -->
+```text
+** (script error) this text would have 100000000 bytes, and a value can have 1048576 at most
+    script:2:8: in the main flow
+    variables there:
+        line = "===================================================================="... (1000 bytes)
+```
+
+What else a script author may try, and what is there to stop it:
+
+| To | Is met by |
 |---|---|
-| `%{@caller \| port: "5060"}` | `this is not a valid MyApp.URI: port is from 1 to 65535` |
-| `Map.put(@caller, :port, 0)` | `Map.put needs a map as its first argument, but this is %MyApp.URI{...}` |
-| `@call.id` | `a script cannot look into a MyApp.Call` |
-| `%MyApp.Call{id: 1}` | `a script cannot build or change a MyApp.Call in this dialect`, when it is compiled |
+| call a module, a process, the file system or the network | A script knows the words of its dialect and no others. Its text never becomes code of the BEAM. |
+| fill the table of atoms | No name in a script ever becomes an atom of the VM. |
+| hang the regex engine with `~r/^(a+)+$/` | A matcher of Ampule's own, which never goes back in the text and is counted like everything else. |
+| forge a struct or a function | A script builds only the structs that you allow, and your own check decides whether one is valid. Functions are sealed, and nothing in the language opens one. |
+| ask for a costly effect in a loop | An effect can have a quota. |
+| change a stored run | A snapshot is checked in full when it is loaded, and can be signed. |
 
-A dialect can say that its scripts are made of blocks, and the host says at which block a run
-starts. It can declare events, which the host tells a run that waits. A script reacts with a
-handler, which takes the run over: the wait is dropped, the rest of the block never runs, and what
-the handler does is what the run does from there on.
+Unit tests and fuzz tests hold Ampule to this with every build. That is not a proof, and a script
+still shares a VM with your application. [Limits and safety](guides/limits-and-safety.md) says
+what is promised, what the promise rests on, and what stays your part.
+
+## A phone call, with a hangup in the middle
+
+Scripts can be made of blocks, and can react to what happens while they wait. This dialect is for
+the customers of a phone system:
 
 ```elixir
-defmodule MyApp.Switchboard do
+defmodule MyPBX.Routes do
   use Ampule.Dialect
+
+  context caller: text(max: 32)
 
   @doc "What is done with a call for one department."
   entry route(department :: text(max: 32))
@@ -225,71 +218,60 @@ defmodule MyApp.Switchboard do
   defevent hangup(cause :: :caller_left | :network)
 
   @doc "Rings a phone, and says how that ended."
-  defeffect ring(phone :: text(max: 32)) :: :answered | :busy
+  defeffect ring(phone :: text(max: 32), opts :: [timeout: 1..120] \\ []) ::
+              :answered | :busy | :no_answer
+
+  @doc "Takes a message."
+  defeffect voicemail(box :: text(max: 32)) :: :ok
 
   @doc "Writes a line to the log of the call."
   defeffect log(line :: text(max: 200)) :: :ok
 end
+```
 
-source = ~S"""
+One customer's script, with two departments and an answer to a caller who hangs up:
+
+<!-- script: dialect: MyPBX.Routes, compile: true, as: :source -->
+```elixir
 route "sales" do
-  case ring("desk") do
+  case ring("desk", timeout: 20) do
     :answered -> "answered"
-    :busy -> "busy"
+    _busy_or_no_answer -> leave_message("sales")
   end
 end
 
 route "support" do
-  ring "helpdesk"
+  leave_message("support")
+end
+
+def leave_message(box) do
+  voicemail(box)
+  "message taken"
 end
 
 on :hangup, cause do
-  log "the call ended: #{cause}"
+  log("#{@caller} is gone: #{cause}")
   "gone"
 end
-"""
-
-{:ok, program} = Ampule.compile(source, MyApp.Switchboard)
-[route: "sales", route: "support"] = Ampule.Program.entries(program)
-
-# The phone rings, and the caller hangs up.
-{:waiting, %Ampule.Request{effect: :ring, args: ["desk"]}, run} =
-  Ampule.run(program, entry: {:route, "sales"})
-
-{:waiting, %Ampule.Request{effect: :log, args: ["the call ended: caller_left"]}, run} =
-  Ampule.signal(run, :hangup, :caller_left)
-
-{:done, "gone", _run} = Ampule.resume(run, :ok)
 ```
 
-An event is taken only while a run waits, so no two pieces of a script ever run at the same time.
-A report from inside a handler says where the script was waiting when the event arrived:
-
-```text
-waiting for the host to answer log/1
-    script:13:3: in the handler on :hangup
-    which handles an event that arrived
-    while the script was waiting at script:2, in route "sales"
-    variables there: cause = :caller_left
-```
-
-In an application a run needs an owner while it is active. `Ampule.Runner` is one: a process for
-each run, which asks a module of the application for the effects, holds events until the run can
-take them, and keeps the interpreter in a second process with a limit on its memory.
+In production a run has an owner. `Ampule.Runner` is a process for each run, which you put under a
+supervisor. It asks your module for the effects, passes events on, hands you the run to store at its
+savepoints, and puts a limit on the memory of the interpreter:
 
 ```elixir
-defmodule MyApp.CallFlow do
+defmodule MyPBX.Call do
   use Ampule.Runner
 
   @impl true
-  def handle_effect(%Ampule.Request{effect: :ring}, owner) do
-    # The answer comes later, from any process, with Ampule.Runner.reply/3.
-    {:wait, owner}
-  end
-
   def handle_effect(%Ampule.Request{effect: :log, args: [line]}, owner) do
     send(owner, {:log, line})
     {:reply, :ok, owner}
+  end
+
+  def handle_effect(%Ampule.Request{}, owner) do
+    # The phone rings. The answer comes later, with Ampule.Runner.reply/3.
+    {:wait, owner}
   end
 
   @impl true
@@ -299,196 +281,179 @@ defmodule MyApp.CallFlow do
   end
 end
 
-{:ok, runner} =
-  Ampule.Runner.start_link(MyApp.CallFlow, self(), program: program, entry: {:route, "sales"})
+{:ok, program} = Ampule.compile(source, MyPBX.Routes, file: "routes.amp")
 
-# The caller hangs up, whatever the script is doing at that moment.
-:ok = Ampule.Runner.signal(runner, :hangup, :caller_left)
+{:ok, call} =
+  Ampule.Runner.start_link(MyPBX.Call, self(),
+    program: program,
+    entry: {:route, "sales"},
+    context: %{caller: "+3120123"}
+  )
+
+# The phone at the desk rings, and the caller hangs up.
+:ok = Ampule.Runner.signal(call, :hangup, :caller_left)
+
+line =
+  receive do
+    {:log, line} -> line
+  end
 
 receive do
-  {:log, "the call ended: caller_left"} -> :ok
-end
-
-receive do
-  {:done, "gone"} -> :ok
+  {:done, value} -> {line, value}
 end
 ```
 
-A script that takes more memory than its runner allows, or a command of the dialect that does not
-return, ends its own run, with an error that says where the run was, and nothing else in the
-application. A run that waits costs two small processes, 9 KB together, whatever the size of its
-script. A run that was stored at a savepoint needs no process at all: its runner ends, and another
-takes the run up from the binary, in this VM or in another.
+<!-- result -->
+```text
+{"+3120123 is gone: caller_left", "gone"}
+```
 
-Functions that many scripts share go into script modules. A module is a text of its own, which
-the host keeps under its name wherever it likes and hands to the compiler through a loader.
+A script does one thing at a time. The handler takes over from the block that was waiting, so its
+author never has to think about two pieces of a script running at once.
+
+## What you get
+
+- **A language of your own.** Commands, effects, context, blocks, events, and structs of your
+  application that scripts can read, match on and build.
+  [Writing a dialect](guides/writing-a-dialect.md)
+- **Types at the border.** Every argument, answer and value of the context is checked against its
+  type, so your code is handed what its signature says.
+  [Types](guides/writing-a-dialect.md#types)
+- **Exact budgets.** The same script takes the same number of steps every time. A run that has
+  used them up is paused and not killed: look at where it stands, and give it more or give it up.
+  [Slices and budgets](guides/hosting-runs.md#slices-and-budgets)
+- **Runs that outlive a restart.** Wait for a person for a week, and take the run up again where
+  it stood. [Savepoints](guides/hosting-runs.md#savepoints)
+- **A library that people know.** `Enum`, `String`, `Map`, `List`, `Keyword` and more, under the
+  names that they have in Elixir, each function priced by the size of its work.
+  [The language](guides/the-language.md)
+- **Script modules,** for functions that many scripts share. You keep them wherever you like.
+  [Script modules](guides/hosting-runs.md#script-modules)
+- **A reference for your script authors,** written from your declarations by
+  `Ampule.Dialect.reference/1`.
+- **Nothing to build.** No native code, and one dependency, `:telemetry`.
+
+And errors that somebody who has never seen your code can read, with the place, the call stack,
+the variables, and a guess at what was meant:
 
 ```elixir
-modules = %{
-  "Routing" => ~S"""
-  defmodule Routing do
-    import Numbers
-
-    def target(number) do
-      case national(number) do
-        "020" <> _rest -> "amsterdam"
-        _ -> "elsewhere"
-      end
-    end
-  end
-  """,
-  "Numbers" => ~S"""
-  defmodule Numbers do
-    def national("+31" <> rest), do: "0" <> rest
-    def national("0" <> _rest = number), do: number
-  end
-  """
-}
-
-# The name of a module in, its text out, with the name that reports show for it.
-loader = fn name ->
-  with {:ok, text} <- Map.fetch(modules, name),
-       do: {:ok, text, file: String.downcase(name) <> ".amp"}
-end
-
-source = ~S"""
-import Routing
-
-"to " <> target(@caller)
-"""
-
-{:ok, program} = Ampule.compile(source, MyApp.Dialplan, loader: loader, file: "dialplan.amp")
-["Routing", "Numbers"] = Enum.map(program.modules, & &1.name)
-
-{:done, "to amsterdam", _run} = Ampule.run(program, context: %{caller: "+3120123", attempts: 0})
+{:error, [diagnostic]} = Ampule.compile(~S|aprove(@amount, "finance")|, MyShop.Refunds)
+Ampule.Diagnostic.format(diagnostic)
 ```
 
-Everything is fetched when the script is compiled, and the program is the script and its modules
-as they were then. A module that is edited afterwards gives another program the next time the
-script is compiled, and a run that waits finishes on the program that it was started with. The
-loader is asked for a name and nothing else, so who may use which module is decided there. An
-error inside a module says where, here for the caller `"112"`:
-
+<!-- output -->
 ```text
-** (script error) no clause of Numbers.national/1 matches the argument "112"
-    routing.amp:5:10: in Routing.target/1
+** (compile error) undefined function aprove/2, did you mean approve/2?
+    script:1:1
       |
-    5 |     case national(number) do
-      |          ^
-    called from the main flow, dialplan.amp:3
-    variables there: number = "112"
+    1 | aprove(@amount, "finance")
+      | ^
 ```
 
-A dialect can switch regular expressions on. A script then has `~r`, `=~` and the functions of
-`Regex`, with what they mean in Elixir. Ampule looks for a pattern with a matcher of its own, which
-goes through the text once and never goes back, so no pattern and no text can make a search take
-longer than its size says. A function that looks for every match, as `Regex.scan/2` does, starts
-a search behind each match, so its work can grow with the square of the length of the text. All of
-it is counted in steps, and a run can be paused and stored in the middle of a search. For a
-pattern of the host on a text from a script, `Ampule.Regex` puts a guard around Elixir's `Regex`.
+[Debugging scripts](guides/debugging-scripts.md) has more, and shows how to run a script line by
+line.
+
+## How it compares
+
+| | Scripts are written in | They are run by | A script that takes too long | Stop in the middle, store, go on later |
+|---|---|---|---|---|
+| [Dune](https://github.com/functional-rewire/dune) | Elixir | Elixir's own evaluator, after a check against a list | its process is killed | no |
+| [Luerl](https://github.com/rvirding/luerl) | Lua | an interpreter in Erlang | its process is killed | no |
+| [Lua](https://github.com/deviceio/lua) | Lua | a virtual machine in Elixir | gets an error, after a number of instructions | no |
+| **Ampule** | a part of Elixir | an interpreter in Elixir | is paused, after a number of steps, and can be given more | yes |
+
+Looked up in December 2026, for Dune 0.3.18, Luerl 1.5.1 and Lua 1.2.0. All three are good at what
+they are for. Take Dune for a playground where people learn real Elixir, and mind what its README
+says about security. Take Luerl or Lua if your users know Lua.
+
+**Ampule is not for you** if your scripts do heavy computing, or need processes, macros or
+packages from Hex. A script cannot have those.
+
+## What it costs
+
+A script is slower than compiled Elixir, because every step of it is counted and checked:
+
+| What | Figure |
+|---|---|
+| A script that decides, and leaves the work to its host | 26 times slower than the same lines in compiled Elixir |
+| A script that does nothing but compute | 80 to 230 times slower |
+| A whole run of a script of 514 lines, with 61 commands and 3 effects | 174 µs |
+| Such runs in a second, on one core and on all 16 | 5,700 and 106,000 |
+| A run that waits in a runner | 11 KB of memory |
+| A run that waits in your database | no memory at all |
+
+These are from a desktop computer with a Ryzen 9 7950X3D. For a script that says what should happen
+and lets your Elixir code do it, one query to a database usually takes longer than the whole run
+around it. [Performance](docs/performance.md) says how this was measured, and how to measure it on
+your own machine.
+
+## Installing
+
+Ampule needs Elixir 1.20 or later. It is not on Hex yet, so take it from GitHub:
+
+<!-- not run -->
+```elixir
+def deps do
+  [
+    {:ampule, github: "oshlabs/ampule", tag: "v0.3.0"}
+  ]
+end
+```
+
+Then try it in `iex -S mix`:
 
 ```elixir
-defmodule MyApp.Numbers do
-  use Ampule.Dialect, enable: [:regex]
-
-  context caller: text(max: 32)
-
-  @doc "The digits that a caller typed, found with a pattern of the host."
-  defcommand digits(typed :: text(max: 64)) :: text | nil do
-    case Ampule.Regex.run(~r/^\s*(\d+)\s*#?$/, typed) do
-      {:ok, [_whole, digits]} -> digits
-      _no_match_or_refused -> nil
-    end
-  end
-end
-
-source = ~S"""
-case Regex.named_captures(~r/^\+(?<country>31|32)(?<rest>\d+)$/, @caller) do
-  %{"country" => "31", "rest" => rest} -> "nl " <> rest
-  %{"country" => "32", "rest" => rest} -> "be " <> rest
-  nil -> if @caller =~ ~r/^0\d{9}$/, do: "national", else: digits(@caller)
-end
-"""
-
-{:ok, program} = Ampule.compile(source, MyApp.Numbers)
-{:done, "nl 201234567", _run} = Ampule.run(program, context: %{caller: "+31201234567"})
-{:done, "national", _run} = Ampule.run(program, context: %{caller: "0201234567"})
-{:done, "1234", _run} = Ampule.run(program, context: %{caller: " 1234 #"})
-
-# A pattern and a text that keep Elixir's Regex busy until it gives up: 342 steps.
-slow = ~S|String.duplicate("a", 30) <> "b" =~ ~r/^(a+)+$/|
-{:ok, program} = Ampule.compile(slow, MyApp.Numbers)
-{:done, false, %Ampule.Run{steps: 342}} = Ampule.run(program, context: %{caller: ""})
+Ampule.eval("Enum.map(1..5, fn n -> n * n end)")
 ```
 
-The price is what such a matcher cannot do. A pattern that asks for it does not compile, and the
-message points into the pattern:
-
+<!-- result -->
 ```text
-** (compile error) asking for what a group matched, as in \1, is not supported, a pattern of a script never goes back, so it cannot ask for the same text again
-    numbers.amp:1:20
-      |
-    1 | @caller =~ ~r/^(\d)\1+$/
-      |                    ^
+{:ok, [1, 4, 9, 16, 25]}
 ```
 
-## Development
+[Getting started](guides/getting-started.md) goes on from here, to a first dialect and a run that
+waits.
 
-Ampule is developed on Elixir 1.20 and Erlang/OTP 29.
+## Documentation
 
-    mix deps.get
-    mix ci
-
-`mix ci` is the build. It checks the formatting, compiles without warnings, runs Credo, the tests
-and Dialyzer, and builds the documentation. It has to pass before a change is pushed. The first
-run takes about a minute, because Dialyzer builds its tables.
-
-| Command | What it does |
+| Guide | What it is about |
 |---|---|
-| `mix ci` | Everything the build checks. |
-| `mix test` | The tests, with the fuzz tests at a size that takes seconds. |
-| `mix fuzz` | Only the fuzz tests, a hundred times as long. |
-| `mix bench` | The benchmarks in `bench/`, or the files that are named. |
-| `mix docs` | The documentation, in `doc/`. |
+| [Getting started](guides/getting-started.md) | A first script, a first dialect, and a run that waits. |
+| [Writing a dialect](guides/writing-a-dialect.md) | Each declaration of a dialect, with two dialects built on the way. |
+| [Hosting runs](guides/hosting-runs.md) | Effects, savepoints, events and budgets, and the runner that owns a run in production. |
+| [Limits and safety](guides/limits-and-safety.md) | What is promised about a hostile script, what it rests on, and what stays your part. |
+| [Debugging scripts](guides/debugging-scripts.md) | What the author of a script is told, and what the host developer sees. |
 
-The same build runs on GitHub Actions from `.github/workflows/ci.yml`. For now that workflow
-starts only by hand. The comment at its top says how to make it run for every push.
+For the people who write your scripts:
 
-### Where things are
-
-| Path | Content |
+| Guide | What it is about |
 |---|---|
-| `lib/` | The library. |
-| `test/` | Unit tests, doctests and property tests, laid out like `lib/`. |
-| `test/fuzz/` | Fuzz tests. Each is a property that runs once for each seed and is tagged `:fuzz`. |
-| `test/support/` | Code that tests share. `Ampule.Test.Fuzz` gives the seeds, the sizes and the guarded runs of the fuzz tests, and its module documentation describes how a fuzz test is written. `Ampule.Test.Generators` makes the scripts for them, `Ampule.Test.Toolbox` is the dialect that those scripts are written in, `Ampule.Test.Host` answers the effects of that dialect, and `Ampule.Test.Mutate` changes stored runs and programs at random places. `Ampule.Test.DoorChecker` and `Ampule.Test.Types` are the second opinions that the door and the types are held to. `Ampule.Test.Documents` is the dialect of the test that finishes a run in a second Erlang VM. `Ampule.Test.Dialplan` is a dialect with structs, `Ampule.Test.StructGenerators` makes scripts and terms of a host for it, and `Ampule.Test.Intact` says whether what a script handed to the host is something the host could have made. `Ampule.Test.Blocks` is the toolbox with entries, for scripts that are made of blocks. `Ampule.Test.Patterns` makes regular expressions and texts at random, and asks the engine of the BEAM about them under limits. `Ampule.Test.Flow` is a runner whose callbacks do what a test hands it, and tell the test of every call. `MyPBX.Dialplan` is the dialect of section 4 of the design, which `test/ampule/dialplan_test.exs` runs from its start to its end. `Ampule.Test.Pages` takes the examples out of a page of documentation and runs them, and `check_page.exs` does that for one page in a VM of its own. `Ampule.Test.Notebook` evaluates the cells of a notebook and plays its reader. |
-| `bench/` | Benchmarks. Each file that ends in `_bench.exs` is one. |
-| `guides/` | The guides. `test/ampule/pages_test.exs` runs their examples, and those of this page. |
-| `demo/` | Two Livebook notebooks. `test/ampule/demo_test.exs` runs their cells and clicks their buttons. |
-| `docs/` | The design, the plan, the threat model, and `docs/performance.md`, which says how fast Ampule is. The build runs the examples of that page as well. |
+| [The language](guides/the-language.md) | What a script can say, with an example for everything. |
+| [The language on one page](guides/language-summary.cheatmd) | The same, as a summary to keep open. |
 
-### Examples in the documentation
+To play with, two [Livebook](https://livebook.dev) notebooks. Clone the repository and open them
+from there:
 
-Every example in this page, in the guides and in `docs/performance.md` is run by the build, and what a page says an
-example gives is compared with what it gives. A comment in front of a block says what the block
-is: `<!-- script -->` for the text of a script, `<!-- result -->` and `<!-- output -->` for what
-the block before it gives, and `<!-- not run -->` for a block that is left alone. The
-documentation of `Ampule.Test.Pages` has the rest. After an example was changed, this writes
-into the page what its examples give:
+| Notebook | What you do |
+|---|---|
+| [A dialplan](demo/dialplan.livemd) | Write the script of a phone system, and play the phones that it rings. |
+| [A document process](demo/document_process.livemd) | Run a flow up to a review that takes days, kill the process that owns it, and take it up again. |
 
-    MIX_ENV=test mix run -e 'Ampule.Test.Pages.fill("guides/hosting-runs.md")'
+And for those who want to know how it works:
 
-### Fuzz tests
+| Page | What it is about |
+|---|---|
+| [Threat model](docs/threat-model.md) | What a hostile script can try, what stops it, what reviews found, and what is left. |
+| [Performance](docs/performance.md) | What everything costs, how it was measured, and where to keep a program. |
+| [Design](docs/design.md) | How Ampule is built, and why, choice by choice. |
+| [Plan](docs/plan.md) | The milestones that led here. |
+| [A mistake in the BEAM's regex engine](docs/beam-regex-bug.md) | What the fuzz tests of Ampule's matcher found in the engine that they compare it with. |
 
-A fuzz test that fails names its seed. To run that seed again:
+## Contributing
 
-    AMPULE_FUZZ_SEEDS=421337 mix test test/fuzz
-
-`AMPULE_FUZZ_SCALE` sets how many times longer than their base size the fuzz tests run. Every fuzz
-test bounds the sizes it asks for. A long run should still have a memory limit of the operating
-system around it, as a second net:
-
-    (ulimit -v 16000000; mix fuzz)
+Reports of mistakes are welcome, and most of all a script that gets out or takes more than its
+limits allow. `mix ci` runs everything that the build checks, the examples on this page among them.
+[Contributing](CONTRIBUTING.md) says how the project is laid out.
 
 ## Licence
 

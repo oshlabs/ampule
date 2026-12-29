@@ -225,6 +225,32 @@ defmodule Ampule.PagesTest do
       assert first =~ "lines.md:4: the script fails at this line:\n** (script error)"
     end
 
+    test "can have a script that the blocks of a host after it use" do
+      page = ~S"""
+      <!-- script: compile: true, as: :source -->
+      ```elixir
+      def double(n), do: n * 2
+
+      double(21)
+      ```
+
+      ```elixir
+      Ampule.eval(source)
+      ```
+
+      <!-- result -->
+      ```text
+      {:ok, 42}
+      ```
+      """
+
+      assert {[], ^page} = Pages.check_text(page, "as.md")
+
+      unnamed = String.replace(page, ", as: :source", "")
+      assert {[first | _more], _filled} = Pages.check_text(unnamed, "as.md")
+      assert first =~ "as.md:9: this block fails:"
+    end
+
     test "is told what the compiler says about a block" do
       page = """
       ```elixir

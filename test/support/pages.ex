@@ -29,6 +29,8 @@ defmodule Ampule.Test.Pages do
   - `lines: true` the lines of the script say what they give, as in
     `div(7, 2)  # => 3`. The script is run up to each such line, and the line must
     give what it says.
+  - `as: :source` the blocks of a host after this one have the text of the script in a
+    variable of that name, so that a page shows the text once.
 
   The marks are comments of HTML, so a reader of the page does not see them.
 
@@ -197,6 +199,8 @@ defmodule Ampule.Test.Pages do
   end
 
   defp step(%{kind: :script, options: options} = block, state) do
+    state = bound(state, options[:as], block.code)
+
     cond do
       options[:lines] -> lined(block, state)
       options[:compile] -> judged(compiled(block), options[:error] == true, block, state)
@@ -212,6 +216,12 @@ defmodule Ampule.Test.Pages do
   end
 
   defp step(%{kind: :skipped}, state), do: state
+
+  # The text of a script under the name that its mark gives it.
+  defp bound(state, nil, _code), do: state
+
+  defp bound(state, name, code) when is_atom(name),
+    do: %{state | binding: Keyword.put(state.binding, name, code)}
 
   # A script whose lines say what they give. Each such line is the end of a
   # statement, and the script up to it is run for it.

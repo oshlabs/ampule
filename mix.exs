@@ -19,7 +19,7 @@ defmodule Ampule.MixProject do
       description: description(),
       package: package(),
       source_url: @source_url,
-      docs: docs()
+      docs: &docs/0
     ]
   end
 
@@ -123,10 +123,11 @@ defmodule Ampule.MixProject do
   defp docs do
     [
       main: "readme",
+      logo: "assets/logo.svg",
       source_ref: source_ref(),
       formatters: ["html"],
       extras: [
-        "README.md",
+        readme(),
         "guides/getting-started.md",
         "guides/writing-a-dialect.md",
         "guides/the-language.md",
@@ -141,12 +142,13 @@ defmodule Ampule.MixProject do
         "docs/plan.md": [title: "Plan"],
         "docs/performance.md": [title: "Performance"],
         "docs/beam-regex-bug.md": [title: "A mistake in the BEAM's regex engine"],
+        "CONTRIBUTING.md": [title: "Contributing"],
         LICENSE: [title: "Licence"]
       ],
       groups_for_extras: [
         Guides: ~r{^guides/},
         Demo: ~r{^demo/},
-        Project: ~r{^(docs/|LICENSE)}
+        Project: ~r{^(docs/|CONTRIBUTING|LICENSE)}
       ],
       groups_for_modules: [
         "The library of scripts": [Ampule.Library, ~r/^Ampule\.Library\./]
@@ -158,6 +160,16 @@ defmodule Ampule.MixProject do
         "docs/threat-model.md"
       ]
     ]
+  end
+
+  # The title of the README has the logo in it, as a tag of HTML, which ExDoc shows as
+  # text. So the documentation is made of a copy that has the title alone.
+  defp readme do
+    copy = Path.join(Mix.Project.build_path(), "docs/README.md")
+    text = String.replace(File.read!("README.md"), ~r/\A# <img [^>]*> /, "# ")
+    File.mkdir_p!(Path.dirname(copy))
+    File.write!(copy, text)
+    {copy, [source: "README.md"]}
   end
 
   defp source_ref do

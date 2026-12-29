@@ -2243,20 +2243,20 @@ The documentation is generated with ExDoc from the code.
 - **Specs are checked** by Dialyzer in the build, and the code compiles without warnings.
 - **This document stays in `docs/`** and is changed when a decision changes.
 
-**The guides, as built.** Seven pages in `guides/`: getting started, writing a dialect, the language, the language on one page, hosting runs, limits and safety, and debugging scripts. They are extra pages of the generated documentation, in a group of their own, and the README names them where it begins.
+**The guides, as built.** Seven pages in `guides/`: getting started, writing a dialect, the language, the language on one page, hosting runs, limits and safety, and debugging scripts. They are extra pages of the generated documentation, in a group of their own. The README names the most important ones where it begins, and all of them under *Documentation*.
 
 **Every example of a page is run, and what the page shows is compared. (B132)** The design asked for the scripts in the guides to be compiled. `Ampule.Test.Pages` does more, because a page that shows a result which the library no longer gives is as stale as one whose script does not compile. A comment in front of a block says what the block is:
 
 | Mark | The block |
 |---|---|
 | none, on an `elixir` block | is code of a host. It is evaluated, with what the blocks before it bound. A block that the compiler warns about fails. |
-| `<!-- script -->` | is the text of a script, and is run with `Ampule.eval/2`. The mark can name a dialect, a context and features, and say that the script is only compiled or that it must fail. |
+| `<!-- script -->` | is the text of a script, and is run with `Ampule.eval/2`. The mark can name a dialect, a context and features, and say that the script is only compiled or that it must fail. With `as: :source` the blocks of a host after it have the text in a variable of that name. |
 | `<!-- script: lines: true -->` | is a script whose lines say what they give, as in `div(7, 2)  # => 3`. The script is run up to each such line. |
 | `<!-- result -->`, on a `text` block | must show the value that the block before it gave. |
 | `<!-- output -->`, on a `text` block | must show the text that the block before it gave: a text as it is, or the diagnostic or the report of a script that failed. |
 | `<!-- not run -->` | is left alone. |
 
-The seven guides and the README have 108 blocks that are run, 65 of a host and 43 scripts, 72 blocks whose text is compared, and 73 lines that say what they give. `test/ampule/pages_test.exs` has one test for each page.
+The seven guides and the README have 117 blocks that are run, 69 of a host and 48 scripts, 84 blocks whose text is compared, and 73 lines that say what they give. `test/ampule/pages_test.exs` has one test for each page.
 
 - **A page is checked in a VM of its own. (B133)** Pages define modules, and two pages use the same name for different ones. A VM for each keeps them apart, takes a third of a second, and the pages are checked side by side.
 - **The value of a script is shown as its author would write it:** `:waiting`, and not the `Ampule.Symbol` that the host is handed. The checker makes atoms of those names. They are names of a page of the repository, and they are gone with the VM of the page. The keys of a map are shown in their order: without that, a page showed a map of a script in one order in one VM and in another in the next, because the VM keeps atoms in the order in which it first saw them.

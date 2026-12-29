@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
+  <title id="title">Ampule</title>
+  <desc id="description">A sealed glass ampule holding a vivid purple elixir.</desc>
+  <defs>
+    <linearGradient id="glass" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#D2C5F4" stop-opacity=".65"/>
+      <stop offset=".26" stop-color="#F6F0FF" stop-opacity=".88"/>
+      <stop offset=".68" stop-color="#E9DFFF" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#A993E2" stop-opacity=".70"/>
+    </linearGradient>
+    <linearGradient id="outline" x1="0" y1="0" x2=".75" y2="1">
+      <stop offset="0" stop-color="#9274CD"/>
+      <stop offset=".58" stop-color="#64439B"/>
+      <stop offset="1" stop-color="#482573"/>
+    </linearGradient>
+    <linearGradient id="elixir" x1=".15" y1="0" x2=".85" y2="1">
+      <stop offset="0" stop-color="#C080FF"/>
+      <stop offset=".44" stop-color="#914CE0"/>
+      <stop offset="1" stop-color="#6222AA"/>
+    </linearGradient>
+    <linearGradient id="surface" x1="0" y1="0" x2="1" y2=".55">
+      <stop offset="0" stop-color="#E0B3FF"/>
+      <stop offset="1" stop-color="#A769EE"/>
+    </linearGradient>
+    <clipPath id="vessel">
+      <path d="M128 14
+        C120 14 114 21 114 31
+        L114 47 C114 56 119 61 119 69
+        C119 79 113 86 103 93
+        L88 103 C77 111 71 123 71 137
+        V208 C71 228 83 240 103 240
+        H153 C173 240 185 228 185 208
+        V137 C185 123 179 111 168 103
+        L153 93 C143 86 137 79 137 69
+        C137 61 142 56 142 47
+        V31 C142 21 136 14 128 14Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Sealed glass envelope -->
+  <path d="M128 14
+    C120 14 114 21 114 31
+    L114 47 C114 56 119 61 119 69
+    C119 79 113 86 103 93
+    L88 103 C77 111 71 123 71 137
+    V208 C71 228 83 240 103 240
+    H153 C173 240 185 228 185 208
+    V137 C185 123 179 111 168 103
+    L153 93 C143 86 137 79 137 69
+    C137 61 142 56 142 47
+    V31 C142 21 136 14 128 14Z"
+    fill="url(#glass)"/>
+
+  <g clip-path="url(#vessel)">
+    <!-- Violet elixir, sloping meniscus and reflected light -->
+    <path d="M64 151
+      C89 130 111 138 132 147
+      C152 155 169 152 192 137
+      V247 H64Z" fill="url(#elixir)"/>
+    <path d="M64 151
+      C89 130 111 138 132 147
+      C152 155 169 152 192 137
+      C170 159 149 165 130 156
+      C108 146 86 140 64 155Z" fill="url(#surface)" opacity=".92"/>
+
+    <!-- A few bubbles, contained entirely within the glass -->
+    <circle cx="142" cy="183" r="9" fill="#E0B3FF" opacity=".92"/>
+    <circle cx="157" cy="165" r="4.3" fill="#F1D8FF" opacity=".92"/>
+    <circle cx="123" cy="210" r="5" fill="#D9A5FF" opacity=".7"/>
+
+    <!-- Glass reflections -->
+    <path d="M122 28 V45 C122 53 126 60 126 69
+      C126 83 117 94 107 102
+      L96 110 C88 116 84 126 84 137 V199"
+      fill="none" stroke="#FFFFFF" stroke-opacity=".80"
+      stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M172 150 V211 C172 222 165 228 153 228"
+      fill="none" stroke="#DDBFFF" stroke-opacity=".62"
+      stroke-width="3.5" stroke-linecap="round"/>
+  </g>
+
+  <!-- Continuous outline: the elixir is enclosed, never exposed. -->
+  <path d="M128 14
+    C120 14 114 21 114 31
+    L114 47 C114 56 119 61 119 69
+    C119 79 113 86 103 93
+    L88 103 C77 111 71 123 71 137
+    V208 C71 228 83 240 103 240
+    H153 C173 240 185 228 185 208
+    V137 C185 123 179 111 168 103
+    L153 93 C143 86 137 79 137 69
+    C137 61 142 56 142 47
+    V31 C142 21 136 14 128 14Z"
+    fill="none" stroke="url(#outline)" stroke-width="5.5"
+    stroke-linejoin="round"/>
+
+  <!-- The narrow break ring of a pharmaceutical ampule. -->
+  <path d="M119 69 Q128 73 137 69"
+    fill="none" stroke="#9D73DC" stroke-width="3" stroke-linecap="round"/>
+</svg>

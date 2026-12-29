@@ -280,6 +280,81 @@ match one, and `:__struct__` is not a key that a script can write. So a struct t
 code always has the shape of its `defstruct`, and where the dialect names a `check:`, it has
 passed that function.
 
+This dialect lets its scripts build an address. The fields, their defaults and the keys that must
+be given are read from the `defstruct`, so nothing is written twice:
+
+```elixir
+defmodule MyApp.URI do
+  @enforce_keys [:host]
+  defstruct user: nil, host: nil, port: 5060
+
+  def validate(%__MODULE__{user: user, host: host, port: port}) do
+    cond do
+      not (is_nil(user) or is_binary(user)) -> {:error, "user is a text or nil"}
+      not is_binary(host) -> {:error, "host is a text"}
+      port not in 1..65_535 -> {:error, "port is from 1 to 65535"}
+      true -> :ok
+    end
+  end
+
+  def to_string(uri), do: "sip:#{uri.user}@#{uri.host}:#{uri.port}"
+end
+
+defmodule MyApp.Phones do
+  use Ampule.Dialect
+
+  @doc "The address of a phone."
+  expose MyApp.URI, build: true, check: &MyApp.URI.validate/1, text: &MyApp.URI.to_string/1
+
+  context caller: MyApp.URI.t()
+
+  @doc "Rings a phone, and says how that ended."
+  defeffect ring(phone :: MyApp.URI.t()) :: :answered | :busy
+end
+```
+
+```elixir
+phones = ~S"""
+desk = %MyApp.URI{user: "desk", host: @caller.host}
+
+case ring(desk) do
+  :answered -> "answered at #{desk}"
+  :busy -> ring(%{desk | user: "voicemail"})
+end
+"""
+
+{:ok, ringing} = Ampule.compile(phones, MyApp.Phones, file: "phones.amp")
+
+{:waiting, request, _run} =
+  Ampule.run(ringing, context: %{caller: %MyApp.URI{user: "ada", host: "example.com"}})
+
+[address] = request.args
+{address.__struct__, MyApp.URI.to_string(address)}
+```
+
+<!-- result -->
+```text
+{MyApp.URI, "sip:desk@example.com:5060"}
+```
+
+The host was handed a struct of its own module, and `validate/1` has accepted it. A script that
+builds one which it does not accept is told why:
+
+```elixir
+{:ok, wrong} =
+  Ampule.compile("ring(%{@caller | port: 0})", MyApp.Phones, file: "phones.amp")
+
+{:error, error, _run} =
+  Ampule.run(wrong, context: %{caller: %MyApp.URI{user: "ada", host: "example.com"}})
+
+error.message
+```
+
+<!-- result -->
+```text
+"this is not a valid MyApp.URI: port is from 1 to 65535"
+```
+
 ## Atoms and the vocabulary
 
 A script author writes atoms wherever Elixir has them, and no name of a script ever becomes an

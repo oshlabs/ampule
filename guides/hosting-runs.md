@@ -561,6 +561,82 @@ run.request.effect
 :review
 ```
 
+## Script modules
+
+Functions that many scripts share go into script modules. A module is a text of its own, which
+you keep under its name wherever you like, and hand to the compiler through a loader: a function
+that is given a name and gives the text, with the name of the file that reports show for it.
+
+```elixir
+modules = %{
+  "Queues" => ~S"""
+  defmodule Queues do
+    import Names
+
+    def queue(document) do
+      case kind(document) do
+        "pdf" -> "press"
+        _ -> "prepress"
+      end
+    end
+  end
+  """,
+  "Names" => ~S"""
+  defmodule Names do
+    def kind(document) do
+      [_name, kind] = String.split(document, ".")
+      String.downcase(kind)
+    end
+  end
+  """
+}
+
+loader = fn name ->
+  with {:ok, text} <- Map.fetch(modules, name),
+       do: {:ok, text, file: String.downcase(name) <> ".amp"}
+end
+
+source = ~S"""
+import Queues
+
+"to " <> queue(@document)
+"""
+
+{:ok, sorting} = Ampule.compile(source, MyPrint.Flow, loader: loader, file: "sorting.amp")
+{:done, value, _run} = Ampule.run(sorting, context: %{document: "flyer.PDF"})
+{value, Enum.map(sorting.modules, & &1.name)}
+```
+
+<!-- result -->
+```text
+{"to press", ["Queues", "Names"]}
+```
+
+Everything is fetched when the script is compiled, and the program is the script and its modules
+as they were then. A module that is edited afterwards gives another program the next time the
+script is compiled, and a run that waits finishes on the program that it was started with. The
+loader is asked for a name and nothing else, so who may use which module is decided there: treat
+the name as a key to look up, and never as a path.
+
+An error inside a module says where it is, and who called:
+
+```elixir
+{:error, error, _run} = Ampule.run(sorting, context: %{document: "flyer"})
+Ampule.Report.format(error.report, loader: loader)
+```
+
+<!-- output -->
+```text
+** (script error) the pattern on the left does not match ["flyer"]
+    names.amp:3:19: in Names.kind/1
+      |
+    3 |     [_name, kind] = String.split(document, ".")
+      |                   ^
+    called from Queues.queue/1, queues.amp:5
+    called from the main flow, sorting.amp:3
+    variables there: document = "flyer"
+```
+
 ## A list for production
 
 - Compile a script when it is saved, show the author the diagnostics, and keep the program.
