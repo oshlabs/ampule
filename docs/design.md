@@ -2015,7 +2015,7 @@ Elixir stays ahead in the last three rows. Warnings and several errors are plann
 
 ### 10.9 Looking into a run
 
-**Status.** Designed on 29 December 2026 with the owner of the project. The first three of the four steps under "Building it" are built: the details of a run and their text, keeping a run that failed, and what a runner gives of its run. That part is in section 11 as well. The tools are not built. Unless it says otherwise, a measurement is of a throwaway version that ran on a copy of version 0.3.0.
+**Status.** Designed on 29 December 2026 with the owner of the project. The four steps under "Building it" are built: the details of a run and their text, keeping a run that failed, what a runner gives of its run, and the tools. That part is in section 11 as well. Unless it says otherwise, a measurement is of a throwaway version that ran on a copy of version 0.3.0.
 
 A report is small on purpose: it has the variables of one call, each cut to 70 characters. Whoever looks for a mistake often needs more: what the callers held, and more of a value. And of a run that failed nothing is left but its report. This section adds two things: the **details** of a run, with the variables of every call that has not returned, and a snapshot of a run that failed.
 
@@ -2194,7 +2194,15 @@ A failed run is also read like any other in that its structs are checked by the 
 
 - `Ampule.Run.Details.format/2`, for a terminal;
 - a task, `mix ampule.details SNAPSHOT --program FILE --dialect MODULE --source SCRIPT`, for a run and a program that were stored in files;
-- a view in the notebooks of the demo, with the calls on one side, the variables of the chosen one on the other, and values that open part by part. The same view shows a run that waits, one that is paused and one that failed.
+- a view in the notebook *A dialplan*, with the script on one side, and on the other the calls, the variables of the chosen one, and values that open part by part. The same view shows a run that waits, one that is paused and one that failed.
+
+**The task** is run in the project that has the dialect. It compiles the project and does not start the application. Its options are those of `details/2` and `format/2`, and `--limit` for a run that was given more than its dialect allows.
+
+- **`--program` or `--source` is enough. (B228)** Without a stored program the script is compiled. When it is another version of the script, the hash is another, and the task says so and shows nothing. With both, the program of the file is taken, and the script is only there to show its lines.
+- **The signature is not looked at, (B229)** because a key on a command line is a key in the history of a shell. Everything else of a snapshot is checked, as always when one is loaded.
+- **Each thing that can be wrong has a sentence of its own:** a file that is not there, a snapshot in the place of a program, a script that does not compile, a dialect that lacks what the program uses. A check of a struct that needs the running application fails, and `mix do app.start + ampule.details` starts it first.
+
+**The view** draws its values with a few lines of its own code, as elements of HTML that the browser opens and closes. **(B230)** `Kino.Tree` was meant for that. It raises for a map with a key that is a struct, which every map of a script has whose names are not in the vocabulary. Every text is escaped. A value is opened up to ten levels deep, with 100 parts of each: without that, a list that a script had nested 40,000 times in itself took 14 seconds and gave 5 MB, and with it 5 ms and 1 KB.
 
 #### What was measured
 
@@ -2228,7 +2236,7 @@ Each step is of use without the next.
 1. `Ampule.details/2` and `Ampule.Run.Details.format/2`, for a run that waits or is paused. That works for every run that is stored today. (done)
 2. `keep_failed: true`, and `dump/2`, `load/3`, `where/1` and `details/2` for a run that failed. (done)
 3. `handle_failed/2`, `handle_paused/2` and `Ampule.Runner.snapshot/2`. (done)
-4. The task and the view in the notebooks, and a part of the guide on debugging.
+4. The task and the view in the notebooks, and a part of the guide on debugging. (done)
 
 It is done when the fuzz test of stored runs writes and reads every run that fails and holds its report against that of the error, the tests that change snapshots at random do so with failed runs as well and none of them goes on, and the tests of `Ampule.Test.Intact` show that the details have no field that scripts cannot read unless it was asked for. Every reason of an error has a test that says which of its values are kept.
 
@@ -2250,6 +2258,8 @@ It is done when the fuzz test of stored runs writes and reads every run that fai
 | `Ampule.Symbol` | A script atom as host code sees it |
 | `Ampule.Runner` | The process that owns a run (section 8.8): `use Ampule.Runner` and its callbacks, `start_link/3`, `start/3`, `reply/3`, `signal/3`, `park/2`, `snapshot/2`, `info/1` |
 | `Ampule.Regex` | The guarded regular expressions for commands (section 9.5): `match/3`, `run/3`, `named_captures/3`, `scan/3` |
+
+There is one task for Mix, `mix ampule.details`, which shows a stored run (section 10.9).
 
 Everything else is internal and has `@moduledoc false`: the reader of Elixir's syntax tree, the compiler, the machine, the door, the library, the matcher for regular expressions, the worker of a runner, the storage of programs and the application that starts it.
 
@@ -2523,7 +2533,7 @@ The documentation is generated with ExDoc from the code.
 | `<!-- output -->`, on a `text` block | must show the text that the block before it gave: a text as it is, or the diagnostic or the report of a script that failed. |
 | `<!-- not run -->` | is left alone. |
 
-The seven guides and the README have 117 blocks that are run, 69 of a host and 48 scripts, 84 blocks whose text is compared, and 73 lines that say what they give. `test/ampule/pages_test.exs` has one test for each page.
+The seven guides and the README have 120 blocks that are run, 72 of a host and 48 scripts, 87 blocks whose text is compared, and 73 lines that say what they give. `test/ampule/pages_test.exs` has one test for each page.
 
 - **A page is checked in a VM of its own. (B133)** Pages define modules, and two pages use the same name for different ones. A VM for each keeps them apart, takes a third of a second, and the pages are checked side by side.
 - **The value of a script is shown as its author would write it:** `:waiting`, and not the `Ampule.Symbol` that the host is handed. The checker makes atoms of those names. They are names of a page of the repository, and they are gone with the VM of the page. The keys of a map are shown in their order: without that, a page showed a map of a script in one order in one VM and in another in the next, because the VM keeps atoms in the order in which it first saw them.
@@ -2551,13 +2561,13 @@ The code of the notebooks is run by a test, so that the demo keeps working.
 
 **The notebooks, as built.** `demo/dialplan.livemd` and `demo/document_process.livemd`. Both install Ampule from the repository that they lie in, and are pages of the generated documentation as well.
 
-1. **A dialplan** has the dialect of section 4 in a cell, with a struct of two fields in place of `SIP.URI`, and the reference that Ampule writes from it. The script stands in a text field, and what the compiler says about it shows under the field at every change. A form starts a call at a route, for a number. The phone system of the notebook answers `lookup`, `log` and the like by itself, and the reader says how a phone that rings ends: answered, busy, no answer, or the caller hangs up. A log shows every request with what it gave, and one that was given up for an event. Next to it stands the script, with a mark at the line where the run stands and the variables there. With "line by line" the run is given one step at a time, and a button lets it go on to its next line (section 10.6): steps of one, until the place is on another line, 1,000 for a click at the most. A last section has four scripts that mean harm, a call outside of the dialect, a loop without end, a text of a gigabyte and a thousand lines to the log, with what Ampule answers to each.
+1. **A dialplan** has the dialect of section 4 in a cell, with a struct of two fields in place of `SIP.URI`, and the reference that Ampule writes from it. The script stands in a text field, and what the compiler says about it shows under the field at every change. A form starts a call at a route, for a number. The phone system of the notebook answers `lookup`, `log` and the like by itself, and the reader says how a phone that rings ends: answered, busy, no answer, or the caller hangs up. A log shows every request with what it gave, and one that was given up for an event. Next to it stands the script, with a mark at the line where the run stands and the variables there. With "line by line" the run is given one step at a time, and a button lets it go on to its next line (section 10.6): steps of one, until the place is on another line, 1,000 for a click at the most. Under the log are the functions that have not returned, and the variables of the one that is chosen, whose values open with a click, also for a script that failed (section 10.9). A last section has four scripts that mean harm, a call outside of the dialect, a loop without end, a text of a gigabyte and a thousand lines to the log, with what Ampule answers to each.
 2. **A document process** has the flow of section 5.8, which reads its document from the context, a runner with its callbacks, and an office: a store for the snapshot, an inbox for the review, and a log. Buttons start a flow, park it, kill its runner, start it again from the store, approve or reject the review, and let the deadline pass. The notebook shows the process that owns the flow, the size of the snapshot, 472 bytes, the request in the inbox, and where the stored run stands with its variables, which `Ampule.load/3` and `Ampule.where/1` tell from the snapshot alone. After a kill, an answer has nobody to go to, and the notebook says so. A new runner takes the run from the store and asks for the review again, under the same number.
 
 - **The code of a notebook is in plain modules that its cells define, and Kino only draws. (B135)** A call is a struct with a run and a log, and each thing that a reader can do is a function on it. What is shown is a text in Markdown that a function gives. One process takes the events of the form and the buttons, one after the other. So a reader sees all of the code of a host, and a test can call it.
-- **The notebooks are run by a test, without Livebook. (B134)** `Ampule.Test.Notebook` evaluates the cells of a notebook in their order, each with what the cells before it bound, and raises for a cell that the compiler warns about. A click, a change of the form and a submit are sent to the control as the message that Livebook sends, and a frame is asked what it shows. `test/ampule/demo_test.exs` plays a reader with that, in 23 tests: every way a call can go, the compiler while the script changes, a call line by line through a function and through the handler, a flow that is approved, rejected, overtaken by its deadline, killed and taken up again, parked and taken up again, and every button that has nothing to do. Kino is a dependency of the tests for this, which adds to the list of P24.
+- **The notebooks are run by a test, without Livebook. (B134)** `Ampule.Test.Notebook` evaluates the cells of a notebook in their order, each with what the cells before it bound, and raises for a cell that the compiler warns about. A click, a change of the form and a submit are sent to the control as the message that Livebook sends, and a frame is asked what it shows. `test/ampule/demo_test.exs` plays a reader with that, in 30 tests: every way a call can go, the compiler while the script changes, a call line by line through a function and through the handler, the look inside a script that waits, is paused or failed, a flow that is approved, rejected, overtaken by its deadline, killed and taken up again, parked and taken up again, and every button that has nothing to do. Kino is a dependency of the tests for this, which adds to the list of P24.
 - **Nine mistakes were planted in the notebooks and the pages,** one at a time: a script that gives up a try too early, a compiler that is not asked when the script changes, an effect that is no savepoint any more, a snapshot that is not kept, an answer that is never sent, a slice of two steps, a wrong result on a page, a wrong line of the summary, and a function that the library does not have. The tests found eight. The slice of two steps changes nothing that a reader of that notebook sees.
-- **What the test does not show.** The notebooks have not been opened in Livebook. The test knows nothing of how they look, of the installation in the first cell, or of the part of Kino that runs in the browser, such as the delay after which a change of the text field is sent. It asks a frame what it shows with a function of Kino that is not documented, so a new version of Kino can break the test without breaking the notebooks.
+- **What the test does not show.** *A dialplan* was opened in Livebook 0.19.13 on 29 December 2026, installed by its first cell, and played in a browser: a call that is busy, the look into the outer function, and a script that fails. The pictures showed what no test had: seven buttons that did not fit in a row, and the values far below the script. Both were changed. *A document process* has not been opened there. The test knows nothing of how they look, of the installation in the first cell, or of the part of Kino that runs in the browser, such as the delay after which a change of the text field is sent. It asks a frame what it shows with a function of Kino that is not documented, so a new version of Kino can break the test without breaking the notebooks.
 - **"Parks" was read as two buttons. (B136)** The design says that the flow runs up to the review and parks, and that the notebook then kills the process that owns the run. A run that is parked in the sense of section 8.8 has no process to kill. So the flow waits at the review with its runner alive, and the reader can end that runner in good order, which is parking, or kill it.
 
 ### 12.3 Testing
@@ -2968,6 +2978,12 @@ Made while the third step was built, on the same day. The owner of the project a
 225. **`snapshot/2` refuses a run that holds too much, and does not wait until it holds less.** The one who asks knows how long to go on asking, and the runner does not. Each question is answered with a snapshot of its own, so what was told to the run before the question is in the answer.
 226. **A callback for a snapshot answers `{:ok, state}` and nothing else.** `handle_savepoint/2` can stop the runner as well. Here `handle_outcome/2` follows at once, and it is the place to stop.
 227. **`:keep_failed` of a run can be `:later`,** in the worker of a runner and nowhere else. It is how the worker gets the state of a run that failed after it has told the error. The alternative is a second way through every function that runs a script.
+
+Made while the fourth step was built, on the same day. The owner of the project agreed with them:
+
+228. **`mix ampule.details` compiles the script when it is given no program.** Many hosts keep the script and not the program. The hash says whether it is the right one, so the worst that can happen is a refusal. The alternative is to ask for the program always, which section 10.9 advises to keep.
+229. **The task does not check the signature of a snapshot,** and its documentation says so. It has no option for the key. The alternative is to read the key from a variable of the environment, which can be added when somebody needs it.
+230. **The view of the notebook makes its own HTML** in place of `Kino.Tree`, which cannot show the maps of a script. The price is some 60 lines in the notebook, which escape what a script wrote. The alternative is to turn the names in the keys into texts first, and then a reader cannot tell a name from a text.
 
 ## 14. Later
 

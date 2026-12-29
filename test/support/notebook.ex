@@ -95,7 +95,20 @@ defmodule Ampule.Test.Notebook do
   def shown(frame), do: frame |> Kino.Frame.get_items() |> Enum.map_join("\n", &text/1)
 
   defp text(%{text: text}) when is_binary(text), do: text
+  defp text(%Kino.JS{module: Kino.HTML, ref: ref}), do: html(ref)
   defp text(other), do: inspect(other, limit: 20)
+
+  # HTML is drawn in the browser, and Kino keeps it until it is asked for it in the way in
+  # which Livebook asks.
+  defp html(ref) do
+    send(Process.whereis(Kino.JS.DataStore), {:connect, self(), %{origin: "reader", ref: ref}})
+
+    receive do
+      {:connect_reply, html, %{ref: ^ref}} when is_binary(html) -> html
+    after
+      5_000 -> raise "Kino does not give the HTML of an output"
+    end
+  end
 
   @doc """
   Waits until a frame shows a text with this part in it, or a text that the function

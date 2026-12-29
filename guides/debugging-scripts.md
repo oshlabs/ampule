@@ -199,6 +199,127 @@ inspect(run)
 "#Ampule.Run<waiting, 15 steps>"
 ```
 
+## Looking into a run
+
+A report is small on purpose: it has the variables of one function, each as a short text. For a
+closer look, `Ampule.details/2` gives every function that has not returned, with the values of its
+variables as they are. This is the run from above, which waits for a manager:
+
+```elixir
+{:ok, details} = Ampule.details(run)
+for call <- details.calls, do: {call.in, call.line, Map.new(call.variables, &{&1.name, &1.value})}
+```
+
+<!-- result -->
+```text
+[{"checkout/1", 3, %{"discount" => 10, "total" => 80000}}, {"the main flow", 7, %{}}]
+```
+
+`Ampule.Run.Details.format/2` writes it out for a person to read, as you will see below.
+
+### A run that failed
+
+When a run fails, only its report is left, and what the script held is gone. A run that is started
+with `keep_failed: true` keeps it. Take a script that works for most customers:
+
+```elixir
+source = """
+def rate(customer) do
+  case customer.kind do
+    "shop" -> 10
+    "school" -> 20
+  end
+end
+
+def pay(customers, total) do
+  Enum.map(customers, fn customer -> total - rate(customer) end)
+end
+
+customers = [%{name: "Ada", kind: "shop"}, %{name: "Grace", kind: "museum"}]
+pay(customers, @total)
+"""
+
+{:ok, program} = Ampule.compile(source, MyShop.Rules, file: "rules.amp")
+{:error, _error, run} = Ampule.run(program, context: %{total: 5_000}, keep_failed: true)
+{:ok, details} = Ampule.details(run)
+Ampule.Run.Details.format(details, source: source)
+```
+
+<!-- output -->
+```text
+** (script error) no clause of this case matches "museum"
+    rules.amp:2:3: in rate/1
+      |
+    2 |   case customer.kind do
+      |   ^
+        customer = %{kind: "museum", name: "Grace"}
+    called from a function in pay/2, rules.amp:9
+        total = 5000
+        customer = %{kind: "museum", name: "Grace"}
+    called from pay/2, rules.amp:9, through Enum.map
+        customers = [%{kind: "shop", name: "Ada"}, %{kind: "museum", name: "Grace"}]
+        total = 5000
+    called from the main flow, rules.amp:13
+        customers = [%{kind: "shop", name: "Ada"}, %{kind: "museum", name: "Grace"}]
+    failed on: "museum"
+    context: total = 5000
+```
+
+Each function has its own variables under it, so you see which customer it was and which list that
+one came from. **Failed on** has the values that the operation was given, here the one that no
+clause took. They are in `details.failed_on` as values.
+
+A run that failed can be stored like any other, with `Ampule.dump/2`, and looked into later or
+somewhere else. It cannot go on:
+
+```elixir
+{:ok, snapshot} = Ampule.dump(run)
+{:ok, loaded} = Ampule.load(snapshot, program)
+{loaded.status, Ampule.details(loaded) == {:ok, details}}
+```
+
+<!-- result -->
+```text
+{:failed, true}
+```
+
+> #### What is kept has the values of the script {: .warning}
+>
+> A report shows a value as a short text. A snapshot and the details have all of it, and the
+> fields of your structs that scripts cannot read, with whatever personal data is in them. So
+> nothing is kept unless you ask for it. Decide who may read these snapshots, and delete them when
+> the mistake is found. `inspect/2` shows no value of either.
+
+A run that holds more than its limit `:value_parts` allows is not kept, and its details are
+`{:error, :too_large}`. The report is always there.
+
+### From a snapshot in a file
+
+In the project that has the dialect, a task of Mix shows a stored run in the terminal:
+
+<!-- not run -->
+```console
+$ mix ampule.details run.snapshot --dialect MyShop.Rules --source rules.amp
+```
+
+It prints the text that you saw above. It needs the script as it was when the run was started: a
+script that was changed since is another program, and the task says so. `mix help ampule.details`
+has its options.
+
+### Runs in production
+
+A run in an `Ampule.Runner` is looked into with two callbacks and a function:
+
+- `handle_failed/2` is given a run that failed, as a snapshot, before `handle_outcome/2` is told of
+  the error. Store it with the report, for the author of the script or for yourself.
+- `handle_paused/2` is given a run that has used up its budget. Nothing is wrong with it but that it
+  did not end, and its details show which loop it was in and how far it had come.
+- `Ampule.Runner.snapshot/2` asks for the run at any moment, and the run goes on. That is for the
+  question "what is it doing all this time?".
+
+A module without the two callbacks has runs that are not kept. The part "Looking into a run" of
+`Ampule.Runner` says when they are called, and what they cost.
+
 ## Stepping
 
 A run can be continued for one step at a time, and asked where it stands after each. So a tool
@@ -242,15 +363,18 @@ program
 
 <!-- output -->
 ```text
-7 | checkout(@total)
-1 | def checkout(total) do                          total = 80000
-2 |   discount = if total > 50_000, do: 10, else: 0 total = 80000
-3 |   approved = approve(discount)                  total = 80000, discount = 10
-4 |   {total, discount, approved}                   total = 80000, discount = 10, approved = true
+12 | customers = [%{name: "Ada", kind: "shop"}, %{name: "Grace", kind: "museum"}]
+13 | pay(customers, @total)                          customers = [%{kind: "shop", name: "Ada"}, %{kind: "museum", name: "Grace"}]
+9 |   Enum.map(customers, fn customer -> total - rate(customer) end)customers = [%{kind: "shop", name: "Ada"}, %{kind: "museum", name: "Grace"}], total = 80000
+2 |   case customer.kind do                         customer = %{kind: "shop", name: "Ada"}
+3 |     "shop" -> 10                                customer = %{kind: "shop", name: "Ada"}
+9 |   Enum.map(customers, fn customer -> total - rate(customer) end)customers = [%{kind: "shop", name: "Ada"}, %{kind: "museum", name: "Grace"}], total = 80000
+2 |   case customer.kind do                         customer = %{kind: "museum", name: "Grace"}
 ```
 
-The notebooks in the `demo` folder of the repository build their views of a running script on
-this.
+The notebook *A dialplan* in the `demo` folder of the repository builds its view of a running
+script on this. It also shows a way to look into a run by hand: the functions that have not returned
+on one side, and values that open part by part on the other.
 
 ## A script module in a report
 
@@ -265,4 +389,5 @@ loader with `loader:` to show the line of a module, as it takes the text of the 
 - Show `Ampule.Report.format(error.report, source: source)` for a run that failed. It is written
   for them.
 - Keep the part for the host, `host: true`, in your own logs.
+- Show the details of a run only to somebody who may see everything that the script was given.
 - Use `error.reason` in your code, and never the text of a message.

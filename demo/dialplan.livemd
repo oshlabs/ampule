@@ -206,12 +206,13 @@ line for the view that shows where the script stands.
 defmodule Demo.Call do
   @moduledoc "One call: a run of a script, and a log of what the script asked for."
 
-  defstruct [:source, :outcome, log: [], stepwise: false]
+  defstruct [:source, :outcome, log: [], stepwise: false, chosen: 0]
 
   @doc "Starts a call at a route of the program."
   def start(program, source, route, context, stepwise) do
     call = %__MODULE__{source: source, stepwise: stepwise}
-    options = [entry: {:route, route}, context: context] ++ slice(call)
+    # What a script holds when it fails is kept, so that the notebook can look into it.
+    options = [entry: {:route, route}, context: context, keep_failed: true] ++ slice(call)
     settle(call, Ampule.run(program, options))
   end
 
@@ -237,6 +238,9 @@ defmodule Demo.Call do
     {report.at && report.at.line, report.variables}
   end
 
+  @doc "Everything that the run holds: each function that has not returned, with its variables."
+  def details(%__MODULE__{outcome: {_kind, _detail, run}}), do: Ampule.details(run)
+
   defp line(call), do: call |> place() |> elem(0)
 
   # One step at a time, until the run stands on another line or needs somebody.
@@ -256,11 +260,11 @@ defmodule Demo.Call do
         |> settle(Ampule.resume(run, answer, slice(call)))
 
       :ask ->
-        %{call | outcome: outcome}
+        %{call | outcome: outcome, chosen: 0}
     end
   end
 
-  defp settle(call, outcome), do: %{call | outcome: outcome}
+  defp settle(call, outcome), do: %{call | outcome: outcome, chosen: 0}
 
   # A call that runs line by line is given one step at a time.
   defp slice(%__MODULE__{stepwise: true}), do: [steps: 1]
@@ -273,7 +277,110 @@ defmodule Demo.Call do
 end
 ```
 
-What you see of a call is made by the next module. Each function gives a text.
+A script that waits, that is paused or that failed can be looked into. `Ampule.details/1` gives
+every function that has not returned, with the values of its variables as they are and not as
+text. The next module chooses what of it is shown:
+
+```elixir
+defmodule Demo.Inside do
+  @moduledoc "A look into the script of a call: its functions, and the values that they hold."
+
+  @doc "Chooses another function: the next one in the list, or the one before."
+  def choose(%Demo.Call{} = call, step) do
+    last = length(functions(call)) - 1
+    %{call | chosen: (call.chosen + step) |> min(last) |> max(0)}
+  end
+
+  @doc "The functions that have not returned, the one where the script stands first."
+  def functions(%Demo.Call{} = call) do
+    case Demo.Call.details(call) do
+      {:ok, details} -> for one <- details.calls, do: "#{one.in}, line #{one.line}"
+      {:error, _nothing_is_left} -> []
+    end
+  end
+
+  @doc "The variables of the chosen function, and what the script failed on, as HTML."
+  def values(%Demo.Call{chosen: chosen} = call) do
+    case Demo.Call.details(call) do
+      {:ok, %{calls: [_ | _] = calls} = details} ->
+        one = Enum.at(calls, chosen)
+        failed_on = Enum.map(details.failed_on, &{"", &1})
+
+        section("The variables of #{one.in}", variables(one.variables)) <>
+          if(failed_on == [], do: "", else: section("What the script failed on", failed_on))
+
+      _nothing_is_left ->
+        ""
+    end
+  end
+
+  # A script can nest lists by the thousand and make them very long, which a browser is slow
+  # to draw and nobody reads. So this many are opened within each other, and this many parts
+  # of each are shown.
+  @levels 10
+  @parts 100
+
+  defp section(title, parts) do
+    "<p><strong>#{escape(title)}</strong></p>" <>
+      "<div style=\"font-family: monospace; white-space: pre-wrap\">#{opened(parts, @levels)}</div>"
+  end
+
+  # A value with parts is an element that the browser opens and closes by itself. What a
+  # script holds was written by a stranger, so every text is escaped.
+  defp element({name, value}, levels) do
+    case parts(value) do
+      {text, []} ->
+        "<div>#{escape(name <> text)}</div>"
+
+      {text, _parts} when levels == 0 ->
+        "<div>#{escape(name <> text)} ...</div>"
+
+      {text, parts} ->
+        "<details><summary>#{escape(name <> text)}</summary>#{opened(parts, levels - 1)}</details>"
+    end
+  end
+
+  defp opened(parts, levels) do
+    {shown, more} = Enum.split(parts, @parts)
+    rest = if more == [], do: "", else: "<div>and #{length(more)} more</div>"
+    inside = Enum.map_join(shown, &element(&1, levels))
+    "<div style=\"margin-left: 2ch\">#{inside}#{rest}</div>"
+  end
+
+  # How a value is written, with the number of its parts, and those parts. A mark stands
+  # where there is no value to give: that of a function says where it was written, and what
+  # it holds.
+  defp parts(%Ampule.Run.Details.Mark{kind: :hidden}), do: {"#Hidden", []}
+  defp parts(%Ampule.Run.Details.Mark{} = mark), do: {mark.text, variables(mark.variables)}
+  defp parts(%Ampule.Symbol{name: name}), do: {":" <> name, []}
+
+  defp parts(%module{} = struct),
+    do: {"%#{inspect(module)}{}", struct |> Map.from_struct() |> entries()}
+
+  defp parts(%{} = map), do: {"%{} (#{map_size(map)})", entries(map)}
+  defp parts([_ | _] = list), do: {"[] (#{length(list)})", Enum.map(list, &{"", &1})}
+
+  defp parts(tuple) when is_tuple(tuple),
+    do: {"{} (#{tuple_size(tuple)})", tuple |> Tuple.to_list() |> Enum.map(&{"", &1})}
+
+  defp parts(value), do: {inspect(value), []}
+
+  defp variables(variables), do: for(one <- variables, do: {one.name <> " = ", one.value})
+  defp entries(map), do: for({key, value} <- map, do: {written(key) <> " => ", value})
+
+  defp written(%Ampule.Symbol{name: name}), do: ":" <> name
+  defp written(key), do: inspect(key, limit: 5)
+
+  defp escape(text) do
+    text
+    |> String.replace("&", "&amp;")
+    |> String.replace("<", "&lt;")
+    |> String.replace(">", "&gt;")
+  end
+end
+```
+
+What else you see of a call is made by one more module. Each function gives a text.
 
 ```elixir
 defmodule Demo.Desk do
@@ -313,6 +420,8 @@ defmodule Demo.Desk do
     do: Demo.Call.hangup(call)
 
   def click(%Demo.Call{} = call, :next), do: Demo.Call.next_line(call)
+  def click(%Demo.Call{} = call, :outer), do: Demo.Inside.choose(call, 1)
+  def click(%Demo.Call{} = call, :inner), do: Demo.Inside.choose(call, -1)
   def click(call, _button), do: call
 
   @doc "How the call stands."
@@ -362,6 +471,26 @@ defmodule Demo.Desk do
 
   def view(_call), do: "**The script**\n\nThe place of a call shows here."
 
+  @doc "The functions that have not returned, with a mark at the one that is chosen."
+  def functions(%Demo.Call{} = call) do
+    listing =
+      call
+      |> Demo.Inside.functions()
+      |> Enum.with_index()
+      |> Enum.map_join("\n", fn {text, number} ->
+        if number == call.chosen, do: "=> #{text}", else: "   #{text}"
+      end)
+
+    "**The functions that have not returned**\n\n" <>
+      if(listing == "", do: "Nothing is left to look into.", else: code(listing))
+  end
+
+  def functions(_call), do: "**The functions that have not returned**\n\nThere are none yet."
+
+  @doc "The values of the function that is chosen, as HTML."
+  def values(%Demo.Call{} = call), do: Demo.Inside.values(call)
+  def values(_call), do: ""
+
   defp code(text), do: "~~~text\n" <> text <> "\n~~~"
 end
 ```
@@ -397,23 +526,33 @@ is bob.
 With **Line by line** the script is given one step at a time, and **Next line** lets it go on:
 the mark shows where it stands, with the variables there.
 
+Under the log you look inside. First come the functions that have not returned: the one where the
+script stands, and under it the one that called it. **Outer function** and **Inner function** move
+the mark. Then come the variables of the function that is marked. A click on a value opens it.
+
 ```elixir
 buttons = [
   answered: Kino.Control.button("Answered"),
   busy: Kino.Control.button("Busy"),
   no_answer: Kino.Control.button("No answer"),
   hangup: Kino.Control.button("The caller hangs up"),
-  next: Kino.Control.button("Next line")
+  next: Kino.Control.button("Next line"),
+  outer: Kino.Control.button("Outer function"),
+  inner: Kino.Control.button("Inner function")
 ]
 
 phone = Kino.Frame.new()
 view = Kino.Frame.new()
 log = Kino.Frame.new()
+functions = Kino.Frame.new()
+values = Kino.Frame.new()
 
 show = fn call ->
   Kino.Frame.render(phone, Kino.Markdown.new(Demo.Desk.phone(call)))
   Kino.Frame.render(view, Kino.Markdown.new(Demo.Desk.view(call)))
   Kino.Frame.render(log, Kino.Markdown.new(Demo.Desk.log(call)))
+  Kino.Frame.render(functions, Kino.Markdown.new(Demo.Desk.functions(call)))
+  Kino.Frame.render(values, Kino.HTML.new(Demo.Desk.values(call)))
   call
 end
 
@@ -434,10 +573,13 @@ show.(nil)
     {:cont, show.(Demo.Desk.click(call, button))}
 end)
 
+{moves, plays} = Keyword.split(buttons, [:outer, :inner])
+row = fn buttons -> Kino.Layout.grid(Keyword.values(buttons), columns: length(buttons)) end
+
 Kino.Layout.grid([
-  Kino.Layout.grid(Keyword.values(buttons), columns: 5),
+  row.(plays),
   phone,
-  Kino.Layout.grid([view, log], columns: 2)
+  Kino.Layout.grid([view, Kino.Layout.grid([log, functions, row.(moves), values])], columns: 2)
 ])
 ```
 
@@ -449,6 +591,12 @@ Things to try:
   rest of the route never runs.
 * Call a number that nobody has, such as `+31999`.
 * Run a call **line by line**, and watch `uri` and `try` in the variables.
+* Say **Busy** once and go to the **outer function**: the route still has its `number`, and waits
+  for what `attempt` will give.
+* Make the script fail. Write `"connected to " <> uri` in the place of
+  `"connected to #{uri.user}"`, start a call and say **Answered**. The author is shown what went
+  wrong, and you can look inside the script as it was at that moment, with the two values that it
+  failed on.
 
 ## What a script cannot do
 

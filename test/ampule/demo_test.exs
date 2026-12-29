@@ -7,7 +7,7 @@ defmodule Ampule.Demo.DialplanTest do
 
   alias Ampule.Test.Notebook
 
-  @names [:script, :form, :buttons, :diagnostics, :phone, :view, :log] ++
+  @names [:script, :form, :buttons, :diagnostics, :phone, :view, :log, :functions, :values] ++
            [:reference, :request, :stored, :where, :refused, :stuck, :too_large, :over_quota]
 
   setup_all do
@@ -191,6 +191,169 @@ defmodule Ampule.Demo.DialplanTest do
 
       assert shown(nb.phone) == over
       assert over =~ "is over"
+    end
+  end
+
+  describe "the look inside" do
+    test "shows the functions of a script that waits, and the values of the chosen one",
+         %{nb: nb} do
+      start(nb, %{destination: "+31301234567"})
+      press(nb, :busy)
+
+      assert shown(nb.functions) == """
+             **The functions that have not returned**
+
+             ~~~text
+             => attempt/2, line 16
+                route "internal", line 11
+             ~~~\
+             """
+
+      values = shown(nb.values)
+      assert values =~ "<strong>The variables of attempt/2</strong>"
+      assert values =~ "<div>try = 2</div>"
+      assert values =~ "<details><summary>uri = %Demo.URI{}</summary>"
+      assert values =~ ~s(<div>:user =&gt; "bob"</div>)
+      refute values =~ "failed on"
+
+      press(nb, :outer)
+      assert shown(nb.functions) =~ ~s(   attempt/2, line 16\n=> route "internal", line 11)
+      assert shown(nb.values) =~ ~s(<strong>The variables of route "internal"</strong>)
+      assert shown(nb.values) =~ ~s(<div>number = "0301234567"</div>)
+      refute shown(nb.values) =~ "try = "
+
+      # There is no function beyond the last one, on both sides.
+      press(nb, :outer)
+      assert shown(nb.functions) =~ "=> route"
+      press(nb, :inner)
+      press(nb, :inner)
+      assert shown(nb.functions) =~ "=> attempt/2"
+
+      # A script that goes on is looked at where it stands then.
+      press(nb, :outer)
+      press(nb, :busy)
+      assert shown(nb.functions) =~ "=> attempt/2, line 16"
+      assert shown(nb.values) =~ "<div>try = 3</div>"
+    end
+
+    test "shows a script that failed, with what it failed on", %{nb: nb} do
+      script =
+        String.replace(nb.script, ~S("connected to #{uri.user}"), ~S("connected to " <> uri))
+
+      assert script != nb.script
+      start(nb, %{script: script})
+      press(nb, :outer)
+      press(nb, :answered)
+
+      assert shown(nb.phone) =~ "**The script failed.**"
+      assert shown(nb.functions) =~ "=> attempt/2, line 19"
+      values = shown(nb.values)
+      assert values =~ "<div>try = 1</div>"
+      assert [_variables, failed_on] = String.split(values, "What the script failed on")
+      assert failed_on =~ ~s(<div>"connected to "</div><details><summary>%Demo.URI{}</summary>)
+      assert failed_on =~ ~s(<div>:user =&gt; "alice"</div>)
+    end
+
+    test "shows a script that is paused, in the middle of a line and at its budget", %{nb: nb} do
+      start(nb, %{stepwise: true})
+      assert shown(nb.functions) =~ ~s(=> route "internal", line 2)
+
+      script = """
+      route "internal" do
+        twice = fn n -> n * 2 end
+        go(0, twice)
+      end
+
+      def go(n, by), do: go(n + 1, by)
+      """
+
+      start(nb, %{script: script})
+      assert shown(nb.phone) =~ "used up what it was given"
+
+      assert shown(nb.values) =~
+               ~r{<div>n = \d+</div><div>by = #Function&lt;fn/1 at dialplan.amp:2:}
+    end
+
+    test "opens every kind of value, and gives the browser no tag of a script", %{nb: nb} do
+      script = """
+      route "internal" do
+        bad = "<script>alert('&')</script>"
+        rate = 21
+        tax = fn n -> n * rate end
+        all = %{1 => :done, "<b>" => {bad, []}, busy: nil, other: %{}}
+        many = Enum.to_list(1..250)
+        all + 1
+      end
+      """
+
+      start(nb, %{script: script})
+      assert shown(nb.phone) =~ "**The script failed.**"
+      values = shown(nb.values)
+
+      assert values =~ ~s(<div>bad = "&lt;script&gt;alert\('&amp;'\)&lt;/script&gt;"</div>)
+      assert values =~ "tax = #Function&lt;fn/1 at dialplan.amp:4:"
+      assert values =~ "<summary>all = %{} (4)</summary>"
+      assert values =~ "<div>1 =&gt; :done</div>"
+      assert values =~ ~s(<summary>"&lt;b&gt;" =&gt; {} \(2\)</summary>)
+      assert values =~ "<div>:busy =&gt; nil</div>"
+      assert values =~ "<div>:other =&gt; %{} (0)</div>"
+      assert values =~ "<summary>many = [] (250)</summary>"
+      assert values =~ "<div>100</div><div>and 150 more</div>"
+
+      # Nothing but the tags of the view itself.
+      tags = ~r{<[^>]*>} |> Regex.scan(values) |> List.flatten() |> Enum.uniq()
+
+      allowed =
+        ~w(<p> </p> <strong> </strong> <div> </div> <details> </details> <summary> </summary>)
+
+      assert [~s(<div style=") <> _, ~s(<div style=") <> _] = tags -- allowed
+    end
+
+    test "opens a value that is nested without end as far as somebody would read", %{nb: nb} do
+      script = """
+      route "internal" do
+        nested = Enum.reduce(1..40_000, [], fn _i, inside -> [inside] end)
+        nil + 1
+      end
+      """
+
+      start(nb, %{script: script})
+      values = shown(nb.values)
+      assert values =~ "<summary>nested = [] (1)</summary>"
+      assert values =~ "<div>[] (1) ...</div>"
+      assert values |> String.split("<details>") |> length() == 11
+      assert byte_size(values) < 2_000
+
+      # The notebook is there for the next call.
+      start(nb)
+      assert shown(nb.functions) =~ "=> attempt/2"
+    end
+
+    test "is empty for a script that has ended, and when there is no call", %{nb: nb} do
+      start(nb, %{destination: "+31999"})
+      assert shown(nb.functions) =~ "Nothing is left to look into."
+      assert shown(nb.values) == ""
+      press(nb, :outer)
+      assert shown(nb.functions) =~ "Nothing is left to look into."
+
+      start(nb, %{route: "sales"})
+      assert shown(nb.functions) =~ "There are none yet."
+      assert shown(nb.values) == ""
+    end
+
+    test "says nothing of a script that held too much", %{nb: nb} do
+      script = """
+      route "internal" do
+        list = Enum.to_list(1..45_000)
+        more = Enum.map(list, fn n -> {n, n} end)
+        list + 1
+      end
+      """
+
+      start(nb, %{script: script})
+      assert shown(nb.phone) =~ "**The script failed.**"
+      assert shown(nb.functions) =~ "Nothing is left to look into."
+      assert shown(nb.values) == ""
     end
   end
 

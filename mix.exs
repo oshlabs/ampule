@@ -102,9 +102,10 @@ defmodule Ampule.MixProject do
     ]
   end
 
-  # The code that tests share is checked as well, and it uses Kino for the notebooks.
-  defp plt_apps(:test), do: [:ex_unit, :kino]
-  defp plt_apps(_env), do: [:ex_unit]
+  # There is a task for Mix. The code that tests share is checked as well, and it uses
+  # Kino for the notebooks.
+  defp plt_apps(:test), do: [:ex_unit, :kino, :mix]
+  defp plt_apps(_env), do: [:ex_unit, :mix]
 
   defp description do
     "A sandboxed scripting language for Elixir applications. An application defines " <>

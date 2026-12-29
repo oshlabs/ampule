@@ -422,7 +422,7 @@ waits.
 | [Writing a dialect](guides/writing-a-dialect.md) | Each declaration of a dialect, with two dialects built on the way. |
 | [Hosting runs](guides/hosting-runs.md) | Effects, savepoints, events and budgets, and the runner that owns a run in production. |
 | [Limits and safety](guides/limits-and-safety.md) | What is promised about a hostile script, what it rests on, and what stays your part. |
-| [Debugging scripts](guides/debugging-scripts.md) | What the author of a script is told, and what the host developer sees. |
+| [Debugging scripts](guides/debugging-scripts.md) | What the author of a script is told, what the host developer sees, and how to look into a run that waits, hangs or failed. |
 
 For the people who write your scripts:
 
