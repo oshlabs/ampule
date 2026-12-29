@@ -426,7 +426,9 @@ end
 |---|---|---|
 | `init/1` | when the runner starts, with the second argument of `start_link/3`. A module that leaves it out has that argument as its state. | `{:ok, state}`, or `{:stop, reason}` |
 | `handle_effect/2` | when the script asks for an effect | `{:reply, answer, state}`, or `{:wait, state}` for an answer that comes later with `reply/3`, or `{:park, state}` |
-| `handle_savepoint/2` | with the run as a binary, before an effect that is a savepoint is asked for, and when the run is parked. A module that leaves it out has runs that are never written out. | `{:ok, state}`, or `{:stop, reason, state}` |
+| `handle_savepoint/2` | with the run as a binary, before an effect that is a savepoint is asked for, and when the run is parked. A module that leaves it out has runs that are not written out at their savepoints. | `{:ok, state}`, or `{:stop, reason, state}` |
+| `handle_failed/2` | with a run that ended with an error, as a binary to look into with `Ampule.details/2`, before `handle_outcome/2`. A module can leave it out. | `{:ok, state}` |
+| `handle_paused/2` | with a run that has used up a budget, in the same way. That one can go on. A module can leave it out. | `{:ok, state}` |
 | `handle_outcome/2` | when the run has ended, with `{:done, value}` or `{:error, error}`, and when it is paused, with `{:paused, :budget}` or `{:paused, {:quota, effect}}` | `{:stop, state}`, or for a paused run `{:grant, [steps: 100_000], state}`, with what `Ampule.grant/2` takes |
 | `handle_info/2` | with a message that the runner does not know, such as a timer of your own. A module can leave it out. | `{:noreply, state}`, `{:reply, request_id, answer, state}`, or `{:signal, event, value, state}` |
 
@@ -505,8 +507,8 @@ end
 ### Telemetry
 
 A runner reports what it does with `:telemetry`: the start and the end of a run, each effect with
-the time that it took, each savepoint with its size, and each event with the time that it was
-held. The table of the events is in `Ampule.Runner`.
+the time that it took, each savepoint with its size, each run that was kept when it failed or paused, and each event with
+the time that it was held. The table of the events is in `Ampule.Runner`.
 
 <!-- not run -->
 ```elixir

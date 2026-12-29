@@ -81,6 +81,24 @@ defmodule Ampule.RunnerTest.Plain do
   end
 end
 
+defmodule Ampule.RunnerTest.Odd do
+  @moduledoc false
+  # A runner whose callbacks for a snapshot give what they may not.
+  use Ampule.Runner
+
+  @impl true
+  def handle_effect(_request, state), do: {:wait, state}
+
+  @impl true
+  def handle_failed(_snapshot, state), do: {:stop, :failed, state}
+
+  @impl true
+  def handle_paused(_snapshot, _state), do: :ok
+
+  @impl true
+  def handle_outcome(_outcome, state), do: {:stop, state}
+end
+
 defmodule Ampule.RunnerTest.Transient do
   @moduledoc false
   use Ampule.Runner, restart: :transient, id: :the_one
@@ -108,6 +126,7 @@ defmodule Ampule.RunnerTest do
   alias Ampule.Request
   alias Ampule.Runner
   alias Ampule.Runner.Programs
+  alias Ampule.RunnerTest.Odd
   alias Ampule.RunnerTest.Plain
   alias Ampule.RunnerTest.Tools
   alias Ampule.RunnerTest.Transient
@@ -130,6 +149,7 @@ defmodule Ampule.RunnerTest do
       [:ampule, :runner, :effect, :start],
       [:ampule, :runner, :effect, :stop],
       [:ampule, :runner, :savepoint],
+      [:ampule, :runner, :kept],
       [:ampule, :runner, :event]
     ]
 
@@ -894,6 +914,487 @@ defmodule Ampule.RunnerTest do
         end)
 
       assert log =~ "handle_outcome/2 gave {:grant, grants, state} for a run that has ended"
+    end
+  end
+
+  # A value that is small in memory and that every level makes twice as large when it
+  # is written out. With 14 levels it has nearly as many parts as may be written, and
+  # with 15 too many. The run needs less than 1 MB.
+  defp tower(levels, last) do
+    """
+    def tower(f, 0), do: f
+
+    def tower(f, n) do
+      g = f
+      tower(fn q -> if q > 0, do: f.(q - 1), else: g.(q + 1) end, n - 1)
+    end
+
+    def spin(n), do: spin(n + 1)
+
+    held = tower(fn q -> q end, #{levels})
+    #{last}
+    {held.(0), 1}
+    """
+  end
+
+  defp kept(runner) do
+    assert_receive {:telemetry, [:ampule, :runner, :kept], measured, %{runner: ^runner} = meta},
+                   @wait
+
+    {meta.status, meta.result, measured.bytes}
+  end
+
+  # The run of a snapshot that a runner of the tools gave.
+  defp loaded(snapshot, program, opts \\ []) do
+    assert {:ok, run} = Ampule.load(snapshot, program, opts)
+    run
+  end
+
+  describe "a run that failed" do
+    @source """
+    def price(order), do: order.count * order.price
+    price(%{count: 2, price: ask("how much?")})
+    """
+
+    test "is handed to the host before the host is told of the error" do
+      {runner, monitor, program} = start(@source, [], metadata: %{test: self()})
+      assert_receive {:failed, ^runner, snapshot}, @wait
+      assert_receive {:outcome, ^runner, {:error, error}}, @wait
+      ended(runner, monitor)
+      assert kept(runner) == {:failed, :ok, byte_size(snapshot)}
+
+      run = loaded(snapshot, program)
+      assert run.status == :failed
+      assert Ampule.where(run) == error.report
+      assert {:ok, details} = Ampule.details(run)
+      assert details.failed_on == [2, "re: how much?"]
+
+      assert [%{in: "price/1", variables: [%{name: "order", value: order}]}, _main] =
+               details.calls
+
+      # The dialect does not know the names of these keys as atoms.
+      assert order |> Map.values() |> Enum.sort() == [2, "re: how much?"]
+    end
+
+    test "is the run that the functions keep, whatever the slices of the worker" do
+      program = Script.compile!(@source, dialect: Tools)
+      {:waiting, request, run} = Ampule.run(program, context: @context, keep_failed: true)
+      {:error, _error, expected} = Ampule.resume(run, Host.answer(request))
+
+      for slice <- [1, 2, 7, 100_000] do
+        {runner, _monitor, _program} = start(program, [], slice: slice)
+        assert_receive {:failed, ^runner, snapshot}, @wait
+        assert loaded(snapshot, program) == expected
+      end
+    end
+
+    test "is handed over in the order of the callbacks, and the state goes from one to the next" do
+      defmodule Ordered do
+        @moduledoc false
+        use Ampule.Runner
+
+        @impl true
+        def handle_effect(_request, state), do: {:wait, state}
+
+        @impl true
+        def handle_failed(snapshot, {owner, seen}),
+          do: {:ok, {owner, [{:failed, is_binary(snapshot)} | seen]}}
+
+        @impl true
+        def handle_outcome({:error, error}, {owner, seen}) do
+          send(owner, {:seen, Enum.reverse([error.reason | seen])})
+          {:stop, {owner, seen}}
+        end
+      end
+
+      program = Script.compile!("1 + nil", dialect: Tools)
+      {:ok, _runner} = started(Ordered, {self(), []}, program: program, context: @context)
+      assert_receive {:seen, [{:failed, true}, :not_numbers]}, @wait
+    end
+
+    test "is signed with the key of the runner" do
+      {runner, _monitor, program} = start("1 + nil", [], sign: "a key")
+      assert_receive {:failed, ^runner, snapshot}, @wait
+      assert loaded(snapshot, program, verify: "a key").status == :failed
+      assert Ampule.load(snapshot, program, verify: "another") == {:error, :bad_signature}
+    end
+
+    test "is not written out for a module that does not take it" do
+      program = Script.compile!("1 + nil", dialect: Tools)
+
+      {:ok, runner} =
+        started(Plain, self(), program: program, context: @context, metadata: %{test: self()})
+
+      assert_receive {:outcome, ^runner, {:error, %{reason: :not_numbers}}}, @wait
+      assert_receive {:telemetry, [:ampule, :runner, :stop], _measured, %{runner: ^runner}}, @wait
+      refute_received {:telemetry, [:ampule, :runner, :kept], _measured, _meta}
+    end
+
+    test "is not handed over when it is too large" do
+      {runner, monitor, _program} =
+        start(tower(15, "nil + 1"), [], metadata: %{test: self()}, memory: 4 * 1024 * 1024)
+
+      assert_receive {:outcome, ^runner, {:error, %{reason: :not_numbers}}}, @wait
+      ended(runner, monitor)
+      assert kept(runner) == {:failed, :too_large, 0}
+      refute_received {:failed, ^runner, _snapshot}
+    end
+
+    test "costs the snapshot and not the error when there is no memory to write it" do
+      {runner, monitor, _program} =
+        start(tower(14, "nil + 1"), [], metadata: %{test: self()}, memory: 2 * 1024 * 1024)
+
+      assert_receive {:outcome, ^runner, {:error, error}}, @wait
+      assert error.reason == :not_numbers
+      assert error.report.at.line == 11
+      ended(runner, monitor)
+      assert kept(runner) == {:failed, :lost, 0}
+      refute_received {:failed, ^runner, _snapshot}
+
+      {runner, _monitor, _program} = start(tower(14, "nil + 1"))
+      assert_receive {:failed, ^runner, _snapshot}, @wait
+      assert_receive {:outcome, ^runner, {:error, ^error}}, @wait
+    end
+
+    test "costs the snapshot and not the error when it is not written in time" do
+      # The worker is held in a command, and the test reports in its place.
+      {runner, monitor, _program} =
+        start("hold(#{inspect(gate())})", [], metadata: %{test: self()}, watchdog: 300)
+
+      assert_receive {:held, worker}, @wait
+      {:error, error, _run} = Ampule.run(Script.compile!("nil + 1"))
+      send(runner, {:sys.get_state(runner).token, {:error, error, 5}})
+
+      # The run has ended, and the host has not been told yet.
+      assert %{status: :working, steps: 5, request: nil} = Runner.info(runner)
+      assert Runner.snapshot(runner) == {:error, :ended}
+      assert Runner.signal(runner, :stop, nil) == {:error, :not_running}
+      assert Runner.reply(runner, 1, "late") == {:error, :not_waiting}
+      refute_received {:outcome, ^runner, _outcome}
+      assert Runner.park(runner) == {:error, :ended}
+
+      assert_receive {:outcome, ^runner, {:error, ^error}}, @wait
+      ended(runner, monitor)
+      refute Process.alive?(worker)
+      assert kept(runner) == {:failed, :lost, 0}
+    end
+
+    test "is not handed over when nothing is left of it, or when it never started" do
+      # The context is refused, the worker is ended, the run needs too much memory.
+      program = Script.compile!("1", dialect: Tools)
+      {:ok, runner} = started(Flow, [owner: self()], program: program, context: %{who: 5})
+      assert_receive {:outcome, ^runner, {:error, %{reason: :bad_context}}}, @wait
+      refute_received {:failed, ^runner, _snapshot}
+
+      {runner, _monitor, _program} = start("hold(#{inspect(gate())})")
+      assert_receive {:held, worker}, @wait
+      Process.exit(worker, :kill)
+      assert_receive {:outcome, ^runner, {:error, %{reason: :out_of_memory}}}, @wait
+      refute_received {:failed, ^runner, _snapshot}
+    end
+
+    test "is handed over when it was taken up from a snapshot" do
+      source = ~S|{review("a"), 1 + nil}|
+      {runner, _monitor, program} = start(source, effect: fn _request -> :park end)
+      assert_receive {:savepoint, ^runner, snapshot}, @wait
+
+      {again, _monitor, _program} =
+        start(program, [effect: fn _request -> {:reply, :approved} end], snapshot: snapshot)
+
+      assert_receive {:failed, ^again, failed}, @wait
+      assert loaded(failed, program).status == :failed
+
+      assert {:error, {:snapshot, :failed}} =
+               started(Flow, [owner: self()], program: program, snapshot: failed)
+    end
+  end
+
+  describe "a run that has used up a budget" do
+    @endless "def count(n), do: count(n + 1)\ncount(0)"
+
+    test "is handed to the host before the host is told, each time" do
+      flow = [
+        outcome: fn {:paused, :budget} ->
+          if Process.put(:granted, true), do: :stop, else: {:grant, [steps: 1_000]}
+        end
+      ]
+
+      {runner, monitor, program} =
+        start(@endless, flow, limits: [run_steps: 1_000], metadata: %{test: self()})
+
+      assert_receive {:paused, ^runner, first}, @wait
+      assert_receive {:paused, ^runner, second}, @wait
+      assert_receive {:outcome, ^runner, {:paused, :budget}}, @wait
+      assert_receive {:outcome, ^runner, {:paused, :budget}}, @wait
+      ended(runner, monitor)
+      assert kept(runner) == {:paused, :ok, byte_size(first)}
+      assert kept(runner) == {:paused, :ok, byte_size(second)}
+
+      counts =
+        for snapshot <- [first, second] do
+          run = loaded(snapshot, program)
+          assert run.status == :paused
+          refute run.keep_failed
+          assert {:ok, details} = Ampule.details(run)
+          assert [%{variables: [%{name: "n", value: n}]}, _main] = details.calls
+          n
+        end
+
+      assert [a, b] = counts
+      assert a > 100 and b > a + 100
+    end
+
+    test "can go on from there in another runner" do
+      source =
+        "def sum(0, total), do: total\ndef sum(n, total), do: sum(n - 1, total + n)\nsum(1_000, 0)"
+
+      {runner, _monitor, program} = start(source, [], limits: [run_steps: 1_000])
+      assert_receive {:paused, ^runner, snapshot}, @wait
+      assert_receive {:outcome, ^runner, {:paused, :budget}}, @wait
+
+      run = snapshot |> loaded(program) |> Ampule.grant(steps: 100_000)
+      {:ok, granted} = Ampule.dump(run)
+      {again, _monitor, _program} = start(program, [], snapshot: granted)
+      assert_receive {:outcome, ^again, {:done, 500_500}}, @wait
+    end
+
+    test "is handed over when it is the quota of an effect" do
+      {runner, _monitor, program} =
+        start(~S|{log("a"), log("b"), log("c")}|, effect: fn _request -> {:reply, :ok} end)
+
+      assert_receive {:paused, ^runner, snapshot}, @wait
+      assert_receive {:outcome, ^runner, {:paused, {:quota, :log}}}, @wait
+      run = loaded(snapshot, program)
+      assert {run.status, run.effects} == {:paused, %{log: 2}}
+    end
+
+    test "is not handed over when it is too large, and can go on" do
+      flow = [
+        outcome: fn
+          {:paused, :budget} -> {:grant, [steps: 1_000_000]}
+          _other -> :stop
+        end
+      ]
+
+      source = tower(15, "Enum.count(1..5_000, fn n -> n > 0 end)")
+      opts = [limits: [run_steps: 2_000], metadata: %{test: self()}, memory: 4 * 1024 * 1024]
+      {runner, _monitor, _program} = start(source, flow, opts)
+      assert_receive {:outcome, ^runner, {:paused, :budget}}, @wait
+      assert_receive {:outcome, ^runner, {:done, _value}}, @wait
+      assert kept(runner) == {:paused, :too_large, 0}
+      refute_received {:paused, ^runner, _snapshot}
+    end
+
+    test "ends when there is no memory to write it" do
+      opts = [limits: [run_steps: 5_000], metadata: %{test: self()}, memory: 2 * 1024 * 1024]
+      {runner, monitor, _program} = start(tower(14, "spin(0)"), [], opts)
+      assert_receive {:outcome, ^runner, {:error, %{reason: :out_of_memory}}}, @wait
+      ended(runner, monitor)
+      refute_received {:telemetry, [:ampule, :runner, :kept], _measured, _meta}
+    end
+
+    test "is not written out for a module that does not take it" do
+      program = Script.compile!(@endless, dialect: Tools)
+
+      opts = [
+        program: program,
+        context: @context,
+        limits: [run_steps: 1_000],
+        metadata: %{test: self()}
+      ]
+
+      {:ok, runner} = started(Plain, self(), opts)
+      assert_receive {:outcome, ^runner, {:paused, :budget}}, @wait
+      assert_receive {:telemetry, [:ampule, :runner, :stop], _measured, %{runner: ^runner}}, @wait
+      refute_received {:telemetry, [:ampule, :runner, :kept], _measured, _meta}
+    end
+  end
+
+  test "a callback for a snapshot that gives something else is a mistake of the host" do
+    Process.flag(:trap_exit, true)
+
+    for {source, said} <- [
+          {"1 + nil", "handle_failed/2 gives {:ok, state}, got: {:stop, :failed, nil}"},
+          {"def f(n), do: f(n)\nf(1)", "handle_paused/2 gives {:ok, state}, got: :ok"}
+        ] do
+      program = Script.compile!(source, dialect: Tools)
+      opts = [program: program, context: @context, limits: [run_steps: 100]]
+
+      capture_log(fn ->
+        {:ok, runner} = Runner.start_link(Odd, nil, opts)
+        assert_receive {:EXIT, ^runner, {%ArgumentError{message: ^said}, _stack}}, @wait
+      end)
+    end
+  end
+
+  describe "a snapshot that somebody asks for" do
+    test "is the run that waits, which goes on" do
+      {runner, monitor, program} =
+        start(~S|{ask("a"), ask("b")}|, [effect: fn _request -> :wait end], sign: "a key")
+
+      assert_receive {:effect, ^runner, %Request{id: 1}}, @wait
+      assert {:ok, snapshot} = Runner.snapshot(runner)
+      run = loaded(snapshot, program, verify: "a key")
+      assert {run.status, run.request.args} == {:waiting, ["a"]}
+      assert Runner.info(runner).status == :waiting
+
+      # What has been told before the question is in the answer.
+      assert Runner.reply(runner, 1, "one") == :ok
+      assert {:ok, snapshot} = Runner.snapshot(runner)
+      assert_receive {:effect, ^runner, %Request{id: 2}}, @wait
+      assert {:ok, details} = snapshot |> loaded(program, verify: "a key") |> Ampule.details()
+      assert is_list(details.calls)
+      assert Ampule.load(snapshot, program, verify: "other") == {:error, :bad_signature}
+
+      assert Runner.reply(runner, 2, "two") == :ok
+      assert_receive {:outcome, ^runner, {:done, {"one", "two"}}}, @wait
+      ended(runner, monitor)
+      assert Runner.snapshot(runner) == {:error, :not_running}
+    end
+
+    test "is a run that works, between two slices, which goes on" do
+      limits = [run_steps: 1_000_000_000]
+      {runner, _monitor, program} = start(@endless, [], limits: limits, slice: 1_000)
+
+      counts =
+        for _time <- 1..5 do
+          assert {:ok, snapshot} = Runner.snapshot(runner)
+          run = loaded(snapshot, program, limits: limits)
+          assert run.status == :paused
+          assert {:ok, details} = Ampule.details(run)
+          assert [%{variables: [%{name: "n", value: n}]}, _main] = details.calls
+          n
+        end
+
+      assert counts == counts |> Enum.sort() |> Enum.uniq()
+      assert Runner.info(runner).status == :working
+      refute_received {:outcome, ^runner, _outcome}
+    end
+
+    test "changes nothing about the run" do
+      source = """
+      def sum(0, total), do: total
+      def sum(n, total), do: sum(n - 1, total + n)
+      sum(200_000, 0)
+      """
+
+      program = Script.compile!(source, dialect: Tools)
+      {:done, value, run} = Ampule.run(program, context: @context)
+
+      {runner, _monitor, _program} = start(program, [], slice: 500, metadata: %{test: self()})
+      asked = Enum.map(1..20, fn _time -> Runner.snapshot(runner) end)
+      assert_receive {:outcome, ^runner, {:done, ^value}}, @wait
+      assert_receive {:telemetry, [:ampule, :runner, :stop], measured, %{runner: ^runner}}, @wait
+      assert measured.steps == run.steps
+
+      snapshots = for {:ok, snapshot} <- asked, do: snapshot
+      assert snapshots != []
+
+      # Each of them comes to the same end.
+      for snapshot <- snapshots do
+        assert {:done, ^value, again} = snapshot |> loaded(program) |> Ampule.continue()
+        assert again.steps == run.steps
+      end
+    end
+
+    test "comes to everybody who asks" do
+      {runner, _monitor, program} =
+        start(~S|ask("a")|, effect: fn _request -> :wait end)
+
+      assert_receive {:effect, ^runner, _request}, @wait
+
+      asked = for _one <- 1..50, do: Task.async(fn -> Runner.snapshot(runner) end)
+      assert [{:ok, snapshot}] = asked |> Task.await_many(@wait) |> Enum.uniq()
+      assert loaded(snapshot, program).status == :waiting
+      assert Runner.info(runner).status == :waiting
+      assert :sys.get_state(runner).reported == nil
+    end
+
+    test "is refused while the run holds too much, and the run goes on" do
+      {runner, _monitor, _program} =
+        start(tower(15, "spin(0)"), [],
+          limits: [run_steps: 1_000_000_000],
+          memory: 8 * 1024 * 1024
+        )
+
+      # The first slices can end before the tower is there.
+      assert Enum.any?(1..50, fn _time -> Runner.snapshot(runner) == {:error, :too_large} end)
+      assert Runner.info(runner).status == :working
+      refute_received {:outcome, ^runner, _outcome}
+    end
+
+    test "waits for a command that does not return, and no longer than the run" do
+      {runner, monitor, _program} =
+        start("hold(#{inspect(gate())})", [], watchdog: 300)
+
+      assert_receive {:held, _worker}, @wait
+      # Asking again and again does not keep the worker alive: it is gone before
+      # the last one asks.
+      asked =
+        for _one <- 1..25 do
+          Process.sleep(40)
+          Task.async(fn -> Runner.snapshot(runner) end)
+        end
+
+      answers = Task.await_many(asked, @wait)
+      assert Enum.uniq(answers) -- [{:error, :ended}, {:error, :not_running}] == []
+      assert {:error, :ended} in answers
+      assert List.last(answers) == {:error, :not_running}
+      assert_receive {:outcome, ^runner, {:error, %{reason: :stalled}}}, @wait
+      ended(runner, monitor)
+    end
+
+    test "is given when the command returns" do
+      {runner, _monitor, program} =
+        start("hold(#{inspect(gate())})\nask(\"a\")", effect: fn _request -> :wait end)
+
+      assert_receive {:held, worker}, @wait
+      task = Task.async(fn -> Runner.snapshot(runner) end)
+      refute Task.yield(task, 50)
+      send(worker, :release)
+      assert {:ok, snapshot} = Task.await(task, @wait)
+      assert loaded(snapshot, program).status == :waiting
+    end
+
+    test "is the run that is parked, for one who asks while it is" do
+      {runner, monitor, _program} =
+        start("hold(#{inspect(gate())})\nask(\"a\")", effect: fn _request -> :wait end)
+
+      assert_receive {:held, worker}, @wait
+      park = Task.async(fn -> Runner.park(runner) end)
+      assert eventually(fn -> :sys.get_state(runner).parking != [] end)
+      send(worker, :release)
+      assert {:ok, parked} = Task.await(park, @wait)
+      assert is_binary(parked)
+      ended(runner, monitor)
+
+      # The worker is stopped while it has been told to write the run out.
+      {runner, monitor, _program} = start(~S|ask("a")|, effect: fn _request -> :wait end)
+      assert_receive {:effect, ^runner, _request}, @wait
+      worker = worker(runner)
+      :erlang.suspend_process(worker)
+      park = Task.async(fn -> Runner.park(runner) end)
+      assert eventually(fn -> :sys.get_state(runner).status == :dumping end)
+      asked = Task.async(fn -> Runner.snapshot(runner) end)
+      assert eventually(fn -> not :queue.is_empty(:sys.get_state(runner).asking) end)
+      :erlang.resume_process(worker)
+      assert {:ok, parked} = Task.await(park, @wait)
+      assert Task.await(asked, @wait) == {:ok, parked}
+      ended(runner, monitor)
+    end
+
+    test "gives up when the time of the caller is over" do
+      {runner, _monitor, _program} = start("hold(#{inspect(gate())})")
+      assert_receive {:held, _worker}, @wait
+      assert {:timeout, _call} = catch_exit(Runner.snapshot(runner, 20))
+    end
+  end
+
+  defp eventually(check, times \\ 500) do
+    cond do
+      check.() -> true
+      times == 0 -> false
+      true -> Process.sleep(5) && eventually(check, times - 1)
     end
   end
 

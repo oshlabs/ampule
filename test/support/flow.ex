@@ -6,7 +6,8 @@ defmodule Ampule.Test.Flow do
   Its argument is a keyword list.
 
   - `:owner`: the process that is told. It gets `{:effect, runner, request}`,
-    `{:savepoint, runner, snapshot}`, `{:outcome, runner, outcome}` and
+    `{:savepoint, runner, snapshot}`, `{:failed, runner, snapshot}`,
+    `{:paused, runner, snapshot}`, `{:outcome, runner, outcome}` and
     `{:info, runner, message}`.
   - `:effect`: a function that is given a request and says what to do with it:
     `{:reply, answer}`, `:wait`, `:park` or `{:stop, reason}`. Without it, a request is
@@ -121,6 +122,18 @@ defmodule Ampule.Test.Flow do
   @impl true
   def handle_savepoint(snapshot, state) do
     send(state.owner, {:savepoint, self(), snapshot})
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_failed(snapshot, state) do
+    send(state.owner, {:failed, self(), snapshot})
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_paused(snapshot, state) do
+    send(state.owner, {:paused, self(), snapshot})
     {:ok, state}
   end
 

@@ -1267,10 +1267,12 @@ The answer to a request that waits comes later through `Ampule.Runner.reply(runn
 | `init/1` | the second argument of `start_link/3` | `{:ok, state}` or `{:stop, reason}`. A module that uses `Ampule.Runner` has one already: the argument is the state. |
 | `handle_effect/2` | the request | `{:reply, answer, state}`, `{:wait, state}`, `{:park, state}` or `{:stop, reason, state}` |
 | `handle_savepoint/2` | the run as a binary | `{:ok, state}` or `{:stop, reason, state}`. Optional: a run of a module without it is not written out at its savepoints. |
+| `handle_failed/2` | a run that ended with an error, as a binary | `{:ok, state}`. Optional: a run of a module without it is not written out when it fails (section 10.9). |
+| `handle_paused/2` | a run that has used up a budget, as a binary | `{:ok, state}`. Optional, in the same way. |
 | `handle_outcome/2` | `{:done, value}`, `{:error, error}`, `{:paused, :budget}` or `{:paused, {:quota, effect}}` | `{:stop, state}`, and for a run that is paused also `{:grant, grants, state}` with what `Ampule.grant/2` takes |
 | `handle_info/2` | a message that the runner does not know | `{:noreply, state}`, `{:reply, request_id, answer, state}`, `{:signal, event, value, state}`, `{:park, state}` or `{:stop, reason, state}`. Optional. |
 
-The functions are `start_link/3` and `start/3`, `reply/3`, `signal/3`, `park/2` and `info/1`. A start takes these options, and those of `GenServer.start_link/3`:
+The functions are `start_link/3` and `start/3`, `reply/3`, `signal/3`, `park/2`, `snapshot/2` and `info/1`. A start takes these options, and those of `GenServer.start_link/3`:
 
 | Option | Default | What it is |
 |---|---|---|
@@ -1289,12 +1291,13 @@ The functions are `start_link/3` and `start/3`, `reply/3`, `signal/3`, `park/2` 
 - **A snapshot of the start is read by the worker,** under its limit, and `start_link/3` waits for it. One that is no run of the program gives `{:error, {:snapshot, why}}` with the reason of `Ampule.load/3`, or with `:failed` for a run that failed and was kept (section 10.9), and no callback but `init/1` has run. A run that is taken up asks `handle_effect/2` again for the request that it waited for, with the same number. So a host that parks runs makes its effects safe to ask for twice.
 - **A savepoint comes before its effect.** At a wait for an effect with `savepoint: true` the worker writes the run out and sends the binary with its report. `handle_savepoint/2` is given it before `handle_effect/2` is asked, and before an event that the runner holds takes the wait. **(B127)** So what the host has stored is a run that waits for that request, whatever happens next.
 - **Parking.** `{:park, state}` from a callback ends the runner at once, and the run is what the host stored last. `park/2` asks from outside, for a run of any dialect: a run that waits is written out by its worker now, a run that is working when it next waits, and the caller gets the binary as the runner ends. A run that ends first gives `{:error, :ended}`. Events that the runner holds at that moment are not in the binary. They are lost with the runner, and telemetry tells of each.
+- **Snapshots to look into.** `handle_failed/2`, `handle_paused/2` and `snapshot/2` give a run as a binary at a place that is no savepoint. Section 10.9 has them.
 - **Events.** A run that waits takes an event at once, and its request is given up. No callback tells the host of that: the host gave the event itself, and the telemetry event of the effect ends with `answered: false`. **(B128)** A run that is working has its events held, 32 at the most, and `signal/3` gives `{:error, :full}` for one more. At the next wait the first of them takes it, and `handle_effect/2` is not asked for that request. An event that the run did not come to is reported by telemetry with `taken: false` when the runner ends.
 - **The door is in the process that sends.** `reply/3` and `signal/3` ask the runner which program and which limits the run has, read the program from the shared storage, or ask the runner for what the check needs where the program is not stored, which is what the dialect shares and not the program **(B179)**, check the value in their own process, and send the runner what the check gave: the value as a script holds it, or a refusal of a few words. A value that is refused ends the run with `:bad_answer` or `:bad_event`, as it does with the functions of `Ampule`. What a callback answers is checked in the runner, where it already is.
-- **A runner that is gone gives `{:error, :not_running}`.** `reply/3`, `signal/3`, `park/2` and `info/1` do not exit for it: an answer that comes after a call was hung up is no mistake of the host.
+- **A runner that is gone gives `{:error, :not_running}`.** `reply/3`, `signal/3`, `park/2`, `snapshot/2` and `info/1` do not exit for it: an answer that comes after a call was hung up is no mistake of the host.
 - **Other messages.** With `handle_info/2` the host is given what the runner is sent, such as the result of work that `handle_effect/2` started or a timer for a deadline, and the exits of the processes that the runner is linked to. Without it, such an exit ends the runner unless its reason is `:normal`, and any other message is logged and dropped.
 - **A run that waits gives its memory back.** A runner hibernates after a second without a message, and a worker that has waited for a second collects its garbage.
-- **Telemetry.** `[:ampule, :runner, :start]` and `[:ampule, :runner, :stop]`, with how the run ended and its steps; `[:ampule, :runner, :effect, :start]` and `[:ampule, :runner, :effect, :stop]`; `[:ampule, :runner, :savepoint]` with the bytes; `[:ampule, :runner, :event]` with how long the event was held and whether it was taken. The metadata has the runner, the module of the host, the hash of the program and what `:metadata` gave. The page of `Ampule.Runner` has the table.
+- **Telemetry.** `[:ampule, :runner, :start]` and `[:ampule, :runner, :stop]`, with how the run ended and its steps; `[:ampule, :runner, :effect, :start]` and `[:ampule, :runner, :effect, :stop]`; `[:ampule, :runner, :savepoint]` with the bytes; `[:ampule, :runner, :kept]` for a run that failed or is paused, with the bytes and whether it could be written; `[:ampule, :runner, :event]` with how long the event was held and whether it was taken. The metadata has the runner, the module of the host, the hash of the program and what `:metadata` gave. The page of `Ampule.Runner` has the table.
 
 **The storage of programs, as built. (B129, B130)** Ampule is an OTP application with one process, which looks after a small ETS table: a row for each runner with the `id` of its program (section 7.3), and a row for each program that is stored. A runner that starts puts its program into `:persistent_term` under that `id` unless it is there already, and works with the stored one from then on. The worker is started with it, and `reply/3` and `signal/3` read it, so no process has a copy. The process looks through the table once a minute. A program that had no runner at two looks in a row is on its way out, and stays when a runner claims it before it has gone. The programs on their way out go one at a time, a second apart unless the host sets `shared_pace:`: taking one out makes the VM look through the memory of every process, which was measured as 0.2 ms of processor time for each megabyte that the processes hold. The table belongs to the application and not to the process, so a process that is started anew finds what is stored and who uses it. **(B170)**
 
@@ -2012,7 +2015,7 @@ Elixir stays ahead in the last three rows. Warnings and several errors are plann
 
 ### 10.9 Looking into a run
 
-**Status.** Designed on 29 December 2026 with the owner of the project. The first two of the four steps under "Building it" are built: the details of a run and their text, and keeping a run that failed. That part is in section 11 as well. The callbacks of a runner and the tools are not built. Unless it says otherwise, a measurement is of a throwaway version that ran on a copy of version 0.3.0.
+**Status.** Designed on 29 December 2026 with the owner of the project. The first three of the four steps under "Building it" are built: the details of a run and their text, keeping a run that failed, and what a runner gives of its run. That part is in section 11 as well. The tools are not built. Unless it says otherwise, a measurement is of a throwaway version that ran on a copy of version 0.3.0.
 
 A report is small on purpose: it has the variables of one call, each cut to 70 characters. Whoever looks for a mistake often needs more: what the callers held, and more of a value. And of a run that failed nothing is left but its report. This section adds two things: the **details** of a run, with the variables of every call that has not returned, and a snapshot of a run that failed.
 
@@ -2181,10 +2184,11 @@ A failed run is also read like any other in that its structs are checked by the 
 - **The snapshot of a paused run is one that can go on.** A host can give the run up, look into it, and later load it, add to its budget and let it go on. Without the callback, what the run did since its last savepoint is lost when it is given up.
 - **Neither is `handle_savepoint/2`:** a host stores what that one is given as the place to start again from, and a run that failed must not take the place of the last good savepoint.
 - **Neither is called** for a run that ended with a value, for one that waits, at the end of a slice, for a run whose worker is gone, and for one that did not start because its context was refused.
-- **The worker tells the error first and writes the snapshot after that.** The run is written in the process that holds it, because sending its state to another one is what must not happen. That process has a limit on its memory, and a run that fails can be close to it. When the worker is killed while it writes, the host is given the error of the script and no snapshot, where it would otherwise read `:out_of_memory`. So the worker does not use the option of `run/2`, which writes before the error is given back. It holds the state for the moment between the two, and the state never leaves it.
+- **The worker tells the error first and writes the snapshot after that.** The run is written in the process that holds it, because sending its state to another one is what must not happen. That process has a limit on its memory, and a run that fails can be close to it. When the worker is killed while it writes, or does not come back in time, the host is given the error of the script and no snapshot, where it would otherwise read `:out_of_memory`. Between the two the run is over for everybody who asks: an event is refused with `:not_running`, and `snapshot/2` gives `:ended`. **(B224)** So the worker does not use the option of `run/2`, which writes before the error is given back. It holds the state for the moment between the two, and the state never leaves it.
+- **A run that is paused is written before the host is told. (B223)** It is alive, and the host is about to say whether it goes on. When the worker is killed while it writes, there is no run left to add to, and the host is told so with `:out_of_memory`. With the 64 MB that a worker may take by default there is room for the largest run that may be written.
 - **A run that was started with `keep_failed: true` goes on in a runner without it. (B221)** Its snapshot can come from a run outside of a runner. For the reason above, the worker takes the option off when it loads the run, and the snapshots that it makes do not have it. A host that loads one with `load/3` can give the option again.
-- **`Ampule.Runner.snapshot/2` takes a snapshot from outside, and the run goes on.** A run that waits or is paused is written at once, and one that is working at the end of its slice, for which the worker looks at its messages between two slices. **(B211)** That is the answer to "what is it doing all this time?". It is a snapshot like any other: a host that starts a second run with it asks for the effects that follow a second time. A command that does not return holds this up as it holds up everything else, until the watchdog ends it.
-- **Telemetry** has `[:ampule, :runner, :kept]` for both callbacks, with the bytes of the snapshot and whether the run failed or is paused, or with the word that it was too large.
+- **`Ampule.Runner.snapshot/2` takes a snapshot from outside, and the run goes on.** A run that waits or is paused is written at once, and one that is working at the end of its slice, for which the worker looks at its messages between two slices. **(B211)** That is the answer to "what is it doing all this time?". It gives `{:error, :too_large}` for a run that holds too much at that moment, which goes on and can be asked for again, and `{:error, :ended}` when the runner ends first. Everybody who asks gets a snapshot that was written after they asked, and one who asks while the run is being parked gets the one that is parked. **(B225)** It is a snapshot like any other: a host that starts a second run with it asks for the effects that follow a second time. A command that does not return holds this up as it holds up everything else, until the watchdog ends it.
+- **Telemetry** has `[:ampule, :runner, :kept]` for both callbacks, with the bytes of the snapshot, whether the run failed or is paused, and what became of it: `:ok`, `:too_large`, or `:lost` for a failed run whose worker ended while it wrote. It is the one place where a host sees why a callback was not called. A snapshot that somebody asks for has no event.
 
 #### Tools
 
@@ -2212,6 +2216,8 @@ A failed run is also read like any other in that its structs are checked by the 
 - **Keeping a run that failed, as it was built,** was measured on another 3,000 scripts, which ran to their end. Of 2,124 that failed, 1,801 were kept, and each came back from its snapshot as the same run, with the report of its error. 323 were too large. The option took 5 µs in the middle, 2.5 ms for 95 of 100 and 9 ms at the most. A snapshot had 711 bytes, 538 KB and 1.1 MB. Reading it back, which writes it again, took 33 µs, 8 ms and 27 ms, and the details 56 µs, 5 ms and 16 ms. 1,256 of the runs had failed on a value of the script, and ten of those on one that did not fit.
 - **A script that does not fail** takes as long with the option as without it.
 - **Keeping a run takes memory in the process that runs it,** as much as storing a paused run. The worst that the fuzz tests found is a script that puts function values into each other until they have nearly 100,000 parts. It runs in a process of 1 MB, and needs 16 MB when it is kept, 24 MB when it is loaded and 32 MB for its details. The same script, paused shortly before it fails, needs 16 MB, 24 MB and 20 MB. Simple scripts are far from that: one with two orders in a list takes 128 KB with the option and without it, and one with 10,000 orders 8 MB in the place of 4 MB. Of 357 random scripts that were kept, half needed 512 KB or less to run and be kept, and the largest 24 MB.
+- **A runner that is asked for its run all the time** was measured with five scripts that work without end, under the default limits, for six seconds each. A script with nothing in hand gave 1,995 snapshots, each after some 3 ms, which is the rest of a slice. With values of nearly the largest size in hand and a lot of garbage made beside them an answer took 4 ms in the middle and 9 ms at the most, and the worker took 10 MB in the place of 7 MB. No run was lost by it. Most of those answers were `:too_large`: a script in the middle of an `Enum.map/2` over 45,000 elements holds more than 100,000 parts.
+- **The largest run in a small worker:** the tower of functions with 14 levels runs in less than 1 MB, and has 475 KB as a snapshot. In a worker of 8 MB the host is given its error and no snapshot, and in one of 64 MB both. With 15 levels it is too large, which is found without memory being taken: the worker of 1 MB lives.
 - **One failed run in six was too large.** The generator makes large values on purpose. Most often it was a script that calls itself without end, which holds 10,000 calls when it fails, or one that made a value over a limit.
 - **No process was killed while it wrote.** That the worker tells the error first is a precaution, and costs nothing.
 
@@ -2221,7 +2227,7 @@ Each step is of use without the next.
 
 1. `Ampule.details/2` and `Ampule.Run.Details.format/2`, for a run that waits or is paused. That works for every run that is stored today. (done)
 2. `keep_failed: true`, and `dump/2`, `load/3`, `where/1` and `details/2` for a run that failed. (done)
-3. `handle_failed/2`, `handle_paused/2` and `Ampule.Runner.snapshot/2`.
+3. `handle_failed/2`, `handle_paused/2` and `Ampule.Runner.snapshot/2`. (done)
 4. The task and the view in the notebooks, and a part of the guide on debugging.
 
 It is done when the fuzz test of stored runs writes and reads every run that fails and holds its report against that of the error, the tests that change snapshots at random do so with failed runs as well and none of them goes on, and the tests of `Ampule.Test.Intact` show that the details have no field that scripts cannot read unless it was asked for. Every reason of an error has a test that says which of its values are kept.
@@ -2242,7 +2248,7 @@ It is done when the fuzz test of stored runs writes and reads every run that fai
 | `Ampule.Diagnostic` | A finding of the compiler: `format/1` |
 | `Ampule.Limits` | The limits of section 9.7: `new/1`, `merge/2`, `ceiling/1`, `valid?/1` |
 | `Ampule.Symbol` | A script atom as host code sees it |
-| `Ampule.Runner` | The process that owns a run (section 8.8): `use Ampule.Runner` and its callbacks, `start_link/3`, `start/3`, `reply/3`, `signal/3`, `park/2`, `info/1` |
+| `Ampule.Runner` | The process that owns a run (section 8.8): `use Ampule.Runner` and its callbacks, `start_link/3`, `start/3`, `reply/3`, `signal/3`, `park/2`, `snapshot/2`, `info/1` |
 | `Ampule.Regex` | The guarded regular expressions for commands (section 9.5): `match/3`, `run/3`, `named_captures/3`, `scan/3` |
 
 Everything else is internal and has `@moduledoc false`: the reader of Elixir's syntax tree, the compiler, the machine, the door, the library, the matcher for regular expressions, the worker of a runner, the storage of programs and the application that starts it.
@@ -2304,7 +2310,7 @@ defmodule Ampule.Run do
           effects: %{atom => pos_integer},
           quotas: %{atom => pos_integer},
           limits: Ampule.Limits.t(),
-          keep_failed: boolean,
+          keep_failed: boolean | :later,
           state: state
         }
 end
@@ -2444,6 +2450,8 @@ defmodule Ampule.Runner do
               | {:stop, reason :: term, state}
   @callback handle_savepoint(snapshot :: binary, state) ::
               {:ok, state} | {:stop, reason :: term, state}
+  @callback handle_failed(snapshot :: binary, state) :: {:ok, state}
+  @callback handle_paused(snapshot :: binary, state) :: {:ok, state}
   @callback handle_outcome(outcome, state) :: {:stop, state} | {:grant, keyword, state}
   @callback handle_info(message :: term, state) ::
               {:noreply, state}
@@ -2451,13 +2459,15 @@ defmodule Ampule.Runner do
               | {:signal, event :: atom, value :: term, state}
               | {:park, state}
               | {:stop, reason :: term, state}
-  @optional_callbacks handle_savepoint: 2, handle_info: 2
+  @optional_callbacks handle_savepoint: 2, handle_failed: 2, handle_paused: 2, handle_info: 2
 
   @spec start_link(module, term, [option]) :: on_start
   @spec start(module, term, [option]) :: on_start
   @spec reply(runner, pos_integer, term) :: :ok | {:error, :not_waiting | :not_running}
   @spec signal(runner, atom, term) :: :ok | {:error, :full | :not_running}
   @spec park(runner, timeout) :: {:ok, binary} | {:error, :ended | :not_running}
+  @spec snapshot(runner, timeout) ::
+          {:ok, binary} | {:error, :too_large | :ended | :not_running}
   @spec info(runner) ::
           %{
             status: :working | :waiting,
@@ -2606,6 +2616,8 @@ The code of the notebooks is run by a test, so that the demo keeps working.
   **The fuzz test of the runner** has the functions of `Ampule` as its model. For a random script, or a script of blocks, under random limits, with a random number of steps for a slice and a random list of moves of the host, which at each wait answers, sends an event, or answers and sends an event that the runner must hold, the model says with `run/2`, `resume/3`, `signal/4`, `continue/2` and `grant/2` how the run goes. A runner is then held to it. It ends in the same way, with the same value, or the same error and report, after the same number of steps. It asks the host for the same requests in the same order, and pauses for the same budgets. The binary of each savepoint, and that of a run that is parked, is the run of the model at that wait. The telemetry events come in order and in the right number. A second runner that takes the run up from a savepoint ends as the first did. Two runs are compared by what can be seen of them, where they stand, their requests, quotas and limits, and how they go on after one more answer, and not with `==`: a run that was advanced in slices differs from one that was advanced in one call in a number that only the next call reads.
 
   Fifteen mistakes were planted in the runner, one at a time: events that are held and never told, events taken last in first out, one event too many held, an event held for a run that waits, no snapshot at a savepoint that an event takes, the host asked before the run is handed over at a savepoint, a grant given twice, the steps of a finished run not kept, a request that an event takes left open in telemetry, a parked run written out one step off, a program known by its hash, a watchdog that never ends a worker, a worker that goes on without its slice, and an answer and an event that do not go through the door. The tests found thirteen as they stood. They did not find the answer that does not go through the door: no test gave a runner an answer that no script can hold. Tests were added that give a runner such answers and such events, and that look at what arrives in its mailbox, and the event was planted after them. One of the others left the fuzz test waiting for minutes for a runner that would not speak, and its waits were cut to ten seconds.
+
+  With section 10.9 the model also says which run the host is handed when a run fails and at every budget that is used up, and the runner is asked for its run up to three times while it works. The answers must be runs of the program, and asking must change nothing about the rest. Twelve mistakes were planted in this part, one at a time, and the tests found each of them: among them a run that is written before its error is told, a host that is told of the error first, a snapshot without its signature, a worker that does not look for the question between two slices, a waiting worker that stays watched after it was asked, questions that keep a silent worker alive, and an event that is held for a run that has failed.
 
   The long run of the fuzz tests, a hundred times the size of the run of every build, holds 24,000 runs in a runner to the model. A quarter of that took 42 seconds by itself.
 - **Tests that no step is long.** Scripts write the same costly comparison a thousand times into one choice of a clause, and the same long key into one map. They run in calls of 1,000 steps, and a test fails when one call takes more steps than the limit for one step, or when the run ends at another step than it does in a single call.
@@ -2948,6 +2960,14 @@ Made while the second step was built, on the same day. The owner of the project 
 220. **A failed run that is loaded is written anew.** Keeping the binary as it came is cheaper, and would bring limits that a stranger wrote under the signature of the host. Writing it is at most a fifth of the time that reading a failed run takes, in the middle, and at most 37 of 100 over all runs that were measured.
 221. **A runner takes the option off a run that it loads.** The alternative is to refuse such a snapshot, or to let the worker write the run before it tells the error, which can end the worker without the error being told. With the third step a runner has its own way to keep a run.
 222. **`details/2` does not ask the host about the structs of a failed run,** and `load/3` does. Otherwise a check with another answer than a moment ago, for instance one that looks at a date, would keep the host from looking into a run that it has in its hands.
+
+Made while the third step was built, on the same day. The owner of the project agreed with them:
+
+223. **A paused run is written before the host is told that it is paused,** and is lost when the worker has no memory for that. The alternative is to tell the host first, as with an error. Then a host can add to the budget of a run that is gone a moment later, and has to be told of the same run twice.
+224. **A run that has failed is over while it is written.** An event that comes in that moment is refused, and is not held and then dropped. The host is told of the error when the snapshot is there or is lost, and the watchdog looks after that.
+225. **`snapshot/2` refuses a run that holds too much, and does not wait until it holds less.** The one who asks knows how long to go on asking, and the runner does not. Each question is answered with a snapshot of its own, so what was told to the run before the question is in the answer.
+226. **A callback for a snapshot answers `{:ok, state}` and nothing else.** `handle_savepoint/2` can stop the runner as well. Here `handle_outcome/2` follows at once, and it is the place to stop.
+227. **`:keep_failed` of a run can be `:later`,** in the worker of a runner and nowhere else. It is how the worker gets the state of a run that failed after it has told the error. The alternative is a second way through every function that runs a script.
 
 ## 14. Later
 

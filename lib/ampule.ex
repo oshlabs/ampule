@@ -1987,12 +1987,25 @@ defmodule Ampule do
   defp ended(run, report, place, failed_on, steps) do
     run = Run.keep(run, :failed, {:failed, report, :not_kept}, steps)
 
-    if run.keep_failed do
-      kept = Snapshot.keep(run, report, place, failed_on)
-      Run.keep(run, :failed, {:failed, report, kept}, run.steps)
-    else
-      run
+    case run.keep_failed do
+      false -> run
+      true -> written(run, report, place, failed_on)
+      :later -> Run.keep(run, :failed, {:failed, report, {:held, place, failed_on}}, run.steps)
     end
+  end
+
+  defp written(run, report, place, failed_on) do
+    kept = Snapshot.keep(run, report, place, failed_on)
+    Run.keep(run, :failed, {:failed, report, kept}, run.steps)
+  end
+
+  @doc false
+  # Writes a run that failed and was to be kept later, for the worker of a runner,
+  # which has told the error by then. What comes back holds no state any more.
+  @spec keep_now(Run.t()) :: Run.t()
+  def keep_now(%Run{status: :failed, keep_failed: :later} = run) do
+    {:failed, report, {:held, place, failed_on}} = Run.kept(run)
+    written(%{run | keep_failed: true}, report, place, failed_on)
   end
 
   # A call that no clause takes names its function. When that is a function of

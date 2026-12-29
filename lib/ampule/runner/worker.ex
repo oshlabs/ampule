@@ -22,10 +22,17 @@ defmodule Ampule.Runner.Worker do
   #   {:waiting, request, snapshot, steps, node}
   #                                      the run waits. The snapshot is there for a
   #                                      savepoint, and nil otherwise
-  #   {:paused, why, steps, node}        a budget is used up
+  #   {:paused, why, snapshot, steps, node}
+  #                                      a budget is used up. The snapshot is there
+  #                                      for a host that takes it, or :too_large,
+  #                                      and nil otherwise
   #   {:done, value, steps}              the run has ended, and so does the worker
   #   {:error, error, steps}             the same, with an error
+  #   {:kept, snapshot}                  the run that has just ended with an error,
+  #                                      or :too_large, for a host that takes it
   #   {:dumped, result}                  what Ampule.dump/2 gave, when asked
+  #   {:snapshot, snapshot}              the run as it is now, or :too_large, when
+  #                                      asked
   #   {:invalid, message}                the runner asked for something that the
   #                                      host got wrong, such as a grant
   #   :crashed                           something was raised in here
@@ -36,6 +43,10 @@ defmodule Ampule.Runner.Worker do
   #   {:signal, event, admitted}         an event and its value, from the door
   #   {:grant, grants}                   more steps or requests, then go on
   #   :dump                              write the run out
+  #
+  # And what it tells a worker at any time, which looks for it between two slices:
+  #
+  #   :snapshot                          write the run out, and go on
 
   alias Ampule.Program
   alias Ampule.Request
@@ -48,16 +59,25 @@ defmodule Ampule.Runner.Worker do
 
   @typedoc ~S"""
   How a worker works: the steps of a slice, the key that snapshots are signed
-  with, and whether the run is written out at a savepoint.
+  with, and whether the run is written out at a savepoint, when it fails and when
+  it is paused.
   """
-  @type config :: %{slice: pos_integer, sign: binary | nil, savepoints: boolean}
+  @type config :: %{
+          slice: pos_integer,
+          sign: binary | nil,
+          savepoints: boolean,
+          failed: boolean,
+          paused: boolean
+        }
 
   @typep state :: %{
            runner: pid,
            token: reference,
            slice: pos_integer,
            sign: binary | nil,
-           savepoints: boolean
+           savepoints: boolean,
+           failed: boolean,
+           paused: boolean
          }
 
   @doc """
@@ -65,7 +85,12 @@ defmodule Ampule.Runner.Worker do
   memory in bytes. Its reports carry the token.
   """
   @spec start(reference, job, config, pos_integer) :: pid
-  def start(token, job, %{slice: _, sign: _, savepoints: _} = config, memory)
+  def start(
+        token,
+        job,
+        %{slice: _, sign: _, savepoints: _, failed: _, paused: _} = config,
+        memory
+      )
       when is_reference(token) and is_integer(memory) and memory > 0 do
     state = Map.merge(config, %{runner: self(), token: token})
 
@@ -105,7 +130,7 @@ defmodule Ampule.Runner.Worker do
     :ok
   end
 
-  defp begin(state, {:run, %Run{} = run}), do: go_on(state, run)
+  defp begin(state, {:run, %Run{} = run}), do: go_on(state, %{run | keep_failed: later(state)})
 
   defp begin(state, {:load, snapshot, program, key, limits}) do
     case Ampule.load(snapshot, program, verify: key, limits: limits) do
@@ -115,7 +140,7 @@ defmodule Ampule.Runner.Worker do
 
       {:ok, %Run{} = run} ->
         tell(state, {:loaded, run.limits})
-        loaded(state, %{run | keep_failed: false})
+        loaded(state, %{run | keep_failed: later(state)})
 
       {:error, why} ->
         tell(state, {:not_loaded, why})
@@ -124,7 +149,12 @@ defmodule Ampule.Runner.Worker do
 
   # A run that keeps what it holds when it fails writes that before its error is
   # given back. In here that could take the memory that is left, and the worker
-  # would end without having told the error. So a runner does not keep it.
+  # would end without having told the error. So the run gives back its state, and
+  # is written when the error has been told. For a host that does not take it, it
+  # is not kept, whatever its snapshot says.
+  defp later(%{failed: true}), do: :later
+  defp later(%{failed: false}), do: false
+
   defp loaded(state, %Run{status: :waiting} = run) do
     tell(state, {:waiting, run.request, nil, run.steps, Run.node(run)})
     idle(state, run)
@@ -143,6 +173,7 @@ defmodule Ampule.Runner.Worker do
 
   defp worked(state, {:paused, :slice, run}) do
     tell(state, {:slice, run.steps, Run.node(run)})
+    :ok = asked(state, run)
     go_on(state, run)
   end
 
@@ -152,12 +183,37 @@ defmodule Ampule.Runner.Worker do
   end
 
   defp worked(state, {:paused, why, run}) do
-    tell(state, {:paused, why, run.steps, Run.node(run)})
+    snapshot = if state.paused, do: written(state, run)
+    tell(state, {:paused, why, snapshot, run.steps, Run.node(run)})
     idle(state, run)
   end
 
   defp worked(state, {:done, value, run}), do: tell(state, {:done, value, run.steps})
-  defp worked(state, {:error, error, run}), do: tell(state, {:error, error, run.steps})
+
+  defp worked(state, {:error, error, run}) do
+    tell(state, {:error, error, run.steps})
+    if state.failed, do: tell(state, {:kept, written(state, Ampule.keep_now(run))}), else: :ok
+  end
+
+  # Whoever asked for the run while it was working gets it between two slices.
+  defp asked(%{token: token} = state, run) do
+    receive do
+      {^token, :snapshot} ->
+        tell(state, {:snapshot, written(state, run)})
+        asked(state, run)
+    after
+      0 -> :ok
+    end
+  end
+
+  # A run that is paused or has failed can hold more than may be written out. It
+  # is counted first, and one that is too large takes no memory for that.
+  defp written(state, run) do
+    case Ampule.dump(run, sign: state.sign) do
+      {:ok, snapshot} -> snapshot
+      {:error, _too_large} -> :too_large
+    end
+  end
 
   # A run that waits can always be written out.
   defp snapshot(%{savepoints: true} = state, %Request{savepoint: true}, run) do
@@ -185,6 +241,10 @@ defmodule Ampule.Runner.Worker do
 
       {^token, :dump} ->
         tell(state, {:dumped, Ampule.dump(run, sign: state.sign)})
+        idle(state, run)
+
+      {^token, :snapshot} ->
+        tell(state, {:snapshot, written(state, run)})
         idle(state, run)
     after
       settle ->

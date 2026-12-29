@@ -32,7 +32,8 @@ defmodule Ampule.Runner.Server do
     # :working, the worker has something to do. :waiting, the run waits for the
     # answer to its request and the host has been asked. :dumping, the run waits
     # and the worker writes it out, to be parked. :paused, a budget is used up
-    # and the host is being asked. :over, the run has ended.
+    # and the host is being asked. :keeping, the run has failed and the worker
+    # writes it out, for the host. :over, the run has ended.
     status: :working,
     request: nil,
     asked: nil,
@@ -46,6 +47,10 @@ defmodule Ampule.Runner.Server do
     timer: nil,
     stalled: false,
     parking: [],
+    # Who asked for the run as it is, in the order in which the worker answers.
+    asking: :queue.new(),
+    # The error of a run that is :keeping, which the host has not been told yet.
+    error: nil,
     over: :stopped,
     reason: nil
   ]
@@ -69,6 +74,8 @@ defmodule Ampule.Runner.Server do
           max_events: non_neg_integer,
           sign: binary | nil,
           savepoints: boolean,
+          failed: boolean,
+          paused: boolean,
           info: boolean
         }
 
@@ -218,7 +225,7 @@ defmodule Ampule.Runner.Server do
 
   defp hire(state, job) do
     token = make_ref()
-    settings = Map.take(state.config, [:slice, :sign, :savepoints])
+    settings = Map.take(state.config, [:slice, :sign, :savepoints, :failed, :paused])
     worker = Worker.start(token, job, settings, state.config.memory)
     watch(%{state | worker: worker, token: token, status: :working})
   end
@@ -244,6 +251,12 @@ defmodule Ampule.Runner.Server do
   @impl true
   def handle_info({token, report}, %{token: token} = state) when is_reference(token),
     do: reported(report, state)
+
+  # The worker has told the error of the run, and came to its end while it wrote
+  # the run out. What it told counts.
+  def handle_info({:EXIT, worker, _reason}, %{worker: worker, status: :keeping} = state)
+      when is_pid(worker),
+      do: failed(%{state | worker: nil}, :lost)
 
   def handle_info({:EXIT, worker, reason}, %{worker: worker} = state) when is_pid(worker) do
     # The VM kills a process that takes more memory than it may, and so does the
@@ -320,6 +333,9 @@ defmodule Ampule.Runner.Server do
     {:noreply, state}
   end
 
+  defp reported({:kept, snapshot}, %{status: :keeping} = state), do: failed(state, snapshot)
+  defp reported(_crashed_or_unknown, %{status: :keeping} = state), do: failed(state, :lost)
+
   defp reported({:slice, steps, node}, state) do
     {:noreply, %{state | steps: steps, node: node, reported: System.monotonic_time(:millisecond)}}
   end
@@ -333,14 +349,32 @@ defmodule Ampule.Runner.Server do
     end
   end
 
-  defp reported({:paused, why, steps, node}, state) do
-    ended({:paused, why}, rest(%{state | steps: steps, node: node, status: :paused}))
+  defp reported({:paused, why, snapshot, steps, node}, state) do
+    state = rest(%{state | steps: steps, node: node, status: :paused})
+    state = if snapshot, do: handed(state, :handle_paused, snapshot), else: state
+    ended({:paused, why}, state)
   end
 
   defp reported({:done, value, steps}, state), do: ended({:done, value}, %{state | steps: steps})
 
+  # The host is told of the error when the run has been written out.
+  defp reported({:error, error, steps}, %{config: %{failed: true}} = state),
+    do: {:noreply, watch(%{state | steps: steps, status: :keeping, error: error})}
+
   defp reported({:error, error, steps}, state),
     do: ended({:error, error}, %{state | steps: steps})
+
+  # The worker answers in the order in which it was asked.
+  defp reported({:snapshot, snapshot}, state) do
+    {{:value, from}, asking} = :queue.out(state.asking)
+    given = if is_binary(snapshot), do: {:ok, snapshot}, else: {:error, :too_large}
+    :ok = GenServer.reply(from, given)
+    state = %{state | asking: asking}
+
+    if state.status == :waiting and :queue.is_empty(asking),
+      do: {:noreply, rest(state)},
+      else: {:noreply, watch(state)}
+  end
 
   defp reported({:dumped, {:ok, snapshot}}, %{status: :dumping} = state) do
     case saved(rest(state), snapshot) do
@@ -419,9 +453,39 @@ defmodule Ampule.Runner.Server do
     end
   end
 
+  # Whoever asked for the run while it was being parked gets the same snapshot.
   defp parked(state, snapshot) do
-    Enum.each(state.parking, &GenServer.reply(&1, {:ok, snapshot}))
-    {:stop, :normal, given_up(%{state | parking: [], over: :parked})}
+    asking = :queue.to_list(state.asking)
+    Enum.each(state.parking ++ asking, &GenServer.reply(&1, {:ok, snapshot}))
+    {:stop, :normal, given_up(%{state | parking: [], asking: :queue.new(), over: :parked})}
+  end
+
+  # The run has failed, and has been written out, was too large for that, or was
+  # lost while it was written.
+  defp failed(%{error: %Error{} = error} = state, snapshot),
+    do: ended({:error, error}, state |> rest() |> handed(:handle_failed, snapshot))
+
+  # Hands a run that failed or is paused to the host, when it could be written.
+  defp handed(state, callback, snapshot) do
+    status = if callback == :handle_failed, do: :failed, else: :paused
+
+    if is_binary(snapshot) do
+      emit(state, [:kept], %{bytes: byte_size(snapshot)}, %{status: status, result: :ok})
+      %{state | host: taken_by(state.module, callback, snapshot, state.host)}
+    else
+      emit(state, [:kept], %{bytes: 0}, %{status: status, result: snapshot})
+      state
+    end
+  end
+
+  defp taken_by(module, callback, snapshot, host) do
+    case apply(module, callback, [snapshot, host]) do
+      {:ok, host} ->
+        host
+
+      other ->
+        raise ArgumentError, "#{callback}/2 gives {:ok, state}, got: #{shown(other)}"
+    end
   end
 
   # The host is told how the run ended, or that a budget is used up, which it
@@ -509,7 +573,8 @@ defmodule Ampule.Runner.Server do
     {:ok, told(state, event, admitted)}
   end
 
-  defp signalled(%{status: status} = state, event, _admitted) when status in [:dumping, :over] do
+  defp signalled(%{status: status} = state, event, _admitted)
+       when status in [:dumping, :keeping, :over] do
     emit(state, [:event], %{held: 0}, %{event: event, taken: false})
     {{:error, :not_running}, state}
   end
@@ -599,8 +664,28 @@ defmodule Ampule.Runner.Server do
   def handle_call(:park, from, state),
     do: {:noreply, %{state | parking: [from | state.parking]}}
 
+  def handle_call(:snapshot, _from, %{status: :keeping} = state),
+    do: {:reply, {:error, :ended}, state}
+
+  # A worker that writes the run out to be parked has no other order to do.
+  def handle_call(:snapshot, from, %{status: :dumping} = state),
+    do: {:noreply, %{state | asking: :queue.in(from, state.asking)}}
+
+  # One that works is watched already. To ask it for the run is no sign of life
+  # from it: whoever asked often would keep a worker alive that never reports.
+  def handle_call(:snapshot, from, state) do
+    order(state, :snapshot)
+    state = %{state | asking: :queue.in(from, state.asking)}
+    {:noreply, if(state.status == :waiting, do: watch(state), else: state)}
+  end
+
   def handle_call(:info, _from, state) do
-    status = if state.status == :dumping, do: :waiting, else: state.status
+    status =
+      case state.status do
+        :dumping -> :waiting
+        :keeping -> :working
+        status -> status
+      end
 
     info = %{
       status: status,
@@ -618,7 +703,8 @@ defmodule Ampule.Runner.Server do
   @impl true
   def terminate(_reason, state) do
     if is_pid(state.worker), do: Process.exit(state.worker, :kill)
-    Enum.each(state.parking, &GenServer.reply(&1, {:error, :ended}))
+    asking = :queue.to_list(state.asking)
+    Enum.each(state.parking ++ asking, &GenServer.reply(&1, {:error, :ended}))
     :ok = Programs.release()
     now = System.monotonic_time()
 

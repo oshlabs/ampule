@@ -61,10 +61,14 @@ defmodule Ampule.Run do
   # state itself is not there: a script can make one that is small in memory and
   # huge as a copy, and a run that failed is sent to another process like any
   # other plain data.
+  #
+  # Only the worker of a runner has it for a moment, as {:held, place, values}: it
+  # tells the error first and writes the run after that. Such a run never leaves
+  # the worker.
   @type kept ::
           {Machine.state(), debt :: integer}
           | {:done}
-          | {:failed, Report.t(), binary | :not_kept | :too_large}
+          | {:failed, Report.t(), binary | :not_kept | :too_large | {:held, place | nil, [term]}}
 
   @typedoc false
   @type place :: {node :: non_neg_integer, variables :: map, continuation :: list}
@@ -84,7 +88,8 @@ defmodule Ampule.Run do
     the quotas of its dialect, and `Ampule.grant/2` raises them for one run.
   - `:limits`: its limits. `Ampule.grant/2` raises the steps of one run.
   - `:keep_failed`: whether what it holds is kept when it fails, as `Ampule.run/2` was
-    told with the option of that name.
+    told with the option of that name. The process of a run in an `Ampule.Runner` has
+    `:later` here, and a host never sees that.
   - `:state`: what the interpreter keeps.
 
   No counter of a run goes beyond 2^60 - 1. The steps stay at that number, and a run
@@ -101,7 +106,7 @@ defmodule Ampule.Run do
           effects: %{atom => pos_integer},
           quotas: %{atom => pos_integer},
           limits: Limits.t(),
-          keep_failed: boolean,
+          keep_failed: boolean | :later,
           state: state
         }
 

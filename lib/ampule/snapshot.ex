@@ -379,7 +379,9 @@ defmodule Ampule.Snapshot do
        counts(run.effects), counts(run.quotas), put_context(Run.context(run), cap),
        put_machine(machine, run.request, cap)}
 
-    state = if run.keep_failed, do: Tuple.insert_at(state, tuple_size(state), true), else: state
+    # A runner has a way of its own to keep a run, and its snapshots do not say it.
+    keep = run.keep_failed == true
+    state = if keep, do: Tuple.insert_at(state, tuple_size(state), true), else: state
     :erlang.term_to_binary(state, minor_version: 2)
   end
 

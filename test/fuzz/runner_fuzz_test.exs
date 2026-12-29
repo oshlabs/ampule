@@ -19,6 +19,11 @@ defmodule Ampule.RunnerFuzzTest do
   #   - the runs that the runner hands over at savepoints are the runs of the
   #     functions at those waits, and so is the run that is parked when the host
   #     has no move left;
+  #   - the run that the runner hands over when it fails is the run that the
+  #     functions keep, and so is the run at every budget that is used up. A run
+  #     that is too large for that is told of in telemetry alone;
+  #   - somebody who asks for the run while it is at work, a random number of
+  #     times, gets a run of the program, and changes nothing about any of this;
   #   - the telemetry tells of one start and one stop, of every effect from its
   #     start to its stop, of every snapshot and of every event;
   #   - a second runner that takes the run up from one of the savepoints, with
@@ -44,12 +49,24 @@ defmodule Ampule.RunnerFuzzTest do
 
   @context Toolbox.context()
 
+  # A run of nearly the most parts that can be stored needs 32 MB to be looked into, and
+  # it is held here as the functions keep it and as the runner gave it.
+  @memory 128 * 1024 * 1024
+
   @moduletag :fuzz
   @moduletag timeout: :infinity
 
   setup_all do
     names =
-      for name <- [[:start], [:stop], [:effect, :start], [:effect, :stop], [:savepoint], [:event]],
+      for name <- [
+            [:start],
+            [:stop],
+            [:effect, :start],
+            [:effect, :stop],
+            [:savepoint],
+            [:kept],
+            [:event]
+          ],
           do: [:ampule, :runner | name]
 
     :ok = :telemetry.attach_many("ampule-runner-fuzz", names, &__MODULE__.forward/4, nil)
@@ -90,16 +107,17 @@ defmodule Ampule.RunnerFuzzTest do
                 slices <- Generators.slices(),
                 moves <- moves(),
                 grants <- integer(0..2),
+                looks <- integer(0..3),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(30) do
         outcome =
-          Fuzz.guarded(fn -> rules(script, nil, limits, hd(slices), moves, grants) end,
-            max_heap_bytes: 64 * 1024 * 1024,
+          Fuzz.guarded(fn -> rules(script, nil, limits, hd(slices), moves, grants, looks) end,
+            max_heap_bytes: @memory,
             timeout: 60_000
           )
 
         assert match?({:ok, :kept, _micros}, outcome),
-               "#{Fuzz.broken(outcome)} with limits #{inspect(limits)}, reports after #{hd(slices)} steps, #{grants} " <>
+               "#{Fuzz.broken(outcome)} with limits #{inspect(limits)}, reports after #{hd(slices)} steps, #{looks} looks, #{grants} " <>
                  "grants and the moves #{inspect(moves, limit: 40, printable_limit: 100)}, " <>
                  "this script:\n\n" <> shown(script)
       end
@@ -111,17 +129,18 @@ defmodule Ampule.RunnerFuzzTest do
                 slices <- Generators.slices(),
                 moves <- moves(),
                 grants <- integer(0..2),
+                looks <- integer(0..3),
                 pick <- integer(0..3),
                 initial_seed: unquote(seed),
                 max_runs: Fuzz.runs(30) do
         outcome =
-          Fuzz.guarded(fn -> rules(script, pick, limits, hd(slices), moves, grants) end,
-            max_heap_bytes: 64 * 1024 * 1024,
+          Fuzz.guarded(fn -> rules(script, pick, limits, hd(slices), moves, grants, looks) end,
+            max_heap_bytes: @memory,
             timeout: 60_000
           )
 
         assert match?({:ok, :kept, _micros}, outcome),
-               "#{Fuzz.broken(outcome)} with limits #{inspect(limits)}, reports after #{hd(slices)} steps, #{grants} " <>
+               "#{Fuzz.broken(outcome)} with limits #{inspect(limits)}, reports after #{hd(slices)} steps, #{looks} looks, #{grants} " <>
                  "grants, block #{pick} and the moves " <>
                  "#{inspect(moves, limit: 40, printable_limit: 100)}, this script:\n\n" <>
                  shown(script)
@@ -137,7 +156,7 @@ defmodule Ampule.RunnerFuzzTest do
 
   # Runs in the guarded process. Gives :kept, or a short text that says which
   # rule was broken. It never gives a run or a value of one.
-  defp rules({source, modules}, pick, limits, slice, moves, grants) do
+  defp rules({source, modules}, pick, limits, slice, moves, grants, looks \\ 0) do
     dialect = if pick, do: Blocks.dialect(), else: Toolbox
 
     case Ampule.compile(source, dialect, file: "fuzz.amp", loader: &Map.fetch(modules, &1)) do
@@ -146,7 +165,7 @@ defmodule Ampule.RunnerFuzzTest do
 
       {:ok, program} ->
         opts = [limits: limits, context: @context] ++ entry(program, pick)
-        compared(program, opts, slice, moves, grants)
+        compared(program, opts, slice, moves, grants, looks)
     end
   end
 
@@ -157,9 +176,9 @@ defmodule Ampule.RunnerFuzzTest do
     [entry: Enum.at(entries, rem(pick, length(entries)))]
   end
 
-  defp compared(program, opts, slice, moves, grants) do
+  defp compared(program, opts, slice, moves, grants, looks \\ 0) do
     expected = expected(program, opts, moves, grants)
-    seen = seen(program, [slice: slice] ++ opts, moves, grants)
+    seen = seen(program, [slice: slice] ++ opts, moves, grants, looks)
 
     case Fuzz.first_broken(rules_of_a_run(program, expected, seen)) do
       :kept -> Fuzz.first_broken(rules_of_a_second_runner(program, slice, expected))
@@ -183,11 +202,14 @@ defmodule Ampule.RunnerFuzzTest do
   #   - :saves, for each wait at a savepoint the run that waits there, the moves
   #     with which a host goes on from there, and the grants that are left;
   #   - :parked, the run that waits when the host has no move left;
+  #   - :failed, the run that failed, and nil for one that did not or that could
+  #     not start;
+  #   - :paused, the run at each budget that was used up;
   #   - :signals, how many events the host sent, and :taken, how many of them
   #     the run took.
   defp expected(program, opts, moves, grants) do
-    counts = %{asks: 0, pauses: 0, saves: [], signals: 0, taken: 0}
-    played(Ampule.run(program, opts), moves, nil, grants, counts)
+    counts = %{asks: 0, pauses: 0, saves: [], signals: 0, taken: 0, paused: []}
+    played(Ampule.run(program, [keep_failed: true] ++ opts), moves, nil, grants, counts)
   end
 
   defp played({:waiting, %Request{} = request, run} = outcome, moves, held, grants, counts) do
@@ -200,13 +222,13 @@ defmodule Ampule.RunnerFuzzTest do
   end
 
   defp played({:paused, why, run}, moves, held, grants, counts) when grants > 0 do
-    counts = %{counts | pauses: counts.pauses + 1}
+    counts = %{counts | pauses: counts.pauses + 1, paused: [run | counts.paused]}
     outcome = run |> Ampule.grant(grant(why)) |> Ampule.continue()
     played(outcome, moves, held, grants - 1, counts)
   end
 
-  defp played({:paused, _why, _run} = outcome, _moves, _held, 0, counts),
-    do: closed(outcome, %{counts | pauses: counts.pauses + 1})
+  defp played({:paused, _why, run} = outcome, _moves, _held, 0, counts),
+    do: closed(outcome, %{counts | pauses: counts.pauses + 1, paused: [run | counts.paused]})
 
   defp played(outcome, _moves, _held, _grants, counts), do: closed(outcome, counts)
 
@@ -249,10 +271,19 @@ defmodule Ampule.RunnerFuzzTest do
         _other -> nil
       end
 
+    failed =
+      case outcome do
+        {:error, %{reason: :bad_context}, _run} -> nil
+        {:error, _error, run} -> run
+        _other -> nil
+      end
+
     Map.merge(counts, %{
       ending: ending(outcome),
       saves: Enum.reverse(counts.saves),
-      parked: parked
+      parked: parked,
+      failed: failed,
+      paused: Enum.reverse(counts.paused)
     })
   end
 
@@ -272,13 +303,24 @@ defmodule Ampule.RunnerFuzzTest do
   # What a runner shows for the same moves, with the same names. :saves and
   # :parked are snapshots here, and :telemetry is what the runner told, in its
   # order.
-  defp seen(program, opts, moves, grants) do
+  defp seen(program, opts, moves, grants, looks \\ 0) do
     flow = [owner: self(), moves: moves, outcome: granting(grants)]
     opts = [program: program, watchdog: 60_000, metadata: %{fuzz: self()}] ++ opts
 
     case Runner.start_link(Flow, flow, opts) do
       {:ok, runner} ->
-        watched(runner, %{asks: 0, saves: [], outcomes: [], waiting: nil, parked: nil, told: []})
+        watched(runner, %{
+          asks: 0,
+          saves: [],
+          outcomes: [],
+          waiting: nil,
+          parked: nil,
+          failed: nil,
+          paused: [],
+          looks: looks,
+          looked: [],
+          told: []
+        })
 
       {:error, why} ->
         throw({:broken, "the runner does not start: #{inspect(why, limit: 5)}"})
@@ -305,6 +347,11 @@ defmodule Ampule.RunnerFuzzTest do
 
   defp watched(runner, seen) do
     receive do
+      # The host has answered by now, so the run is at work, waits again or is over.
+      {:effect, ^runner, _request} when seen.looks > 0 ->
+        looked = [Runner.snapshot(runner) | seen.looked]
+        watched(runner, %{seen | asks: seen.asks + 1, looks: seen.looks - 1, looked: looked})
+
       {:effect, ^runner, _request} ->
         watched(runner, %{seen | asks: seen.asks + 1})
 
@@ -315,6 +362,12 @@ defmodule Ampule.RunnerFuzzTest do
 
       {:savepoint, ^runner, snapshot} ->
         watched(runner, %{seen | saves: [snapshot | seen.saves]})
+
+      {:failed, ^runner, snapshot} ->
+        watched(runner, %{seen | failed: snapshot})
+
+      {:paused, ^runner, snapshot} ->
+        watched(runner, %{seen | paused: [snapshot | seen.paused]})
 
       {:outcome, ^runner, outcome} ->
         watched(runner, %{seen | outcomes: [outcome | seen.outcomes]})
@@ -346,6 +399,9 @@ defmodule Ampule.RunnerFuzzTest do
       pauses: Enum.count(seen.outcomes, &match?({:paused, _why}, &1)),
       saves: saves,
       parked: parked,
+      failed: seen.failed,
+      paused: Enum.reverse(seen.paused),
+      looked: seen.looked,
       told: seen.told
     }
   end
@@ -390,6 +446,16 @@ defmodule Ampule.RunnerFuzzTest do
        end},
       {"the run that the runner parked is not the run of the functions where the host has no move",
        fn -> not parked?(program, expected.parked, seen.parked) end},
+      {"the run that the runner handed over when it failed is not the run that the functions keep",
+       fn -> not failed?(program, expected.failed, seen.failed) end},
+      {"a run that the runner handed over at a budget is not the run of the functions there",
+       fn -> not paused?(program, expected.paused, seen.paused) end},
+      {fn -> "somebody who asked for the run got #{inspect(seen.looked, limit: 5)}" end,
+       fn -> not Enum.all?(seen.looked, &looked?(program, &1)) end},
+      {fn ->
+         "the telemetry tells of #{inspect(kept(seen.told))}, and the functions of " <>
+           inspect(kept_by(expected))
+       end, fn -> kept(seen.told) != kept_by(expected) end},
       {fn -> "the telemetry of the runner is not in order: #{names(seen.told)}" end,
        fn -> not in_order?(seen.told) end},
       {fn -> "the telemetry says that the runner ended with #{brief(stop(seen.told))}" end,
@@ -414,6 +480,65 @@ defmodule Ampule.RunnerFuzzTest do
     do: stored?(program, snapshot, run)
 
   defp parked?(_program, _run, _snapshot), do: false
+
+  # A run that failed is the same after any slices, for the functions and in a runner.
+  defp failed?(_program, nil, snapshot), do: snapshot == nil
+
+  defp failed?(program, run, snapshot) do
+    case Ampule.dump(run) do
+      {:ok, _expected} -> is_binary(snapshot) and Ampule.load(snapshot, program) == {:ok, run}
+      {:error, %{reason: :state_too_large}} -> snapshot == nil
+    end
+  end
+
+  # The runs that can be stored are handed over, in their order, and go on alike.
+  defp paused?(program, runs, snapshots) do
+    runs = Enum.filter(runs, &match?({:ok, _snapshot}, Ampule.dump(&1)))
+
+    length(runs) == length(snapshots) and
+      Enum.all?(Enum.zip(runs, snapshots), fn {run, snapshot} ->
+        case Ampule.load(snapshot, program) do
+          {:ok, %Run{status: :paused, keep_failed: false} = stored} ->
+            Ampule.where(stored) == Ampule.where(run) and
+              Ampule.details(stored) == Ampule.details(run) and
+              {stored.steps, stored.effects, stored.quotas} ==
+                {run.steps, run.effects, run.quotas} and
+              further(stored) == further(run)
+
+          _other ->
+            false
+        end
+      end)
+  end
+
+  defp further(run),
+    do: run |> Ampule.grant(steps: 300) |> Ampule.continue() |> summary()
+
+  # Whoever asks can come at any moment, also when the run is over.
+  defp looked?(program, {:ok, snapshot}) do
+    case Ampule.load(snapshot, program) do
+      {:ok, %Run{status: status} = run} when status in [:waiting, :paused] ->
+        match?({:ok, _details}, Ampule.details(run))
+
+      _other ->
+        false
+    end
+  end
+
+  defp looked?(_program, {:error, why}), do: why in [:too_large, :ended, :not_running]
+
+  defp kept(told), do: for({[:kept], _measured, meta} <- told, do: {meta.status, meta.result})
+
+  defp kept_by(expected) do
+    failed = if expected.failed, do: [expected.failed], else: []
+
+    for run <- expected.paused ++ failed do
+      case Ampule.dump(run) do
+        {:ok, _snapshot} -> {run.status, :ok}
+        {:error, %{reason: :state_too_large}} -> {run.status, :too_large}
+      end
+    end
+  end
 
   # Whether the snapshot is this run, which waits. A run that came to its wait
   # in many small calls differs from one that came there in one call in what it
@@ -447,6 +572,9 @@ defmodule Ampule.RunnerFuzzTest do
     do: in_order?(rest, id)
 
   defp in_order?([{[:effect, :stop], _measured, %{id: id}} | rest], id), do: in_order?(rest, nil)
+
+  # No request is open when a run has failed or is paused.
+  defp in_order?([{[:kept], _measured, _meta} | rest], nil), do: in_order?(rest, nil)
 
   defp in_order?([{name, _measured, _meta} | rest], open) when name in [[:savepoint], [:event]],
     do: in_order?(rest, open)
@@ -513,6 +641,13 @@ defmodule Ampule.RunnerFuzzTest do
   on :tick, seconds do
     seconds + nil
   end
+  """
+
+  # More mails than the quota of a run.
+  @mails """
+  def mail(0, sent), do: sent
+  def mail(n, sent), do: mail(n - 1, [notify("ada", "hello") | sent])
+  mail(5, [])
   """
 
   test "the rules notice what breaks them" do
@@ -591,6 +726,42 @@ defmodule Ampule.RunnerFuzzTest do
     assert Fuzz.first_broken(rules_of_a_second_runner(program, 7, elsewhere)) =~
              "a runner that took the run up from a savepoint ended with {:done, [7, \"re: poked?\"]"
 
+    # A run that fails, one that uses up its budget, and one that somebody asks for.
+    moves = [{:now, :tick, 3}]
+    failing = expected(program, opts, moves, 0)
+    assert %Run{status: :failed} = failing.failed
+    seen_failing = seen(program, [slice: 7] ++ opts, moves, 0, 3)
+    assert is_binary(seen_failing.failed)
+    assert broken.(failing, seen_failing) == :kept
+    keeps = "handed over when it failed is not the run that the functions keep"
+    assert broken.(failing, %{seen_failing | failed: nil}) =~ keeps
+    assert broken.(failing, %{seen_failing | failed: snapshot}) =~ keeps
+    assert broken.(%{failing | failed: nil}, seen_failing) =~ keeps
+
+    assert broken.(failing, %{seen_failing | looked: [{:ok, "no run"}]}) =~
+             "asked for the run got"
+
+    refused = [{:ok, seen_failing.failed}]
+    assert broken.(failing, %{seen_failing | looked: refused}) =~ "asked for the run got"
+
+    unkept = Enum.reject(seen_failing.told, &(elem(&1, 0) == [:kept]))
+    assert broken.(failing, %{seen_failing | told: unkept}) =~ "tells of [], and the functions of"
+
+    {:ok, mails} = Ampule.compile(@mails, Toolbox)
+    moves = List.duplicate(:answer, 5)
+    pausing = expected(mails, opts, moves, 1)
+    assert [first, _second] = pausing.paused
+    seen_pausing = seen(mails, [slice: 7] ++ opts, moves, 1, 3)
+    broken = fn expected, seen -> Fuzz.first_broken(rules_of_a_run(mails, expected, seen)) end
+    assert broken.(pausing, seen_pausing) == :kept
+    at_a_budget = "handed over at a budget is not the run of the functions there"
+    assert broken.(pausing, %{seen_pausing | paused: []}) =~ at_a_budget
+    turned = Enum.reverse(seen_pausing.paused)
+    assert broken.(pausing, %{seen_pausing | paused: turned}) =~ at_a_budget
+    {:ok, granted} = first |> Ampule.grant(quota: [notify: 9]) |> Ampule.dump()
+    changed = [granted, List.last(seen_pausing.paused)]
+    assert broken.(pausing, %{seen_pausing | paused: changed}) =~ at_a_budget
+
     # The scripts of the generators compile, and one that does not is noticed.
     assert rules({"1 +", %{}}, nil, [], 7, moves, 0) =~ "the script does not compile"
   end
@@ -629,13 +800,7 @@ defmodule Ampule.RunnerFuzzTest do
     assert %{ending: {:paused, :budget, _steps}, pauses: 1} = expected(program, few, answers, 0)
     assert %{ending: {:done, _value, _steps}, pauses: 1} = expected(program, few, answers, 2)
 
-    source = """
-    def mail(0, sent), do: sent
-    def mail(n, sent), do: mail(n - 1, [notify("ada", "hello") | sent])
-    mail(5, [])
-    """
-
-    {:ok, mails} = Ampule.compile(source, Toolbox)
+    {:ok, mails} = Ampule.compile(@mails, Toolbox)
     answers = List.duplicate(:answer, 5)
 
     assert %{ending: {:paused, {:quota, :notify}, _steps}, pauses: 2, asks: 4} =

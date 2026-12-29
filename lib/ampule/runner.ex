@@ -154,6 +154,45 @@ defmodule Ampule.Runner do
   that grants at every pause counts what it has given, and answers `{:stop, state}` at a
   number of its own.
 
+  ## Looking into a run
+
+  Three things give a run as a binary to look into, as `Ampule.dump/2` makes it. With
+  `Ampule.load/3` and `Ampule.details/2` one sees every call that had not returned, with
+  the values of its variables.
+
+  - `c:handle_failed/2` is given a run that ended with an error, at the place where it
+    failed. Such a run cannot go on.
+  - `c:handle_paused/2` is given a run that has used up a budget. It can go on: a host
+    that gives the run up can load it later, add to its budget and start a runner with it.
+  - `snapshot/2` asks for the run from outside, at any time, and the run goes on.
+
+  A module without the first two gets nothing, and its runs are not written out. Both
+  are called before `c:handle_outcome/2`, which is told what happened. So what the first
+  puts into the state is there for the second:
+
+      def handle_failed(snapshot, call) do
+        {:ok, %{call | failure: MyPBX.Failures.store(call.id, snapshot)}}
+      end
+
+      def handle_outcome({:error, error}, call) do
+        MyPBX.Calls.failed(call, error.message, call.failure)
+        {:stop, call}
+      end
+
+  A run that holds more parts than its limit `:value_parts` allows is not written out,
+  and neither callback is called for it. The same goes for a run of which nothing is
+  left but the error: one whose worker was ended, and one that did not start because its
+  context was refused. So a state has a value for a run without a snapshot.
+
+  The worker writes the run out, within its limit `:memory`. For a run that holds nearly
+  as much as may be written that takes 16 to 24 MB for a moment. The error of a run that
+  failed is safe by then: a worker that has no memory left for the snapshot costs the
+  snapshot and not the error. A run that is paused, or that somebody asks for, is lost
+  with its worker, and ends with the error `:out_of_memory`. With the default for
+  `:memory` there is room.
+
+  These snapshots hold the values of the script, with whatever personal data is in them.
+
   ## Telemetry
 
   A runner reports what it does with `:telemetry`. Durations are in the `:native` unit
@@ -167,6 +206,7 @@ defmodule Ampule.Runner do
   | `[:ampule, :runner, :effect, :start]` | `:system_time`, `:steps` | `:effect`, `:id`, `:savepoint` |
   | `[:ampule, :runner, :effect, :stop]` | `:duration` | the same, and `:answered`: `false` for a request that was given up |
   | `[:ampule, :runner, :savepoint]` | `:bytes` | |
+  | `[:ampule, :runner, :kept]` | `:bytes` | for a run that `c:handle_failed/2` or `c:handle_paused/2` is for: `:status`, which is `:failed` or `:paused`, and `:result`: `:ok`, or `:too_large` for one that was not written, or `:lost` for a failed one whose worker ended while it wrote |
   | `[:ampule, :runner, :event]` | `:held`, how long the runner kept it | `:event`, and `:taken`: `false` for one that was refused, and for one that the run did not come to |
 
   The storage of the programs has one event, with metadata of its own:
@@ -238,8 +278,8 @@ defmodule Ampule.Runner do
     of `:context` and `:entry`. A snapshot that is signed with the key of the runner has
     the limits of its run. One that is not is held to the limits of the dialect, and to
     those of `:limits` when a host gave the run others, as `Ampule.load/3` does. A run
-    that was started with `keep_failed: true` goes on without that: a runner does not
-    keep what a run holds when it fails, and nor do the snapshots that it makes say so.
+    that was started with `keep_failed: true` goes on without that, and the snapshots
+    that the runner makes do not say it: in a runner, `c:handle_failed/2` takes its place.
   - `:sign`: a key, as a binary. The runner signs the snapshots that it makes with it
     (`Ampule.dump/2`).
   - `:verify`: the key that the snapshot of `:snapshot` must be signed with
@@ -319,6 +359,32 @@ defmodule Ampule.Runner do
               {:ok, state} | {:stop, reason :: term, state}
 
   @doc ~S"""
+  Takes a run that has ended with an error, to be looked into.
+
+  The binary is what `Ampule.dump/2` makes of a run that failed. `Ampule.load/3` reads it,
+  `Ampule.where/1` gives the report of its error, and `Ampule.details/2` what it held. It
+  cannot go on, so it is nothing to put in the place of the last savepoint.
+
+  `c:handle_outcome/2` is told of the error after this. A module without this callback gets
+  no such snapshots, and its runs are not written out when they fail. Neither is a run
+  that is too large, or whose worker is gone: see "Looking into a run" above.
+  """
+  @callback handle_failed(snapshot :: binary, state) :: {:ok, state}
+
+  @doc ~S"""
+  Takes a run that has used up its steps or the quota of an effect.
+
+  The binary is what `Ampule.dump/2` makes of a run that is paused. One can look into it,
+  for instance to see which loop does not end, and it can go on: with `Ampule.load/3`,
+  `Ampule.grant/2` and `Ampule.dump/2` it becomes a snapshot that another runner takes up.
+
+  `c:handle_outcome/2` is told after this, and adds to the budget or gives the run up. A
+  run that uses up what was added is given to this callback again. A module without it
+  gets no such snapshots.
+  """
+  @callback handle_paused(snapshot :: binary, state) :: {:ok, state}
+
+  @doc ~S"""
   Is told how a run has ended, or that it has used up a budget.
 
   `{:stop, state}` ends the runner. For a run that is paused,
@@ -350,7 +416,7 @@ defmodule Ampule.Runner do
               | {:park, state}
               | {:stop, reason :: term, state}
 
-  @optional_callbacks handle_savepoint: 2, handle_info: 2
+  @optional_callbacks handle_savepoint: 2, handle_failed: 2, handle_paused: 2, handle_info: 2
 
   @doc false
   defmacro __using__(opts) do
@@ -483,6 +549,8 @@ defmodule Ampule.Runner do
       max_events: whole!(:max_events, opts[:max_events], 0),
       sign: key!(:sign, opts[:sign]),
       savepoints: function_exported?(module, :handle_savepoint, 2),
+      failed: function_exported?(module, :handle_failed, 2),
+      paused: function_exported?(module, :handle_paused, 2),
       info: function_exported?(module, :handle_info, 2)
     }
 
@@ -791,6 +859,57 @@ defmodule Ampule.Runner do
   """
   @spec park(runner, timeout) :: {:ok, binary} | {:error, :ended | :not_running}
   def park(runner, timeout \\ :infinity), do: call(runner, :park, timeout)
+
+  @doc ~S"""
+  Gives the run as it is now, as a binary, and lets it go on.
+
+  It is for looking into a run that is at work, or that waits for longer than it should:
+  `Ampule.load/3` reads the binary, and `Ampule.details/2` says what the run holds. A run
+  that waits is written at once. One that is working is written after the slice that it
+  is in (`:slice`), which is some milliseconds, or when the command of the dialect
+  returns that it is in.
+
+  The snapshot is like any other, so a runner can be started with it as `:snapshot`. The
+  run goes on here as well, and then both ask their host for the effects that follow.
+
+  Gives `{:error, :too_large}` when the run holds more parts at that moment than its limit
+  `:value_parts` allows. It goes on, and can be asked for again. Gives `{:error, :ended}`
+  when the runner ended before the run was written, and `{:error, :not_running}` when
+  there is no such runner any more. When the time is over, the call exits as
+  `GenServer.call/3` does.
+
+  ## Examples
+
+      iex> defmodule MyApp.Endless do
+      ...>   use Ampule.Runner
+      ...>
+      ...>   @impl true
+      ...>   def handle_effect(_request, state), do: {:wait, state}
+      ...>
+      ...>   @impl true
+      ...>   def handle_outcome(_outcome, state), do: {:stop, state}
+      ...> end
+      iex> source = "def count(n), do: count(n + 1)\ncount(0)"
+      iex> {:ok, program} = Ampule.compile(source, %Ampule.Dialect{})
+      iex> {:ok, runner} =
+      ...>   Ampule.Runner.start_link(MyApp.Endless, nil,
+      ...>     program: program,
+      ...>     limits: [run_steps: 1_000_000_000]
+      ...>   )
+      iex> {:ok, snapshot} = Ampule.Runner.snapshot(runner)
+      iex> {:ok, run} = Ampule.load(snapshot, program, limits: [run_steps: 1_000_000_000])
+      iex> {:ok, details} = Ampule.details(run)
+      iex> [%{in: "count/1", variables: [%{name: "n", value: n}]}, _main] = details.calls
+      iex> is_integer(n)
+      true
+      iex> GenServer.stop(runner)
+      iex> Ampule.Runner.snapshot(runner)
+      {:error, :not_running}
+
+  """
+  @spec snapshot(runner, timeout) ::
+          {:ok, binary} | {:error, :too_large | :ended | :not_running}
+  def snapshot(runner, timeout \\ :infinity), do: call(runner, :snapshot, timeout)
 
   @doc ~S"""
   Says how a run stands.
