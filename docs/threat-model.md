@@ -304,25 +304,33 @@ something a reviewer may weigh differently.
 
 1. **A step is not a fixed time.** A step of a script takes about 30 ns on the machine of the
    measurements. A step that a function of the library charges may stand for up to 8 times
-   that in the tests. The slowest that were measured: `String.slice/2` of a megabyte of bytes
-   that are no characters, 241 to 247 ns for a step; a look with a long key into a map whose
-   keys do hash the same, 85 to 190 ns; a call that counts a range of numbers of 1,024 bits,
-   0.2 to 0.6 µs for its 2 to 6 steps (item 23). And a step takes longer in a run that holds
-   much, because the VM goes through what a process holds when it collects garbage. With 30
-   lists of 65,535 numbers alive, some 30 MB, a call of `String.length/1` on a megabyte took
-   some 15 times the time of as many plain steps, where it takes 5 times alone, and the pieces
-   of a search with a regular expression some 20 times. The memory limit of the process bounds
-   what a run can hold, and so this.
+   that in the tests. The slowest that were measured: a look with a long key into a map whose
+   keys do hash the same, 85 to 190 ns for a step; `String.length/1` and `String.at/2` on a
+   megabyte of letters with an accent that is a character of its own, 125 ns, and on Korean
+   text 118 ns; a call that counts a range of numbers of 1,024 bits, 0.2 to 0.6 µs for its 2 to
+   6 steps (item 23). And a step takes longer in a run that holds much, because the VM goes
+   through what a process holds when it collects garbage. How much longer does not grow evenly
+   with what is held: at some sizes every collection copies all of it, and a few megabytes are
+   enough. With 39,000 short texts alive, one call of `String.length/1` on the accented letters
+   took some 240 ms, 18 times the time of as many plain steps, where it takes 5 times alone. With
+   30 lists of 65,535 numbers alive, some 30 MB, the pieces of a search with a regular
+   expression took some 20 times. A script that is made for this gets some 500 ms out of the
+   million steps of the default, where a plain loop takes 30 to 40. Bytes that are no
+   characters gave 733 ms, and blanks that `String.split/1` leaves out 362, until both were
+   charged for (design choice 201). The memory limit of the process bounds what a run can hold,
+   and so this.
 2. **One step can be long.** A run pauses between two steps. One call of the library can do the
-   work of 562,144 steps with the default limits, which is some tens of milliseconds. One
-   choice of a clause can do that and a last comparison more, 862,143 steps. A search
-   for a regular expression works in pieces of 16,384 steps, and a piece ends between two
-   characters of the text, so it runs over by what one character costs with the largest
-   pattern. A host that needs shorter steps lowers `compare_parts`. A run that owes steps starts
-   no other operation, also where operations follow each other with no step between them, so
-   a call takes a run its steps and one of these further, and not a row of them. One call in
-   the life of a run can take two: the one that ends on exactly the last step of the run goes
-   on as far as a run in one call comes (design 8.1).
+   work of 562,144 steps with the default limits, which is some tens of milliseconds, and up to
+   some 240 in a run that holds much (item 1). A split that leaves out empty pieces is charged
+   for them when it is done: a megabyte of blanks costs 1,572,992 steps, and took up to some
+   160 ms. One choice of a clause can do the work of 562,144 steps and a last comparison more,
+   862,143 steps. A search for a regular expression works in pieces of 16,384 steps, and a
+   piece ends between two characters of the text, so it runs over by what one character costs
+   with the largest pattern. A host that needs shorter steps lowers `compare_parts`. A run that
+   owes steps starts no other operation, also where operations follow each other with no step
+   between them, so a call takes a run its steps and one of these further, and not a row of
+   them. One call in the life of a run can take two: the one that ends on exactly the last step
+   of the run goes on as far as a run in one call comes (design 8.1).
 3. **A call that is refused can have worked first.** Some calls find out that their work is too
    much only after a walk of up to 65,536 elements, and are not charged for it. The run ends
    there. Where a reviewer found more work than that before a refusal, 23 to 145 ms, the call

@@ -519,6 +519,85 @@ defmodule Ampule.LibraryBoundsTest do
       assert value!(Library.String, :split, [" a  b\tc" <> <<0x2028::utf8>> <> "d "]) ==
                ~w(a b c d)
     end
+
+    # A megabyte of spaces took up to some 170 ms in a run that holds much, and
+    # cost what a megabyte of letters costs.
+    test "pays for the whitespace that it finds, a step for every byte" do
+      blanks = cost!(Library.String, :split, [""])
+
+      assert cost!(Library.String, :split, ["abcdef"]) == blanks + 3 + 1
+      assert cost!(Library.String, :split, ["a    b"]) == blanks + 3 + 2 + 4
+      assert cost!(Library.String, :split, [String.duplicate(" ", 1_000)]) == blanks + 500 + 1_000
+    end
+
+    test "as String.split/3 pays for what trim: true leaves out" do
+      assert cost!(Library.String, :split, ["a,,,b,", ",", []]) == 3 + 5
+      assert cost!(Library.String, :split, ["a,,,b,", ",", [trim: true]]) == 3 + 2 + 4
+      assert cost!(Library.String, :split, ["a--b--", "--", [trim: true]]) == 3 + 2 + 4
+    end
+
+    test "refuses no text for its whitespace, and what the run owes then can be stored" do
+      program = Script.compile!(~S|{String.split(String.duplicate(" ", 1048576)), 1}|)
+
+      assert {:paused, :slice, run} =
+               Ampule.run(program, steps: 65_600, limits: [run_steps: 5_000_000])
+
+      assert {:ok, snapshot} = Ampule.dump(run)
+      assert {:ok, loaded} = Ampule.load(snapshot, program, limits: [run_steps: 5_000_000])
+      assert loaded.steps == run.steps
+      assert run.steps > 1_500_000
+      assert Ampule.Run.kept(loaded) == Ampule.Run.kept(run)
+    end
+  end
+
+  describe "a text that is not valid UTF-8" do
+    # Elixir takes many times as long for a byte that is no character. Such a
+    # text made the default budget last 733 ms.
+    @through [
+      {:length, []},
+      {:last, []},
+      {:at, [3]},
+      {:at, [-1]},
+      {:slice, [1, 3]},
+      {:slice, [-2, 2]},
+      {:slice, [1..2]},
+      {:slice, [1..-1//1]},
+      {:pad_leading, [2]},
+      {:pad_trailing, [2]}
+    ]
+
+    test "costs four times as much where its characters are gone through" do
+      letters = String.duplicate("ab", 500)
+      stray = String.duplicate(<<0xFF>>, 1_000)
+      one = String.duplicate("a", 999) <> <<0xFF>>
+
+      for {function, more} <- @through do
+        plain = cost!(Library.String, function, [letters | more])
+        assert cost!(Library.String, function, [stray | more]) in (4 * plain - 3)..(4 * plain)
+        assert cost!(Library.String, function, [one | more]) in (4 * plain - 3)..(4 * plain)
+      end
+    end
+
+    test "is refused before the work where that is more than one step may do" do
+      longest = String.duplicate(<<0xFF>>, 281_072)
+      half = binary_part(longest, 0, 140_536)
+
+      assert Library.String.call(:length, [longest], @limits) == {:ok, 281_072, 562_144}
+      assert Library.String.call(:at, [half, -1], @limits) == {:ok, <<0xFF>>, 562_144}
+
+      assert Library.String.call(:length, [longest <> "a"], @limits) ==
+               {:error, :too_much_work, ["String.length", 562_146, 562_144]}
+
+      assert Library.String.call(:at, [half <> "a", -1], @limits) ==
+               {:error, :too_much_work, ["String.at", 562_148, 562_144]}
+    end
+
+    test "costs what any text costs where its characters are not gone through" do
+      for {function, more} <- [upcase: [], trim: [], contains?: ["x"], starts_with?: ["x"]] do
+        assert cost!(Library.String, function, [String.duplicate(<<0xFF>>, 1_000) | more]) ==
+                 cost!(Library.String, function, [String.duplicate("a", 1_000) | more])
+      end
+    end
   end
 
   describe "Enum.zip" do

@@ -185,11 +185,14 @@ take one, has 1,024 bytes together. `inspect/1` shows 16 levels of a value that 
 "..." for what lies deeper. A regular expression is written in 256 bytes.
 
 The limits follow the question of how much one run may cost you. On the machine where this page
-was written, the million steps of the default took between 2 and 55 milliseconds, by what a
-script did with them, and up to 190 for a script whose keys were made to be slow (see *Maps
-with long keys* above). For memory, the functions of the library need room for a moment while
-they work, 28 MB in the largest case that was measured with the default limits, which is why a
-runner gives its worker 64 MB.
+was written, the million steps of the default took between 2 and 55 milliseconds in ordinary
+scripts, by what a script did with them. A script that is made to be slow gets more out of them:
+up to 190 milliseconds with keys that are made for it (see *Maps with long keys* above), and up
+to some 500 where it goes through a megabyte of accented letters again and again, with
+`String.length/1` for example, while it holds a few megabytes of other values. One such call took
+up to some 240 milliseconds, and a run cannot pause inside a call. For memory, the functions of
+the library need room for a moment while they work, 28 MB in the largest case that was measured
+with the default limits, which is why a runner gives its worker 64 MB.
 
 ## What crosses the border
 

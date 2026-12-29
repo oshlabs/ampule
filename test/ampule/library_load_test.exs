@@ -34,6 +34,13 @@ defmodule Ampule.LibraryLoadTest do
   @times 8
   @slack_micros 3_000
 
+  # The same in a run that holds much. Garbage is collected more often there,
+  # and at some sizes of what is held every collection copies all of it. A text
+  # of letters with accents or of Korean takes more than the others, which is
+  # known (threat model, section 6, item 1).
+  @times_holding 16
+  @times_known 40
+
   @modules ["Kernel" | Library.modules()]
 
   # Which value of a set a parameter gets, by its name.
@@ -369,6 +376,8 @@ defmodule Ampule.LibraryLoadTest do
     column = fn -> Enum.to_list(1..60_000) end
     big = String.duplicate("a", 1_000_000)
     follows = String.duplicate(<<0x80>>, 1_000_000)
+    # As long as a text that is no UTF-8 may be for these functions.
+    stray = String.duplicate(<<0x80>>, 281_000)
     wide = for number <- 1..32, do: String.duplicate("k", 30_000) <> to_string(100 + number)
     long = for number <- 1..3_000, do: String.duplicate("k", 300) <> to_string(number)
     look_for = for number <- 1..64, do: String.duplicate(<<number>>, 16)
@@ -394,8 +403,11 @@ defmodule Ampule.LibraryLoadTest do
       {Library.Keyword, :get, [Enum.map(list, &{:a, &1}), :b]},
       {Library.Keyword, :merge, [Enum.map(long, &{%Ampule.Symbol{name: &1}, 1}), [a: 1]]},
       {Library.String, :first, [follows]},
-      {Library.String, :last, [follows]},
-      {Library.String, :length, [follows]},
+      {Library.String, :last, [stray]},
+      {Library.String, :length, [stray]},
+      {Library.String, :at, [stray, 1_000_000]},
+      {Library.String, :slice, [stray, 0, 1_000_000]},
+      {Library.String, :pad_leading, [stray, 9, " "]},
       {Library.String, :upcase, [follows]},
       {Library.String, :downcase, [follows]},
       {Library.String, :capitalize, [follows]},
@@ -526,6 +538,32 @@ defmodule Ampule.LibraryLoadTest do
     assert found == []
   end
 
+  # A call that leaves much garbage takes longer in a run that holds much, and
+  # how much longer goes up and down with the size of what is held: with 480,000
+  # elements of a list a call took five times what it took with 510,000. So
+  # each call is made with many sizes, and the worst one counts.
+  test "a run that holds much does not make a charged step many times as long" do
+    unit = Script.nanoseconds_of_a_step()
+    limits = Limits.new()
+
+    calls =
+      for {times, calls} <- [{@times_holding, garbage()}, {@times_known, wide_garbage()}],
+          call <- calls,
+          held <- held(),
+          do: {call, held, times * unit}
+
+    found =
+      calls
+      |> Task.async_stream(
+        fn {call, held, nanoseconds} -> slow(call, held, nanoseconds, limits, 3) end,
+        max_concurrency: max(div(System.schedulers_online(), 8), 1),
+        timeout: :infinity
+      )
+      |> Enum.flat_map(fn {:ok, slow} -> List.wrap(slow) end)
+
+    assert found == []
+  end
+
   test "every function that is written in Elixir is called" do
     for module <- @modules, entry <- Library.entries(module), entry.kind == :native do
       for parameter <- entry.parameters do
@@ -618,6 +656,81 @@ defmodule Ampule.LibraryLoadTest do
 
       other ->
         "#{inspect(module)}.#{function} ended with #{inspect(other)}"
+    end
+  end
+
+  # The calls that leave the most garbage for what they charge.
+  defp garbage do
+    stray = String.duplicate(<<0xFF>>, 281_000)
+    second = String.duplicate(<<?a, 0xFF>>, 140_000)
+    # Half of that, where a place is counted from the end.
+    half = binary_part(stray, 0, 140_500)
+    spaces = String.duplicate(" ", 1_000_000)
+
+    [
+      {:length, [stray]},
+      {:length, [second]},
+      {:last, [stray]},
+      {:at, [stray, 1_000_000]},
+      {:at, [half, -1]},
+      {:slice, [stray, 0, 1_000_000]},
+      {:slice, [half, 1..-1//1]},
+      {:pad_leading, [stray, 9]},
+      {:split, [spaces]},
+      {:split, [String.duplicate("\r\n", 500_000)]},
+      {:split, [spaces, " ", [trim: true]]}
+    ]
+  end
+
+  defp wide_garbage do
+    [
+      {:length, [String.duplicate("한국어 ", 100_000)]},
+      {:length, [String.duplicate("e\u{301}", 333_000)]},
+      {:length, [String.duplicate("\r\n", 500_000)]}
+    ]
+  end
+
+  # What a run holds, by its size: elements of a list, and texts that the VM
+  # keeps outside the heap.
+  defp held do
+    for(count <- 500_000..780_000//40_000, do: {:elements, count}) ++
+      for count <- 20_000..40_000//5_000, do: {:texts, count}
+  end
+
+  defp hold({:elements, count}), do: Enum.to_list(1..count)
+  defp hold({:texts, count}), do: Enum.map(1..count, fn _ -> String.duplicate("a", 65) end)
+
+  # Nil, or what is wrong with a call of a function of String in a process that
+  # holds something. A charged step may take so many nanoseconds.
+  defp slow({function, arguments} = call, held, nanoseconds, limits, tries) do
+    measured =
+      Fuzz.guarded(
+        fn ->
+          kept = hold(held)
+
+          {micros, {:ok, _value, cost}} =
+            :timer.tc(fn -> Library.String.call(function, arguments, limits) end)
+
+          # Asked for after the call, so that the process holds it until then.
+          {micros, @slack_micros + div(nanoseconds * cost, 1_000), length(kept)}
+        end,
+        max_heap_bytes: 128 * 1024 * 1024,
+        timeout: 60_000
+      )
+
+    case measured do
+      {:ok, {micros, allowed, _count}, _all} when micros <= allowed ->
+        nil
+
+      {:ok, _measured, _all} when tries > 1 ->
+        slow(call, held, nanoseconds, limits, tries - 1)
+
+      {:ok, {micros, allowed, _count}, _all} ->
+        "String.#{function} of #{inspect(hd(arguments), limit: 4, printable_limit: 8)} with " <>
+          "#{inspect(held)} took #{micros} µs, and may take #{allowed}"
+
+      other ->
+        "String.#{function} with #{inspect(held)} ended with #{inspect(other)}"
     end
   end
 

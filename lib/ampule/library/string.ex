@@ -9,7 +9,8 @@ defmodule Ampule.Library.String do
   @table [
     {:native, "length(text)",
      "The number of characters of a text. A character is what a reader takes for one: a letter with its accents counts once.",
-     [{~S|String.length("grüße")|, "5"}], "1 for every 2 bytes"},
+     [{~S|String.length("grüße")|, "5"}],
+     "1 for every 2 bytes, or 2 for every byte of a text that is not valid UTF-8"},
     {:native, "upcase(text)", "The text in capital letters.",
      [{~S|String.upcase("grüße")|, ~S|"GRÜSSE"|}], "1 for every 2 bytes"},
     {:native, "downcase(text)", "The text in small letters.",
@@ -26,7 +27,7 @@ defmodule Ampule.Library.String do
     {:native, "split(text)",
      "The words of a text: the pieces between its whitespace, without empty ones.",
      [{~S|String.split(" one  two\nthree ")|, ~S|["one", "two", "three"]|}],
-     "1 for every 2 bytes, and 1 for every piece"},
+     "1 for every 2 bytes, 1 for every piece, and 1 for every byte of whitespace"},
     {:script, "split(text, pattern, options \\\\ [])",
      "The pieces of a text between the places where a pattern is found. The pattern is a text, a list of texts when there is more than one to split at, or a regular expression, for which this is `Regex.split/3`. The texts of a list have 1,024 bytes together at the most. With `parts: 2` the text is split into that many pieces at most, and with `trim: true` the empty pieces are left out. An empty pattern splits the text into its characters.",
      [
@@ -36,7 +37,7 @@ defmodule Ampule.Library.String do
        {~S|String.split("/usr/lib/", "/", trim: true)|, ~S|["usr", "lib"]|},
        {~S|String.split("a1b22c", ~r/\d+/)|, ~S|["a", "b", "c"]|, enable: [:regex]}
      ],
-     "1 for every 2 bytes, or 1 for every byte with an empty pattern, and 1 for every piece. With a list of texts, 2 more for every byte of them. With a regular expression, what `Regex.split/3` costs"},
+     "1 for every 2 bytes, or 1 for every byte with an empty pattern, and 1 for every piece. With `trim: true`, 1 more for every byte that the pattern took. With a list of texts, 2 more for every byte of them. With a regular expression, what `Regex.split/3` costs"},
     {:script, "replace(text, pattern, replacement)",
      "The text with a replacement at every place where a pattern is found. The pattern is a text, a list of texts that have 1,024 bytes together at the most, or a regular expression, for which this is `Regex.replace/3`.",
      [
@@ -71,31 +72,34 @@ defmodule Ampule.Library.String do
        {~S|String.slice("ampule", 1..3)|, ~S|"mpu"|},
        {~S|String.slice("ampule", 2..-1//1)|, ~S|"pule"|}
      ],
-     "1 for every 2 bytes, twice that when a place is counted from the end, and 2 more for every byte when the range has a step"},
+     "1 for every 2 bytes, or 2 for every byte of a text that is not valid UTF-8, twice that when a place is counted from the end, and 2 more for every byte when the range has a step"},
     {:native, "slice(text, start, length)",
      "That many characters of a text from a place on, counted from 0. A negative place counts from the end.",
      [
        {~S|String.slice("ampule", 0, 3)|, ~S|"amp"|},
        {~S|String.slice("ampule", -2, 5)|, ~S|"le"|}
-     ], "1 for every 2 bytes, and twice that when the place is counted from the end"},
+     ],
+     "1 for every 2 bytes, or 2 for every byte of a text that is not valid UTF-8, and twice that when the place is counted from the end"},
     {:native, "at(text, index)",
      "The character at a place of a text, counted from 0, or `nil` when the text is shorter. A negative place counts from the end.",
      [{~S|String.at("ampule", 2)|, ~S|"p"|}, {~S|String.at("ampule", 9)|, "nil"}],
-     "1 for every 2 bytes, and twice that when the place is counted from the end"},
+     "1 for every 2 bytes, or 2 for every byte of a text that is not valid UTF-8, and twice that when the place is counted from the end"},
     {:native, "first(text)", "The first character of a text, or `nil` for an empty one.",
      [{~S|String.first("ampule")|, ~S|"a"|}], "1, and 1 for every 2 bytes of that character"},
     {:native, "last(text)", "The last character of a text, or `nil` for an empty one.",
-     [{~S|String.last("ampule")|, ~S|"e"|}], "1 for every 2 bytes"},
+     [{~S|String.last("ampule")|, ~S|"e"|}],
+     "1 for every 2 bytes, or 2 for every byte of a text that is not valid UTF-8"},
     {:native, "pad_leading(text, count, padding \\\\ \" \")",
      "The text with a padding in front of it, so that it has that many characters. A text that is long enough stays as it is. The padding has 256 bytes at most.",
      [
        {~S|String.pad_leading("7", 3, "0")|, ~S|"007"|},
        {~S|String.pad_leading("ampule", 3)|, ~S|"ampule"|}
-     ], "1 for every 2 bytes, and 1 for every 4 characters and every 16 bytes of the padding"},
+     ],
+     "1 for every 2 bytes, or 2 for every byte of a text that is not valid UTF-8, and 1 for every 4 characters and every 16 bytes of the padding"},
     {:native, "pad_trailing(text, count, padding \\\\ \" \")",
      "The text with a padding after it, so that it has that many characters.",
      [{~S|String.pad_trailing("a", 3, ".")|, ~S|"a.."|}],
-     "1 for every 2 bytes, and 1 for every 4 characters and every 16 bytes of the padding"},
+     "1 for every 2 bytes, or 2 for every byte of a text that is not valid UTF-8, and 1 for every 4 characters and every 16 bytes of the padding"},
     {:native, "duplicate(text, count)", "The text that many times in a row.",
      [{~S|String.duplicate("ab", 3)|, ~S|"ababab"|}], "1 for every 16 bytes of the result"},
     {:native, "reverse(text)", "The characters of a text from the last to the first.",
@@ -130,6 +134,13 @@ defmodule Ampule.Library.String do
                4,096 bytes, and where a piece ends in 64 bytes or more that are no characters,
                the letter behind them can keep its case where Elixir would change it, or
                change it where Elixir would keep it.
+
+               Elixir takes many times as long to go through the characters of such a text.
+               So `length/1`, `last/1`, `at/2`, `slice/2`, `slice/3`, `pad_leading/3` and
+               `pad_trailing/3` cost four times as many steps for a text that is not valid
+               UTF-8, and one byte that is no character is enough for that. With the default
+               limits they refuse such a text of more than 281,072 bytes, or of more than
+               140,536 where a place is counted from the end.
 
                `split/3`, `replace/3` and `match?/2` take a regular expression in a dialect
                that has them, which is one with the feature `:regex`. They then do what the
@@ -226,7 +237,7 @@ defmodule Ampule.Library.String do
   @doc false
   @spec call(atom, [term], Ampule.Limits.t()) :: Tools.result()
   def call(:length, [text], limits) when is_binary(text) do
-    cost = half(text)
+    cost = through(text, limits)
 
     with {:ok, _place} <- walk(text, cost, "String.length", limits),
          do: {:ok, String.length(text), cost}
@@ -330,7 +341,7 @@ defmodule Ampule.Library.String do
   # Elixir looks for the last character from the start of a text. Here it starts
   # at a place near the end, which is found on the way through the text.
   def call(:last, [text], limits) when is_binary(text) do
-    cost = half(text)
+    cost = through(text, limits)
 
     with {:ok, place} <- walk(text, cost, "String.last", limits),
          do: {:ok, String.last(binary_part(text, place, byte_size(text) - place)), cost}
@@ -399,6 +410,16 @@ defmodule Ampule.Library.String do
 
   # ------------------------------------------------------------ characters
 
+  # What going through the characters of a text once costs. Elixir takes many
+  # times as long for a byte that is no character as for a letter, and leaves
+  # more garbage, which a run that holds much pays for in time as well. Whether
+  # a text has such a byte is asked only when its work can fit into one step.
+  defp through(text, limits) do
+    cost = half(text)
+
+    if cost > Tools.step(limits) or String.valid?(text), do: cost, else: 2 * byte_size(text)
+  end
+
   # Before Elixir goes through the characters of a text: the work fits into one
   # step, and no character is too long. Gives a place near the end of the text
   # at which a character starts.
@@ -427,7 +448,8 @@ defmodule Ampule.Library.String do
     do: every(String.slice(text, first, last - first + 1), step, 0, "")
 
   defp walks(text, from_end?, more, name, limits) do
-    cost = if from_end?, do: 2 * half(text) + more, else: half(text) + more
+    once = through(text, limits)
+    cost = if from_end?, do: 2 * once + more, else: once + more
 
     with {:ok, _place} <- walk(text, cost, name, limits),
          do: {:ok, if(from_end?, do: String.length(text), else: 0), cost}
@@ -665,9 +687,17 @@ defmodule Ampule.Library.String do
 
       if count > most,
         do: {:error, :list_too_large, [most, "String.split"], cost},
-        else: {:ok, pieces, cost + count}
+        else: {:ok, pieces, cost + count + left_out(trim, pieces, text)}
     end
   end
+
+  # With trim: true an empty piece is looked for and then left out, so a text of
+  # nothing but blanks is a million pieces of work and gives none. How many there
+  # were is not known afterwards. They are paid for by the bytes that the pattern
+  # took, of which each place has one at the least. That is charged when the work
+  # is done, so a text is not refused for it.
+  defp left_out(true, pieces, text), do: found(pieces, byte_size(text))
+  defp left_out(false, _pieces, _text), do: 0
 
   # Replacing is splitting at the pattern and joining with the replacement. That
   # way the size of the result is known before it is made, and what is made on
@@ -709,7 +739,7 @@ defmodule Ampule.Library.String do
   # ------------------------------------------------------------ padding
 
   defp pad(function, text, count, padding, limits) do
-    cost = half(text) + bsr(count, 2)
+    cost = through(text, limits) + bsr(count, 2)
 
     with {:ok, _place} <- walk(text, cost, name(function), limits),
          missing = max(count - String.length(text), 0),
