@@ -163,6 +163,10 @@ defmodule Ampule.Run.Details.Reader do
 
   # The variables that a call holds: first those that can be read at its place,
   # which are the ones of a report, and then the others.
+  #
+  # A variable that is written down twice is there once. The doubles are found
+  # by sorting, as in Report.in_sight/3, and not with a map of the names: a
+  # script can choose names that a map cannot tell apart by their hash.
   defp names({id, env, through}, %{debug: debug}) do
     seen = Report.in_sight(id, env, debug)
     slots = MapSet.new(seen, fn {_name, slot} -> slot end)
@@ -171,12 +175,11 @@ defmodule Ampule.Run.Details.Reader do
     others =
       for {slot, name, _from, _to} <- Map.get(debug.slots, space, []),
           is_map_key(env, slot) and not MapSet.member?(slots, slot),
-          uniq: true,
           do: {slot, name}
 
     names =
       for({name, slot} <- seen, do: {name, slot, true}) ++
-        for {slot, name} <- List.keysort(others, 0), do: {name, slot, false}
+        for {slot, name} <- Enum.dedup(Enum.sort(others)), do: {name, slot, false}
 
     {id, env, through, names}
   end

@@ -231,6 +231,20 @@ defmodule Ampule.DetailsTest do
       run = waiting("x = 1\nx = x + 1\nstop(x)")
       assert [%{variables: [%{name: "x", value: 2, visible: true}]}] = details(run).calls
     end
+
+    test "of two blocks that are over are all there, in the order in which they were bound" do
+      source =
+        "if true do\n  x = 1\n  b = x\n  b\nend\nif true do\n  x = 2\n  a = x\n  a\nend\nstop(1)"
+
+      assert [%{variables: variables}] = details(waiting(source)).calls
+
+      assert variables == [
+               %{name: "x", value: 1, visible: false},
+               %{name: "b", value: 1, visible: false},
+               %{name: "x", value: 2, visible: false},
+               %{name: "a", value: 2, visible: false}
+             ]
+    end
   end
 
   describe "the values" do
@@ -537,6 +551,27 @@ defmodule Ampule.DetailsTest do
       assert "#Function<fn/0 at office.amp:2:5 with list = [1, 2, 3" <> _ = text
       assert String.ends_with?(text, "...]>")
       assert String.length(text) <= 70
+    end
+
+    test "shows a function value without what it holds where there is no room for that" do
+      file = String.duplicate("dir/", 30) <> "p.amp"
+      run = waiting("base = 7\nf = fn x -> x + base end\nstop(1)\nf", file: file)
+      %{"f" => mark} = values(run)
+
+      assert Render.shown(mark, 1_000) == "#Function<fn/1 at #{file}:2:5 with base = 7>"
+      assert Render.shown(mark, 40) == "#Function<fn/1 at dir/dir/dir/dir/dir/di..."
+      assert Render.shown(mark, byte_size(mark.text) + 6) == mark.text
+    end
+
+    test "cuts a long name, of a variable and of what a function value holds" do
+      long = String.duplicate("n", 200)
+      run = waiting("#{long} = 7\nf = fn x -> x + #{long} end\nstop(1)\nf")
+      lines = run |> details() |> Details.format(width: 60) |> String.split("\n")
+
+      assert Enum.at(lines, 2) == "        #{String.duplicate("n", 40)} = 7"
+
+      assert Enum.at(lines, 3) ==
+               "        f = #Function<fn/1 at office.amp:2:5 with #{String.duplicate("n", 18)}...>"
     end
   end
 end

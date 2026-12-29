@@ -207,13 +207,22 @@ variables as they are. This is the run from above, which waits for a manager:
 
 ```elixir
 {:ok, details} = Ampule.details(run)
-for call <- details.calls, do: {call.in, call.line, Map.new(call.variables, &{&1.name, &1.value})}
+
+for call <- details.calls do
+  readable = for one <- call.variables, one.visible, into: %{}, do: {one.name, one.value}
+  {call.in, call.line, readable}
+end
 ```
 
 <!-- result -->
 ```text
 [{"checkout/1", 3, %{"discount" => 10, "total" => 80000}}, {"the main flow", 7, %{}}]
 ```
+
+A function can hold more variables than its script can read where it stands, for instance those
+of a block that is over. They are in the list with `visible: false`, after the others, and one of
+them can have the name of a variable that can be read. So the example takes the ones with
+`visible: true`.
 
 `Ampule.Run.Details.format/2` writes it out for a person to read, as you will see below.
 
@@ -223,7 +232,7 @@ When a run fails, only its report is left, and what the script held is gone. A r
 with `keep_failed: true` keeps it. Take a script that works for most customers:
 
 ```elixir
-source = """
+rates = """
 def rate(customer) do
   case customer.kind do
     "shop" -> 10
@@ -239,10 +248,10 @@ customers = [%{name: "Ada", kind: "shop"}, %{name: "Grace", kind: "museum"}]
 pay(customers, @total)
 """
 
-{:ok, program} = Ampule.compile(source, MyShop.Rules, file: "rules.amp")
-{:error, _error, run} = Ampule.run(program, context: %{total: 5_000}, keep_failed: true)
-{:ok, details} = Ampule.details(run)
-Ampule.Run.Details.format(details, source: source)
+{:ok, rating} = Ampule.compile(rates, MyShop.Rules, file: "rules.amp")
+{:error, _error, failed} = Ampule.run(rating, context: %{total: 5_000}, keep_failed: true)
+{:ok, details} = Ampule.details(failed)
+Ampule.Run.Details.format(details, source: rates)
 ```
 
 <!-- output -->
@@ -273,8 +282,8 @@ A run that failed can be stored like any other, with `Ampule.dump/2`, and looked
 somewhere else. It cannot go on:
 
 ```elixir
-{:ok, snapshot} = Ampule.dump(run)
-{:ok, loaded} = Ampule.load(snapshot, program)
+{:ok, snapshot} = Ampule.dump(failed)
+{:ok, loaded} = Ampule.load(snapshot, rating)
 {loaded.status, Ampule.details(loaded) == {:ok, details}}
 ```
 
@@ -363,13 +372,11 @@ program
 
 <!-- output -->
 ```text
-12 | customers = [%{name: "Ada", kind: "shop"}, %{name: "Grace", kind: "museum"}]
-13 | pay(customers, @total)                          customers = [%{kind: "shop", name: "Ada"}, %{kind: "museum", name: "Grace"}]
-9 |   Enum.map(customers, fn customer -> total - rate(customer) end)customers = [%{kind: "shop", name: "Ada"}, %{kind: "museum", name: "Grace"}], total = 80000
-2 |   case customer.kind do                         customer = %{kind: "shop", name: "Ada"}
-3 |     "shop" -> 10                                customer = %{kind: "shop", name: "Ada"}
-9 |   Enum.map(customers, fn customer -> total - rate(customer) end)customers = [%{kind: "shop", name: "Ada"}, %{kind: "museum", name: "Grace"}], total = 80000
-2 |   case customer.kind do                         customer = %{kind: "museum", name: "Grace"}
+7 | checkout(@total)
+1 | def checkout(total) do                          total = 80000
+2 |   discount = if total > 50_000, do: 10, else: 0 total = 80000
+3 |   approved = approve(discount)                  total = 80000, discount = 10
+4 |   {total, discount, approved}                   total = 80000, discount = 10, approved = true
 ```
 
 The notebook *A dialplan* in the `demo` folder of the repository builds its view of a running

@@ -145,12 +145,17 @@ defmodule Ampule.Render do
 
   # A function value in the details of a run says where it was written, and what
   # it holds: #Function<fn/1 at bill.amp:2:7 with rate = 21>.
+  # Where there is no room for what it holds, it is shown without, and cut
+  # like any text. The name of a variable is cut as well.
   defp render(%Mark{text: text, variables: [_ | _] = variables}, left, {shared, deep})
-       when deep > 0 do
+       when deep > 0 and byte_size(text) + 6 < left do
     open = binary_part(text, 0, byte_size(text) - 1) <> " with "
 
     sequence(open, variables, ">", left, fn %{name: name, value: value}, left ->
-      after_key([name, " = "], value, left - byte_size(name) - 3, {shared, deep - 1})
+      case cut(name, left - 3) do
+        {name, left} when left >= 0 -> after_key([name, " = "], value, left, {shared, deep - 1})
+        short -> short
+      end
     end)
   end
 

@@ -365,7 +365,14 @@ defmodule Demo.Inside do
 
   defp parts(value), do: {inspect(value), []}
 
-  defp variables(variables), do: for(one <- variables, do: {one.name <> " = ", one.value})
+  # A variable that the script cannot read where the function stands says so: it can have
+  # the name of one that can be read.
+  defp variables(variables) do
+    for one <- variables do
+      hint = if one.visible, do: "", else: " (cannot be read here)"
+      {one.name <> hint <> " = ", one.value}
+    end
+  end
   defp entries(map), do: for({key, value} <- map, do: {written(key) <> " => ", value})
 
   defp written(%Ampule.Symbol{name: name}), do: ":" <> name

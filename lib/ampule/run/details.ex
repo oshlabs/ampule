@@ -88,6 +88,10 @@ defmodule Ampule.Run.Details do
   A run does not have these any more, so its details do not have them: the value that a
   name had before a statement bound it again, a call in tail position, whose place the
   next call has taken, and the way by which the script came to where it is.
+
+  A run that is paused can stand between two steps with a value in its hand: the
+  arguments of an effect that it has not asked for yet, or a value that a function is
+  about to give back. The run and its snapshot have that value, and the details do not.
   """
 
   alias Ampule.Render
@@ -170,7 +174,8 @@ defmodule Ampule.Run.Details do
 
   Values are written as a script writes them. A struct is shown with all of its fields,
   and a field that scripts cannot read as `#Hidden`, unless the details were made with
-  `hidden: true`. The text holds no character that steers a terminal.
+  `hidden: true`. The name of a variable is cut after 40 characters, as in a report. The
+  text holds no character that steers a terminal.
 
   ## Options
 
@@ -249,7 +254,7 @@ defmodule Ampule.Run.Details do
   defp variables(variables, width) do
     for %{name: name, value: value, visible: visible} <- variables do
       hint = if visible, do: "", else: " (cannot be read here)"
-      "        #{name} = #{Render.shown(value, width)}#{hint}"
+      "        #{String.slice(name, 0, 40)} = #{Render.shown(value, width)}#{hint}"
     end
   end
 

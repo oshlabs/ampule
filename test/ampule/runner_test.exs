@@ -1310,6 +1310,28 @@ defmodule Ampule.RunnerTest do
       assert :sys.get_state(runner).reported == nil
     end
 
+    test "is written once for a run that waits, however many ask" do
+      {runner, _monitor, program} =
+        start(~S|{ask("a"), ask("b")}|, effect: fn _request -> :wait end)
+
+      assert_receive {:effect, ^runner, %Request{id: 1}}, @wait
+
+      snapshots = for _one <- 1..50, do: elem(Runner.snapshot(runner), 1)
+      assert [snapshot] = Enum.uniq(snapshots)
+
+      # They are one binary of the VM, and not fifty with the same bytes.
+      {:binary, held} = Process.info(self(), :binary)
+      shared = held |> Enum.frequencies_by(&elem(&1, 0)) |> Map.values() |> Enum.max()
+      assert shared >= 50
+
+      # What is told to the run after that is in the next answer.
+      assert Runner.reply(runner, 1, "one") == :ok
+      assert {:ok, later} = Runner.snapshot(runner)
+      assert later != snapshot
+      assert_receive {:effect, ^runner, %Request{id: 2}}, @wait
+      assert loaded(later, program).status in [:waiting, :paused]
+    end
+
     test "is refused while the run holds too much, and the run goes on" do
       {runner, _monitor, _program} =
         start(tower(15, "spin(0)"), [],

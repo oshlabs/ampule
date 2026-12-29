@@ -196,11 +196,14 @@ defmodule Ampule.Runner.Worker do
   end
 
   # Whoever asked for the run while it was working gets it between two slices.
-  defp asked(%{token: token} = state, run) do
+  # The run is written once for all who asked in that time: written for each,
+  # 200 questions about a run of 198 KB held the script up for 682 ms.
+  defp asked(%{token: token} = state, run, ready \\ nil) do
     receive do
       {^token, :snapshot} ->
-        tell(state, {:snapshot, written(state, run)})
-        asked(state, run)
+        ready = ready || written(state, run)
+        tell(state, {:snapshot, ready})
+        asked(state, run, ready)
     after
       0 -> :ok
     end
@@ -228,7 +231,11 @@ defmodule Ampule.Runner.Worker do
   # 3,824 without.
   @settle_ms 1_000
 
-  defp idle(%{token: token} = state, run, settle \\ @settle_ms) do
+  # A run that waits is the same run until something else is told to it. So
+  # the questions for it that follow each other are answered with what was
+  # written for the first of them, and that is dropped with the rest of what
+  # the work left behind.
+  defp idle(%{token: token} = state, run, settle \\ @settle_ms, ready \\ nil) do
     receive do
       {^token, {:answer, admitted}} ->
         worked(state, Ampule.resume_admitted(run, admitted, steps: state.slice))
@@ -244,8 +251,9 @@ defmodule Ampule.Runner.Worker do
         idle(state, run)
 
       {^token, :snapshot} ->
-        tell(state, {:snapshot, written(state, run)})
-        idle(state, run)
+        ready = ready || written(state, run)
+        tell(state, {:snapshot, ready})
+        idle(state, run, @settle_ms, ready)
     after
       settle ->
         true = :erlang.garbage_collect()
