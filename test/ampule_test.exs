@@ -20,6 +20,8 @@ defmodule AmpuleTest do
   doctest Ampule.Report
   doctest Ampule.Request
   doctest Ampule.Run
+  doctest Ampule.Run.Details
+  doctest Ampule.Run.Details.Mark
 
   # The misuse tests call through apply/3: the compiler sees that the calls cannot
   # succeed, and says so when they are written out.

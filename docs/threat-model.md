@@ -159,7 +159,7 @@ The tests are files under `test/ampule` and `test/fuzz`.
 |---|---|---|
 | A value of the host that a script should not get: a pid, a reference, a function, a struct that is not exposed | The door refuses it, with a reason for the host developer. | `door_test`, `door_fuzz_test`, with a checker that was written apart |
 | A value that looks like one of the interpreter's own: a map with `__struct__`, a forged function value | Only plain data enters. The interpreter's values are sealed structs that a script can neither open nor make, and `:__struct__` is in no vocabulary. | `values_test`, `struct_fuzz_test` |
-| A struct of the host with a field that its check refuses, or a hidden field read or set | A struct is checked where a script builds or changes one and where one comes in, and hidden fields are kept out of patterns, of `inspect/1`, of reports and of the reasons that the door gives. | `structs_test`, `struct_host_test`, `struct_fuzz_test` with `Ampule.Test.Intact` |
+| A struct of the host with a field that its check refuses, or a hidden field read or set | A struct is checked where a script builds or changes one and where one comes in, and hidden fields are kept out of patterns, of `inspect/1`, of reports and of the reasons that the door gives. The details of a run have a mark in their place, unless the host asks for them with `hidden: true`. | `structs_test`, `struct_host_test`, `details_test`, `struct_fuzz_test` with `Ampule.Test.Intact` |
 | A small part of a large binary that keeps the whole alive | A text is copied at the door on its way in, and on its way out when it keeps more than twice its size alive: in a result, in the arguments of a command and in those of an effect. | `door_test` |
 | A result or an argument that is huge | `value_parts` and `value_bytes`, counted on the way out. | `door_test`, `command_test` |
 | Arguments of the wrong type for a command | The types of the signature are checked before the command is called. | `command_test`, `type_test` |
@@ -187,11 +187,13 @@ The tests are files under `test/ampule` and `test/fuzz`.
 | A report that holds a huge value, or that takes long to make | Values are in reports as text only, made by a renderer with a budget that shows 16 levels and looks at no more than it shows. | `render_test`, `report_test`, `library_bounds_test`, `report_fuzz_test` |
 | A report that tells a script author about the host | A report for the author has places in the script and nothing else. What a command raised is kept for the host developer. | `report_test`, `errors_test` |
 | A report that carries characters which steer a terminal or a log: in what a script raised, in a value, in the name of a variable or of a function of a stored program | Every text of a report passes `Ampule.Report.plain/1`, which puts a space in the place of a control character, of a separator of lines and of a character that sets the direction of text. A stored program with such a character in a name is refused. | `report_test`, `command_test`, `branches_test`, `stored_program_test` |
+| Details of a run that are huge as a copy, or that take long to make: thousands of variables that each hold a tuple nested in itself 60 times | The values are counted before anything is made of them, and have as many parts together as `value_parts` allows. One that does not fit has a mark in its place. The counting that comes to nothing has a limit as well. | `details_test`, `details_fuzz_test` |
+| Details of a run in a log, with the values of the script in them | `inspect/1` shows how many calls they have, and no value. A host shows them with `Ampule.Run.Details.format/2`, whose text passes `Ampule.Report.plain/1`. | `inspect_test`, `details_test` |
 | `inspect/1` that shows what is hidden or sealed | It shows a function value without what it keeps, a hidden field not at all, and a run as its state alone. | `inspect_test`, `struct_fuzz_test` |
 
 ## 5. What was looked at for this version
 
-- **The fuzz tests,** fourteen files, run in every build with fixed seeds and a new one, and a
+- **The fuzz tests,** fifteen files, run in every build with fixed seeds and a new one, and a
   hundred times larger with `mix fuzz` before a push. They fail on an exception, an internal error, a process
   that the memory limit or the watchdog stopped, a call of bounded steps that takes long, an atom
   made from the text of a script, a report that is large or has no place, and a broken value

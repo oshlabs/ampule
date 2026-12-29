@@ -143,6 +143,18 @@ defmodule Ampule.Snapshot do
     :maps.fold(fn _name, value, parts -> parts + @most - held(value, @most) end, 0, context)
   end
 
+  @doc ~S"""
+  What is left of a count of parts after a value that a run holds, counted as
+  `measure/3` counts it, or `:over` for a value that has more parts than that.
+  """
+  @spec left_after(term, integer) :: non_neg_integer | :over
+  def left_after(value, left) when is_integer(left) do
+    case held(value, left) do
+      left when is_integer(left) and left >= 0 -> left
+      _over -> :over
+    end
+  end
+
   # A variable is a part, and so is a frame.
   defp variables(:none, left), do: left
   defp variables(_entry, left) when left <= 0, do: :over

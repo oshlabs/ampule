@@ -221,7 +221,31 @@ defmodule Ampule.Report do
   @spec format(t, keyword) :: String.t()
   def format(%__MODULE__{} = report, opts \\ []) when is_list(opts) do
     opts = Keyword.validate!(opts, source: nil, loader: nil, host: false)
+    parts = parts(report, opts)
 
+    lines =
+      parts.head ++
+        parts.at ++
+        Enum.map(report.stack, &call_line/1) ++
+        more_lines(report.more_calls) ++
+        parts.waiting ++
+        variable_lines(report.variables) ++
+        parts.host
+
+    Enum.join(lines, "\n")
+  end
+
+  @doc false
+  # The lines of a report that the text of the details of a run has as well (see
+  # Ampule.Run.Details.format/2): what happened, the place, where a handler came
+  # in between, and the part for the host developer.
+  @spec parts(t, keyword) :: %{
+          head: [String.t()],
+          at: [String.t()],
+          waiting: [String.t()],
+          host: [String.t()]
+        }
+  def parts(%__MODULE__{} = report, opts) when is_list(opts) do
     head =
       case report.kind do
         :error -> "** (script error) " <> report.message
@@ -231,16 +255,12 @@ defmodule Ampule.Report do
 
     head = if report.hint, do: head <> ", " <> report.hint, else: head
 
-    lines =
-      [head] ++
-        at_lines(report.at, opts) ++
-        Enum.map(report.stack, &call_line/1) ++
-        more_lines(report.more_calls) ++
-        waiting_lines(report.waiting) ++
-        variable_lines(report.variables) ++
-        host_lines(opts[:host] == true && report.host)
-
-    Enum.join(lines, "\n")
+    %{
+      head: [head],
+      at: at_lines(report.at, opts),
+      waiting: waiting_lines(report.waiting),
+      host: host_lines(opts[:host] == true && report.host)
+    }
   end
 
   defp at_lines(nil, _opts), do: []
@@ -265,19 +285,29 @@ defmodule Ampule.Report do
     end
   end
 
+  @doc false
   # What the text of a place is called: its file, or else its module.
-  defp shown(%{file: file, module: module}), do: file || module || "script"
+  @spec shown(%{
+          :file => String.t() | nil,
+          :module => String.t() | nil,
+          optional(atom) => term
+        }) :: String.t()
+  def shown(%{file: file, module: module}), do: file || module || "script"
 
-  defp call_line(call) do
+  @doc false
+  @spec call_line(call) :: String.t()
+  def call_line(call) do
     times = if call.times > 1, do: " (#{call.times} times)", else: ""
     place = if call.line, do: ", #{shown(call)}:#{call.line}", else: ""
     through = if call.through, do: ", through #{call.through}", else: ""
     "    called from #{call.in}#{place}#{through}#{times}"
   end
 
-  defp more_lines(0), do: []
-  defp more_lines(1), do: ["    ... and 1 more call"]
-  defp more_lines(count), do: ["    ... and #{count} more calls"]
+  @doc false
+  @spec more_lines(non_neg_integer) :: [String.t()]
+  def more_lines(0), do: []
+  def more_lines(1), do: ["    ... and 1 more call"]
+  def more_lines(count) when is_integer(count), do: ["    ... and #{count} more calls"]
 
   defp waiting_lines(nil), do: []
 
@@ -501,9 +531,11 @@ defmodule Ampule.Report do
   defp caller([_frame | k], first), do: caller(k, first)
   defp caller([], _first), do: nil
 
+  @doc false
   # The text that a node is written in is that of the function it is in: the
   # script, or one of its modules.
-  defp place(id, debug, files) do
+  @spec place(non_neg_integer, map, tuple) :: place
+  def place(id, debug, files) when is_integer(id) and is_map(debug) and is_tuple(files) do
     {line, column} = elem(debug.places, id)
     owner = elem(debug.owners, id)
     {file, module} = elem(files, elem(debug.units, owner))
@@ -538,9 +570,11 @@ defmodule Ampule.Report do
   defp stack([_frame | k], debug, files, first, inside, count, calls),
     do: stack(k, debug, files, first, inside, count, calls)
 
+  @doc false
   # The function of the library that a call is written in, as a script calls
   # it: without the number of its arguments, which can be that of a helper.
-  defp library(call, debug) do
+  @spec library(non_neg_integer, map) :: String.t()
+  def library(call, debug) when is_integer(call) and is_map(debug) do
     function = elem(debug.spaces, elem(debug.owners, call))
     debug.labels |> elem(function) |> String.split("/") |> hd()
   end
@@ -553,7 +587,20 @@ defmodule Ampule.Report do
     [%{call | times: 1 + length(same)} | fold(rest)]
   end
 
-  defp variables(id, env, debug, shared) when is_map(env) do
+  defp variables(id, env, debug, shared) do
+    id
+    |> in_sight(env, debug)
+    |> Enum.take(@max_variables)
+    |> Enum.map(fn {name, slot} ->
+      {String.slice(name, 0, 40), plain(Render.text(Map.fetch!(env, slot), 70, shared))}
+    end)
+  end
+
+  @doc false
+  # The variables that can be read at a node, each with its slot, in the order of
+  # their slots. A name is there once.
+  @spec in_sight(non_neg_integer, map, map) :: [{name :: String.t(), slot :: non_neg_integer}]
+  def in_sight(id, env, debug) when is_integer(id) and is_map(env) and is_map(debug) do
     space = elem(debug.spaces, elem(debug.owners, id))
 
     debug.slots
@@ -574,10 +621,7 @@ defmodule Ampule.Report do
     |> Enum.sort()
     |> Enum.dedup_by(fn {name, _from, _index, _slot} -> name end)
     |> Enum.sort_by(fn {_name, _from, _index, slot} -> slot end)
-    |> Enum.take(@max_variables)
-    |> Enum.map(fn {name, _from, _index, slot} ->
-      {String.slice(name, 0, 40), plain(Render.text(Map.fetch!(env, slot), 70, shared))}
-    end)
+    |> Enum.map(fn {name, _from, _index, slot} -> {name, slot} end)
   end
 
   # ------------------------------------------------------------ words

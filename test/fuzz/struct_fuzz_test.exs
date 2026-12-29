@@ -33,6 +33,7 @@ defmodule Ampule.StructFuzzTest do
 
   alias Ampule.Dialect
   alias Ampule.Report
+  alias Ampule.Run.Details
   alias Ampule.Test.Dialplan
   alias Ampule.Test.Fuzz
   alias Ampule.Test.Generators
@@ -80,7 +81,9 @@ defmodule Ampule.StructFuzzTest do
   end
 
   defp drive({:waiting, request, run}, program, answers, structs, problems) do
-    problems = Intact.problems(request.args) ++ said(Ampule.where(run)) ++ problems
+    problems =
+      Intact.problems(request.args) ++ said(Ampule.where(run)) ++ looked(run) ++ problems
+
     structs = structs + Intact.structs(request.args)
     {run, problems} = stored(run, program, problems)
     {outcome, answers, problems} = answered(request, run, answers, problems)
@@ -141,6 +144,24 @@ defmodule Ampule.StructFuzzTest do
     if String.contains?(Report.format(report), "SECRET"),
       do: ["a report says what a hidden field holds"],
       else: []
+  end
+
+  # The details of a run hold the values of the script, and a mark in the place of
+  # a field that scripts cannot read.
+  defp looked(run) do
+    {:ok, details} = Ampule.details(run)
+    written = :erlang.term_to_binary(details)
+
+    cond do
+      :binary.match(written, "SECRET") != :nomatch ->
+        ["the details have what a hidden field holds"]
+
+      Details.format(details) =~ "SECRET" ->
+        ["the text of the details says what a hidden field holds"]
+
+      true ->
+        []
+    end
   end
 
   # The property says little when the scripts do not get anywhere, or when the

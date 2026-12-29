@@ -103,3 +103,11 @@ The list in section 14 of the design: handlers on the side, a handler for errors
 - Builds: the mends, which are choice 201 of design section 13: a price for such bytes, a price for the blanks that a split leaves out, a load test that holds much, and the times in the guide and in the threat model.
 - Done when: the finding is mended or is written down as left, and `mix ci` and `mix fuzz` pass. They do: `mix ci` with 2,781 tests, and `mix fuzz` with 199 tests, 172 of them properties, in 21 minutes.
 - Open: this was the work of an agent of the same kind as the one that wrote most of the code, so the review by a person from outside is still wanted. The owner of the project made version 0.3.0 of the mends on 29 December 2026 (choice 202). Left as it is, by the decision of the owner: text with accents, Korean text and line ends, up to some 500 ms for the million steps (section 6 of the threat model, item 1).
+
+**Looking into a run** (step 1 of 4 is done)
+
+- Asked: on 29 December 2026 the owner of the project asked whether the whole state of a script that failed can be looked at, as with a core dump, and decided with choices 203 to 213 of design section 13 how that works. The design is section 10.9.
+- Builds: in four steps, each of use without the next. 1. `Ampule.details/2` and `Ampule.Run.Details.format/2`, for a run that waits or is paused (done). 2. `keep_failed: true`, for a run that failed. 3. The callbacks of a runner and `Ampule.Runner.snapshot/2`. 4. A task for `mix`, a view in the notebooks and a part of the guide on debugging.
+- Done when: what the end of section 10.9 says. For step 1: the details agree with the report of the run at every place where a random script stops, they are the same after the run was stored and loaded, no field that scripts cannot read is in them unless it was asked for, and `mix ci` and `mix fuzz` pass. They do: `mix ci` with 2,820 tests, and `mix fuzz` with 204 tests, 176 of them properties, in 21 minutes.
+- Found by `mix fuzz`: a run with tens of thousands of function values took twice the memory that it needed, because the place of each was written out anew. It is written once for each function now.
+- Open: steps 2 to 4. The owner of the project agreed with choices 214 to 217, which were made while building step 1, on the same day.

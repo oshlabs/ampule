@@ -6,6 +6,8 @@ defmodule Ampule.InspectTest do
   alias Ampule.Function
   alias Ampule.Program
   alias Ampule.Run
+  alias Ampule.Run.Details
+  alias Ampule.Run.Details.Mark
 
   test "a run is shown by its status and its steps" do
     program = compile!("def f(n), do: f(n + 1)\nf(0)")
@@ -34,6 +36,25 @@ defmodule Ampule.InspectTest do
     end
   end
 
+  test "the details of a run are shown without the values that they hold" do
+    source = ~S(secret = "0123456789") <> "\ndef f(n), do: f(n + 1)\nx = f(0)\n{x, secret}"
+    {:paused, :slice, run} = Ampule.run(compile!(source), steps: 50)
+    {:ok, details} = Ampule.details(run)
+    {:ok, one} = Ampule.details(run, calls: 1)
+
+    for opts <- [[], [limit: :infinity], [structs: true], [printable_limit: :infinity]] do
+      assert inspect(details, opts) == "#Ampule.Run.Details<paused, 2 calls>"
+      assert inspect(one, opts) == "#Ampule.Run.Details<paused, 2 calls>"
+    end
+
+    {:paused, :slice, run} = Ampule.run(compile!("1 + 2 + 3"), steps: 1)
+    {:ok, details} = Ampule.details(run)
+    assert inspect(details) == "#Ampule.Run.Details<paused, 1 call>"
+
+    mark = %Mark{kind: :too_large, text: "0123456789"}
+    assert inspect(mark, limit: :infinity) == "#Ampule.Run.Details.Mark<too_large>"
+  end
+
   test "a program is shown by its file and the start of its hash" do
     named = compile!("1 + 2", file: "sum.amp")
     unnamed = compile!("1 + 2")
@@ -58,5 +79,7 @@ defmodule Ampule.InspectTest do
     assert inspect(struct(Run, status: "odd", steps: nil)) == "#Ampule.Run<>"
     assert inspect(struct(Program, hash: nil)) == "#Ampule.Program<>"
     assert inspect(struct(Function, arity: "two")) == "#Function<>"
+    assert inspect(struct(Details, calls: nil)) == "#Ampule.Run.Details<>"
+    assert inspect(struct(Mark, kind: "odd")) == "#Ampule.Run.Details.Mark<>"
   end
 end

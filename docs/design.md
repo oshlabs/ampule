@@ -71,7 +71,7 @@ The design was shaped by two example domains, and the demo covers both: a teleph
 | Parked | Said of a run that waits for longer, with its state stored and no process holding it. |
 | Savepoint | A wait at which the run is stored. |
 | Snapshot | A run in stored form: a binary. |
-| Details | What a run holds where it stands, as data to look at: every call that has not returned, with its variables and their values (section 10.9, not built yet). |
+| Details | What a run holds where it stands, as data to look at: every call that has not returned, with its variables and their values (section 10.9). |
 | Event | Something the host tells a waiting run, such as a hangup or a deadline. |
 | Step | The unit in which the interpreter counts work. |
 | The door | The one check that every value passes when it goes into a script or comes out of one. |
@@ -2012,7 +2012,7 @@ Elixir stays ahead in the last three rows. Warnings and several errors are plann
 
 ### 10.9 Looking into a run
 
-**Status.** Designed on 29 December 2026 with the owner of the project, and not built. Nothing of this section is in section 11 yet. The measurements are of a throwaway version that ran on a copy of version 0.3.0.
+**Status.** Designed on 29 December 2026 with the owner of the project. The first of the four steps under "Building it" is built: the details of a run that waits or is paused, and their text. That part is in section 11 as well. Keeping a run that failed, the callbacks of a runner and the tools are not built. Unless it says otherwise, a measurement is of a throwaway version that ran on a copy of version 0.3.0.
 
 A report is small on purpose: it has the variables of one call, each cut to 70 characters. Whoever looks for a mistake often needs more: what the callers held, and more of a value. And of a run that failed nothing is left but its report. This section adds two things: the **details** of a run, with the variables of every call that has not returned, and a snapshot of a run that failed.
 
@@ -2102,7 +2102,7 @@ defmodule Ampule.Run.Details do
 
   @type t :: %__MODULE__{
           report: Ampule.Report.t(),
-          calls: [call, ...],
+          calls: [call],
           more_calls: non_neg_integer,
           failed_on: [value],
           context: [{name :: String.t(), value}]
@@ -2119,6 +2119,8 @@ defmodule Ampule.Run.Details.Mark do
         }
 end
 ```
+
+What is built so far has no `failed_on` and does not give `:too_large`: both belong to a run that failed, and come with the second step. Until then a run that failed gives `:not_kept`.
 
 In the example `shipping/1` is a command of the host, and no clause takes what it gives. The message was cut before `status: :blocked`, which is why none does. As data the same value is this, in a dialect that does not declare the names:
 
@@ -2142,7 +2144,8 @@ In the example `shipping/1` is a command of the host, and no clause takes what i
 - **The values are the real ones, (B212)** in the form in which a result leaves a script: a name of the vocabulary as an atom, any other as an `Ampule.Symbol`, a struct of the host as that struct. A tool can open a large map part by part, and code of the host can compare and search. How a value is shown is the business of whoever shows it.
 - **An `Ampule.Run.Details.Mark` stands where a value cannot be given.** `:too_large` is for a value that does not fit, with its first characters as text. `:hidden` is for a field that was left out. `:function` has the place where a function value was written and the variables that it holds, and `:regex` the expression as a script writes it.
 - **The values are counted before they are given.** Together they have `value_parts` parts at the most, from the nearest call outwards, and the context as many again. In a run that was loaded they all fit, because they were counted when it was written. A paused run that never was a snapshot can hold a value that is small in memory and huge as a copy, and gets a mark for that value and the real ones for the others. So the details can be sent to another process, and a paused run that is too large for a snapshot can be looked into as well.
-- **A variable that cannot be read at the place,** because the branch that bound it is over, is there and is marked as not visible. A name that was bound more than once is visible once, with the value that a report shows (choice 197).
+- **What the work is bounded by. (B214)** A value that does not fit was counted for nothing, and a script can hold thousands of those. So that counting has a limit of its own, ten times `value_parts`, and after it a value is looked at up to 64 parts. The first 1,000 marks of a value that does not fit have its first characters, 200 at the most, and the others have `...`. A call that would bring the variables of all calls over `value_parts` is counted with `more_calls`. The nearest call is always there.
+- **A variable that cannot be read at the place,** because the branch that bound it is over, is there and is marked as not visible. The ones that can be read come first, and are counted first. **(B215)** A name that was bound more than once is visible once, with the value that a report shows (choice 197).
 - **A field of a struct that scripts cannot read has a mark in the place of its value. (B209)** So whoever looks sees that something was left out. With `hidden: true` the value is there. A snapshot holds those fields in any case, because a run that goes on needs them.
 - `calls:` is the most calls, 50 when it is not given.
 - `format/2` writes values as a script writes them, with the renderer of reports. It takes `source:`, `loader:` and `host:` as `Ampule.Report.format/2` does, and `width:`, the most characters of a value, 1,000 when it is not given. What it gives passes `Ampule.Report.plain/1` (rule 22 in section 9.8).
@@ -2200,7 +2203,9 @@ A failed run is also read like any other in that its structs are checked by the 
 
 - **No snapshot was refused when it was read, and none gave another report.** The place, the calls and the variables were compared, and the details of the loaded run were the same as those of the run before it was written.
 - **Making the details** took 11 µs in the middle and 1.8 ms at the most. The throwaway version made every value into a text of up to 1,000 characters.
-- **Not tried:** details with their marks, and storing what the operation failed on.
+- **The version that was built,** which gives the values themselves, was measured on the same scripts, stopped at a random step. It took 67 µs in the middle, 1.1 ms for 95 of 100 and 10 ms at the most, and as a copy the details had 4 KB, 22 KB and 8.9 MB. The 123 paused runs that are too large for a snapshot all have details, and 119 of them a mark for what does not fit.
+- **Scripts that were written to make it slow** came to 46 ms, with 20,000 variables that each hold a tuple of 2^60 parts, and to a copy of 17 MB, with 98,000 variables in 50 calls. A run that holds nearly 100,000 parts in function values needs a process of 12 MB for its details, as much as for its snapshot.
+- **Not tried:** storing what the operation failed on.
 - **One failed run in six was too large.** The generator makes large values on purpose. Most often it was a script that calls itself without end, which holds 10,000 calls when it fails, or one that made a value over a limit.
 - **No process was killed while it wrote.** That the worker tells the error first is a precaution, and costs nothing.
 
@@ -2208,7 +2213,7 @@ A failed run is also read like any other in that its structs are checked by the 
 
 Each step is of use without the next.
 
-1. `Ampule.details/2` and `Ampule.Run.Details.format/2`, for a run that waits or is paused. That works for every run that is stored today.
+1. `Ampule.details/2` and `Ampule.Run.Details.format/2`, for a run that waits or is paused. That works for every run that is stored today. (done)
 2. `keep_failed: true`, and `dump/2`, `load/3`, `where/1` and `details/2` for a run that failed.
 3. `handle_failed/2`, `handle_paused/2` and `Ampule.Runner.snapshot/2`.
 4. The task and the view in the notebooks, and a part of the guide on debugging.
@@ -2221,10 +2226,11 @@ It is done when the fuzz test of stored runs writes and reads every run that fai
 
 | Module | Purpose |
 |---|---|
-| `Ampule` | Compiling and running: `compile/3`, `run/2`, `resume/3`, `signal/4`, `continue/2`, `grant/2`, `where/1`, `dump/2`, `load/3`, `drive/3`, `eval/2` |
+| `Ampule` | Compiling and running: `compile/3`, `run/2`, `resume/3`, `signal/4`, `continue/2`, `grant/2`, `where/1`, `details/2`, `dump/2`, `load/3`, `drive/3`, `eval/2` |
 | `Ampule.Dialect` | `use Ampule.Dialect` and its declarations, the struct that describes a dialect, `reference/1` |
 | `Ampule.Program` | A compiled script, with its `hash` and its `id`: `dump/1`, `load/3`, `entries/1` |
 | `Ampule.Run` | The state of a run |
+| `Ampule.Run.Details`, `Ampule.Run.Details.Mark` | What a run holds where it stands (section 10.9): `Ampule.Run.Details.format/2`, and what stands where a value cannot be given |
 | `Ampule.Request` | What a script asks of the host |
 | `Ampule.Error`, `Ampule.Report` | An error of a run, and the report that describes a place in a run: `Ampule.Report.format/2` |
 | `Ampule.Diagnostic` | A finding of the compiler: `format/1` |
@@ -2258,6 +2264,8 @@ defmodule Ampule do
   @spec continue(Ampule.Run.t(), keyword) :: outcome
   @spec grant(Ampule.Run.t(), keyword) :: Ampule.Run.t()
   @spec where(Ampule.Run.t()) :: Ampule.Report.t()
+  @spec details(Ampule.Run.t(), keyword) ::
+          {:ok, Ampule.Run.Details.t()} | {:error, :not_kept | :ended}
   @type load_error ::
           :not_a_snapshot
           | {:format, non_neg_integer}
@@ -2291,6 +2299,41 @@ defmodule Ampule.Run do
           quotas: %{atom => pos_integer},
           limits: Ampule.Limits.t(),
           state: state
+        }
+end
+
+defmodule Ampule.Run.Details do
+  @type value ::
+          number | boolean | nil | atom | String.t() | [value] | tuple | map | struct
+          | Ampule.Symbol.t() | Ampule.Run.Details.Mark.t()
+
+  @type variable :: %{name: String.t(), value: value, visible: boolean}
+
+  @type call :: %{
+          in: String.t(),
+          file: String.t() | nil,
+          module: String.t() | nil,
+          line: pos_integer | nil,
+          column: pos_integer | nil,
+          through: String.t() | nil,
+          variables: [variable]
+        }
+
+  @type t :: %__MODULE__{
+          report: Ampule.Report.t(),
+          calls: [call],
+          more_calls: non_neg_integer,
+          context: [{name :: String.t(), value}]
+        }
+
+  @spec format(t, keyword) :: String.t()
+end
+
+defmodule Ampule.Run.Details.Mark do
+  @type t :: %__MODULE__{
+          kind: :too_large | :hidden | :function | :regex,
+          text: String.t(),
+          variables: [Ampule.Run.Details.variable()]
         }
 end
 
@@ -2869,7 +2912,7 @@ Version 0.3.0:
 
 202. **Version 0.3.0 has the mends of the attack on version 0.2.1** (choice 201). The owner of the project had them merged and made the version on 29 December 2026. A script that ran with version 0.2.1 can end otherwise: with the default limits, `length`, `last`, `at`, `slice` and the two `pad` functions of `String` refuse a text that is not valid UTF-8 from 281,073 bytes on, or from 140,537 where a place is counted from the end, and a split that leaves out empty pieces uses more steps. The number of the version is in `mix.exs` and in the tag `v0.3.0` of the repository, which the links from the documentation to the source point at. The review from outside has not happened: the README, the guide to limits and safety and the threat model say so in their first lines, and still put scripts of hostile strangers on a node of their own. Nothing was published as a package.
 
-Looking into a run (section 10.9), designed on 29 December 2026 and not built. The owner of the project went through these on that day and decided them:
+Looking into a run (section 10.9), designed on 29 December 2026. The owner of the project went through these on that day and decided them:
 
 203. **A run that failed is stored as a snapshot,** with one more state. The first draft had a form of its own for it, a core, for fear that a failed run goes on by mistake. The functions that let a run go on refuse a failed one already, and with one form the same tools look into every run.
 204. **A stored run is read with its program,** also when it failed. The draft put the names and the places into the core as text, so that it could be read without. That took 840 bytes in the middle where a snapshot takes 586, and gave a second form to write, read and check.
@@ -2882,6 +2925,13 @@ Looking into a run (section 10.9), designed on 29 December 2026 and not built. T
 211. **`Ampule.Runner.snapshot/2` reaches a run that is working at the end of its slice.** The alternative is to let it wait for the next wait of the run, as `park/2` does. A script that never waits could then not be looked into.
 212. **The details have the real values,** and `format/2` makes text of them. The first version of this section had text only, for fear of values that are huge as a copy. What was loaded from a snapshot has been counted already, so that is a matter of a run that is still in memory, and there a mark stands for the value that does not fit.
 213. **The module is `Ampule.Run.Details`,** because it shows what a run holds, whether the run was stored or not. It was `Ampule.Picture` at first, which says the same as snapshot. `Ampule.Snapshot.Analyzer` was looked at: the function takes a run and not a snapshot, what it gives is data and no conclusion, and `Ampule.Snapshot` is an internal module. It is the first public module that is not directly under `Ampule`.
+
+Made while the first step of it was built, on the same day. The owner of the project agreed with them:
+
+214. **Counting values that do not fit has a limit of its own,** and so have the texts of their marks and the number of variables. Without it a script with 20,000 variables that each hold a tuple of 2^60 parts has each of them counted up to `value_parts`, which is 2,000 million parts of work for the host. The price is that after ten such counts a value of more than 64 parts gets a mark, also where there was room for it.
+215. **The variables that can be read at the place come first,** and the others after them, each in the order of their slots. So what most readers want to see is counted before the values of branches that are over. The alternative is one order for all, with the ones that cannot be read in between.
+216. **A function value that is held too often does not fit as a whole.** What a function value holds is counted as part of it, as a snapshot counts it, and it gets the mark `:too_large` and not `:function` when that is too much. The alternative is a mark with its place and with marks for what it holds, which needs a rule for where such a mark stops.
+217. **A variable that the last statement of a block binds is not there.** Nothing can read it, so the compiler gives it no name, and a report does not have it either.
 
 ## 14. Later
 

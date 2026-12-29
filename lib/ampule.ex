@@ -350,7 +350,7 @@ defmodule Ampule do
   `Ampule.Diagnostic`. A mistake that shows only while the script runs ends the run with
   an `Ampule.Error`, whose report says where it happened, which calls led there and what
   the variables held. `where/1` gives the same kind of report for a run that is paused
-  or waits.
+  or waits, and `details/2` gives all that such a run holds, with the values themselves.
 
   A command that raises ends the run with an error too. What it raised is kept in the
   report for the host developer, apart from what the author of the script is shown: see
@@ -378,6 +378,8 @@ defmodule Ampule do
   alias Ampule.Report
   alias Ampule.Request
   alias Ampule.Run
+  alias Ampule.Run.Details
+  alias Ampule.Run.Details.Reader
   alias Ampule.Snapshot
   alias Ampule.Syntax
   alias Ampule.Type
@@ -1649,6 +1651,85 @@ defmodule Ampule do
 
   defp where(_run, {:failed, %Report{} = report}), do: report
   defp where(_run, {:done}), do: %Report{kind: :done, message: "the run has ended"}
+
+  @doc ~S"""
+  Looks into a run: every call that has not returned, with the values of its variables.
+
+  It takes a run that waits or is paused, as it came from `Ampule` or as it was loaded
+  from a snapshot, and changes nothing about it. Where `where/1` gives a report, which
+  is small and made to be logged, this gives the values themselves. See
+  `Ampule.Run.Details` for what is in them, and `Ampule.Run.Details.format/2` for a text
+  of them.
+
+  Gives `{:error, :ended}` for a run that has ended with a value, of which nothing is
+  left, and `{:error, :not_kept}` for one that has failed: a failed run keeps the report
+  of its error and not its state.
+
+  ## How much there can be
+
+  The values are counted before they are given. Together they have as many parts as the
+  limit `:value_parts` of the run allows, from the nearest call outwards, and the
+  context can have as many again. A value that does not fit has an
+  `Ampule.Run.Details.Mark` in its place, and the others are there as they are. So the
+  details can be sent to another process, also those of a paused run that is too large
+  for `dump/2`.
+
+  ## Options
+
+  - `:calls`: the most calls to give, 50 when it is not given. `:more_calls` of the
+    details says how many there are beyond those.
+  - `:hidden`: `true` to give the fields of structs that scripts cannot read as well.
+    Without it such a field has a mark in the place of its value.
+
+  ## Examples
+
+      iex> source = ~S\"""
+      ...> def count(n, limit) do
+      ...>   if n < limit, do: count(n + 1, limit), else: n
+      ...> end
+      ...>
+      ...> names = ["Ada", "Grace"]
+      ...> {names, count(0, 1_000_000)}
+      ...> \"""
+      iex> {:ok, program} = Ampule.compile(source, %Ampule.Dialect{}, file: "count.amp")
+      iex> {:paused, :slice, run} = Ampule.run(program, steps: 3_000)
+      iex> {:ok, details} = Ampule.details(run)
+      iex> [nearest, main] = details.calls
+      iex> {nearest.in, nearest.line, nearest.variables}
+      {"count/2", 2, [%{name: "n", value: 332, visible: true}, %{name: "limit", value: 1_000_000, visible: true}]}
+      iex> {main.in, main.line, main.variables}
+      {"the main flow", 6, [%{name: "names", value: ["Ada", "Grace"], visible: true}]}
+
+      iex> {:ok, program} = Ampule.compile("1 + 2", %Ampule.Dialect{})
+      iex> {:done, 3, run} = Ampule.run(program)
+      iex> Ampule.details(run)
+      {:error, :ended}
+
+  """
+  @spec details(Run.t(), keyword) :: {:ok, Details.t()} | {:error, :not_kept | :ended}
+  def details(%Run{} = run, opts \\ []) when is_list(opts) do
+    opts = Keyword.validate!(opts, calls: 50, hidden: false)
+    most = calls!(opts[:calls])
+    hidden = hidden!(opts[:hidden])
+
+    case {Run.place(run), run.status} do
+      {nil, :failed} -> {:error, :not_kept}
+      {nil, _done} -> {:error, :ended}
+      {place, _stands} -> {:ok, Reader.read(run, place, where(run), most, hidden)}
+    end
+  end
+
+  defp calls!(calls) when is_integer(calls) and calls > 0, do: calls
+
+  defp calls!(other) do
+    raise ArgumentError,
+          "the option :calls takes a whole number above 0, got: #{inspect(other)}"
+  end
+
+  defp hidden!(hidden) when is_boolean(hidden), do: hidden
+
+  defp hidden!(other),
+    do: raise(ArgumentError, "the option :hidden takes true or false, got: #{inspect(other)}")
 
   # ------------------------------------------------------------ running
 

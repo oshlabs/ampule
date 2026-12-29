@@ -170,6 +170,19 @@ defmodule Ampule.Run do
   defp standing(_id, [], _first), do: nil
 
   @doc false
+  # Where a run stands that can go on: the node, the variables of the active
+  # function and the continuation. Gives nil for a run that has ended.
+  @spec place(t) :: {non_neg_integer, map, list} | nil
+  def place(%__MODULE__{state: {{machine, debt}, _context}}) when is_integer(debt) do
+    # Every state of the machine has its node in the second place, and ends with
+    # the variables, the continuation and the depth of the calls.
+    last = tuple_size(machine) - 1
+    {elem(machine, 1), elem(machine, last - 2), elem(machine, last - 1)}
+  end
+
+  def place(%__MODULE__{}), do: nil
+
+  @doc false
   # The values of the context, which stay as they are for the whole of a run.
   @spec context(t) :: map
   def context(%__MODULE__{state: {_kept, context}}), do: context

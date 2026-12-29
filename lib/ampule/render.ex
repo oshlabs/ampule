@@ -20,6 +20,7 @@ defmodule Ampule.Render do
   alias Ampule.Exposed
   alias Ampule.Function
   alias Ampule.Pattern
+  alias Ampule.Run.Details.Mark
   alias Ampule.Symbol
   alias Ampule.Walk
 
@@ -49,6 +50,18 @@ defmodule Ampule.Render do
       when is_integer(budget) and budget > 0 and is_map(shared) do
     {iodata, left} = render(value, budget, {shared, @deep})
     {IO.iodata_to_binary(iodata), if(left < 0, do: budget - 1 - left, else: budget - left)}
+  end
+
+  @doc ~S"""
+  A value out of the details of a run as text of about `budget` characters at
+  most. A struct is shown with every field that it has, because a field that a
+  script cannot read has a mark in the place of its value, and a mark is shown
+  as its text.
+  """
+  @spec shown(term, pos_integer) :: String.t()
+  def shown(value, budget) when is_integer(budget) and budget > 0 do
+    {iodata, _left} = render(value, budget, {:every_field, @deep})
+    IO.iodata_to_binary(iodata)
   end
 
   # The second part of what comes back is the room that is left. -1 says that
@@ -128,6 +141,26 @@ defmodule Ampule.Render do
       {pairs, more} = first_entries(:maps.next(:maps.iterator(value)), room, [])
       sequence("%{", pairs ++ more, "}", room, &entry(&1, &2, {shared, deep - 1}))
     end
+  end
+
+  # A function value in the details of a run says where it was written, and what
+  # it holds: #Function<fn/1 at bill.amp:2:7 with rate = 21>.
+  defp render(%Mark{text: text, variables: [_ | _] = variables}, left, {shared, deep})
+       when deep > 0 do
+    open = binary_part(text, 0, byte_size(text) - 1) <> " with "
+
+    sequence(open, variables, ">", left, fn %{name: name, value: value}, left ->
+      after_key([name, " = "], value, left - byte_size(name) - 3, {shared, deep - 1})
+    end)
+  end
+
+  defp render(%Mark{text: text}, left, _shared), do: cut(text, left)
+
+  # A struct in the details of a run, with all of its fields.
+  defp render(value, left, {:every_field, deep}) when is_exposed(value) and deep > 0 do
+    pairs = value |> :maps.to_list() |> List.keydelete(:__struct__, 0) |> in_order()
+    name = inspect(:erlang.map_get(:__struct__, value))
+    sequence("%" <> name <> "{", pairs, "}", left, &entry(&1, &2, {:every_field, deep - 1}))
   end
 
   # A struct of the host, with the fields that a script can read.

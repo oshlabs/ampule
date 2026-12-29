@@ -16,6 +16,31 @@ defimpl Inspect, for: Ampule.Run do
   def inspect(_run, _opts), do: "#Ampule.Run<>"
 end
 
+# The details of a run hold values of its script. They were counted, so they are
+# not dangerous to walk through, but they do not belong in a log by accident.
+defimpl Inspect, for: Ampule.Run.Details do
+  @spec inspect(Ampule.Run.Details.t(), Inspect.Opts.t()) :: String.t()
+  def inspect(%{report: %{kind: kind}, calls: calls, more_calls: more}, _opts)
+      when kind in [:waiting, :paused, :error] and is_list(calls) and is_integer(more) do
+    status = if kind == :error, do: "failed", else: kind
+
+    case length(calls) + more do
+      1 -> "#Ampule.Run.Details<#{status}, 1 call>"
+      count -> "#Ampule.Run.Details<#{status}, #{count} calls>"
+    end
+  end
+
+  def inspect(_details, _opts), do: "#Ampule.Run.Details<>"
+end
+
+defimpl Inspect, for: Ampule.Run.Details.Mark do
+  @spec inspect(Ampule.Run.Details.Mark.t(), Inspect.Opts.t()) :: String.t()
+  def inspect(%{kind: kind}, _opts) when kind in [:too_large, :hidden, :function, :regex],
+    do: "#Ampule.Run.Details.Mark<#{kind}>"
+
+  def inspect(_mark, _opts), do: "#Ampule.Run.Details.Mark<>"
+end
+
 defimpl Inspect, for: Ampule.Function do
   @spec inspect(Ampule.Function.t(), Inspect.Opts.t()) :: String.t()
   def inspect(%{arity: arity}, _opts) when is_integer(arity), do: "#Function<fn/#{arity}>"
